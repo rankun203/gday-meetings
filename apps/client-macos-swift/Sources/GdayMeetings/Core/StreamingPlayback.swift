@@ -26,6 +26,10 @@ final class StreamingPlayback: @unchecked Sendable {
         let error: String?
         let requiresReload: Bool
         let trackErrors: [Int: String]
+        /// Monotonic uptime when the transport sampled `time`, so a late delivery keeps its age.
+        let sampledAt: TimeInterval
+        /// Errors and completion must reach the main actor; clock samples may be superseded.
+        var isEvent: Bool { error != nil || ended }
     }
     var onUpdate: (@Sendable (Snapshot) -> Void)?
     private let queue = DispatchQueue(label: "com.gdaymeetings.playback", qos: .userInitiated)
@@ -371,7 +375,8 @@ final class StreamingPlayback: @unchecked Sendable {
             Snapshot(
                 time: position, playing: playing,
                 ended: !playing && produced >= endFrame && position >= Double(endFrame) / 48000,
-                revision: revision, error: error, requiresReload: requiresReload, trackErrors: trackErrors))
+                revision: revision, error: error, requiresReload: requiresReload, trackErrors: trackErrors,
+                sampledAt: ProcessInfo.processInfo.systemUptime))
     }
     private func fail(_ message: String) {
         playing = false

@@ -71,18 +71,21 @@ extension MeetingStore {
     }
 
     func cacheManagedTask(_ task: ManagedTaskRecord) {
-        if let index = managedTasks.firstIndex(where: { $0.id == task.id }) {
-            managedTasks[index] = task
+        // One assignment publishes one structural change.
+        var tasks = managedTasks
+        if let index = tasks.firstIndex(where: { $0.id == task.id }) {
+            tasks[index] = task
         }
         else {
-            managedTasks.append(task)
+            tasks.append(task)
         }
         // Running records and synthetic previews are pinned; inactive payloads are a small cache.
-        let removable = managedTasks.filter { $0.state != .running && !$0.isPreview }
+        let removable = tasks.filter { $0.state != .running && !$0.isPreview }
         if removable.count > 100 {
             let removed = Set(removable.prefix(removable.count - 100).map(\.id))
-            managedTasks.removeAll { removed.contains($0.id) }
+            tasks.removeAll { removed.contains($0.id) }
         }
+        managedTasks = tasks
     }
 
     var tasksNewestFirst: [ManagedTaskRecord] { managedTasks.sorted(by: ManagedTaskJournal.newestFirst) }
@@ -92,7 +95,7 @@ extension MeetingStore {
             let meeting = self.meeting(id: id)
         else { return nil }
         return await enqueueManagedTask(
-            kind: .transcription, meeting: meeting,
+            kind: .transcription, subject: .init(meeting),
             providerID: providerID ?? meeting.transcriptionAttempt?.providerID ?? settings.transcriptionProviderID)
     }
 
@@ -105,7 +108,7 @@ extension MeetingStore {
             return nil
         }
         return await enqueueManagedTask(
-            kind: .summary, meeting: meeting, providerID: providerID ?? settings.summaryProviderID,
+            kind: .summary, subject: .init(meeting), providerID: providerID ?? settings.summaryProviderID,
             automatically: automatically, summaryInstructions: instructions,
             sourceRevision: Self.automaticTaskSource(meeting, kind: .summary))
     }
@@ -125,12 +128,16 @@ extension MeetingStore {
             return nil
         }
         return await enqueueManagedTask(
-            kind: .diarization, meeting: meeting, providerID: selectedID, automatically: automatically,
+            kind: .diarization, subject: .init(meeting), providerID: selectedID, automatically: automatically,
             sourceRevision: Self.automaticTaskSource(meeting, kind: .diarization))
     }
 
+    /// A search task needs only the meeting's identity and title. Scans pass the title from the
+    /// library index; other callers read it from a loaded meeting or the index, never loading content.
+    /// Batch callers pass `startsTasks: false` and run one scheduling pass for the batch.
     @discardableResult func queueSearchIndexCommand(
-        id: UUID, revision: String? = nil, force: Bool = false, batchID: UUID? = nil
+        id: UUID, title: String? = nil, revision: String? = nil, force: Bool = false, batchID: UUID? = nil,
+        startsTasks: Bool = true
     ) async
         -> UUID?
     {
@@ -139,9 +146,22 @@ extension MeetingStore {
             localSearch.deferredRecordingChanges = true
             guard force else { return nil }
         }
-        guard let selected = selectedSearchProvider,
-            await ensureMeetingLoaded(id: id), let meeting = self.meeting(id: id)
-        else { return nil }
+        guard let selected = selectedSearchProvider else { return nil }
+        let meetingTitle: String
+        if let title {
+            meetingTitle = title
+        }
+        else if let loaded = meeting(id: id) {
+            meetingTitle = loaded.title
+        }
+        else {
+            let libraryIndex = libraryIndex
+            guard
+                let entry = try? await Task.detached(priority: .utility, operation: { try libraryIndex?.entry(id: id) })
+                    .value
+            else { return nil }
+            meetingTitle = entry.title
+        }
         let source: String
         if let revision {
             source = revision
@@ -160,14 +180,33 @@ extension MeetingStore {
             source = (selected.localSearch ?? .init()).selectedModel.space + ":" + fingerprint
         }
         return await enqueueManagedTask(
-            kind: .searchIndex, meeting: meeting, providerID: selected.id, automatically: !force,
-            searchIndexRevision: source, retryStopped: force, batchID: batchID)
+            kind: .searchIndex, subject: .init(id: id, title: meetingTitle), providerID: selected.id,
+            automatically: !force, searchIndexRevision: source, retryStopped: force, batchID: batchID,
+            startsTasks: startsTasks)
+    }
+
+    /// What enqueueing reads from a meeting. Only summary input preparation needs the whole meeting.
+    private struct ManagedTaskSubject {
+        let id: UUID
+        let title: String
+        var transcriptionAttempt: ProviderTranscriptionAttempt?
+        var meeting: Meeting?
+        init(_ meeting: Meeting) {
+            id = meeting.id
+            title = meeting.title
+            transcriptionAttempt = meeting.transcriptionAttempt
+            self.meeting = meeting
+        }
+        init(id: UUID, title: String) {
+            self.id = id
+            self.title = title
+        }
     }
 
     private func enqueueManagedTask(
-        kind: BackgroundJob.Kind, meeting: Meeting, providerID: UUID?, automatically: Bool = false,
+        kind: BackgroundJob.Kind, subject meeting: ManagedTaskSubject, providerID: UUID?, automatically: Bool = false,
         summaryInstructions: String? = nil, sourceRevision: String? = nil,
-        searchIndexRevision: String? = nil, retryStopped: Bool = false, batchID: UUID? = nil
+        searchIndexRevision: String? = nil, retryStopped: Bool = false, batchID: UUID? = nil, startsTasks: Bool = true
     ) async -> UUID? {
         let key = BackgroundJob.Key(kind: kind, scope: .meeting(meeting.id))
         guard batchID.map(isSearchRebuildActive) ?? true,
@@ -245,7 +284,8 @@ extension MeetingStore {
         var task: ManagedTaskRecord
         var existingIntent = false
         do {
-            var previous = try await previousManagedIntent(kind: kind, meeting: meeting)
+            var previous = try await previousManagedIntent(
+                kind: kind, meetingID: meeting.id, attemptKey: meeting.transcriptionAttempt?.idempotencyKey)
             if kind == .summary, let candidate = previous,
                 candidate.state.isActive || candidate.sourceRevision != sourceRevision
                     || candidate.providerID != providerID || candidate.summaryInstructions != summaryInstructions
@@ -308,7 +348,7 @@ extension MeetingStore {
             task.progress = "Preparing summary input…"
             guard await saveManagedTask(task) else { return nil }
             do {
-                _ = try await prepareSummaryRequest(task: task, meetingSnapshot: meeting)
+                _ = try await prepareSummaryRequest(task: task, meetingSnapshot: meeting.meeting)
             }
             catch {
                 task.state = .failed
@@ -323,7 +363,7 @@ extension MeetingStore {
             task.progress = "Waiting to start"
         }
         guard await saveManagedTask(task) else { return nil }
-        await startManagedTasks()
+        if startsTasks { await startManagedTasks() }
         return task.id
     }
 
@@ -359,9 +399,11 @@ extension MeetingStore {
         }
     }
 
-    private func previousManagedIntent(kind: BackgroundJob.Kind, meeting: Meeting) async throws -> ManagedTaskRecord? {
+    private func previousManagedIntent(
+        kind: BackgroundJob.Kind, meetingID: UUID, attemptKey: String?
+    ) async throws -> ManagedTaskRecord? {
         let predicate =
-            "meeting=" + ManagedTaskIndex.literal(meeting.id.uuidString) + " AND kind="
+            "meeting=" + ManagedTaskIndex.literal(meetingID.uuidString) + " AND kind="
             + ManagedTaskIndex.literal(kind.rawValue) + " AND state!='completed'"
         let journal = managedTaskJournal
         return try await managedTaskIO.perform {
@@ -371,7 +413,7 @@ extension MeetingStore {
                 if let failure = journal.readFailure { throw failure }
                 if let existing = page.first(where: {
                     !$0.dismissRequested
-                        && (kind != .transcription || $0.attemptKey == meeting.transcriptionAttempt?.idempotencyKey)
+                        && (kind != .transcription || $0.attemptKey == attemptKey)
                 }) {
                     return existing
                 }

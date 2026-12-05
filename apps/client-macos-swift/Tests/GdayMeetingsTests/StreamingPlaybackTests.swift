@@ -71,6 +71,28 @@ struct StreamingPlaybackTests {
         completions.continuation.finish()
     }
 
+    /// Each snapshot carries the monotonic time the transport sampled it, so a
+    /// delayed main-actor delivery cannot present an old position as current.
+    @Test func snapshotsCarryMonotonicProducerTimestamps() async throws {
+        let player = StreamingPlayback(manualRendering: true, openReader: { _ in SeekBoundaryReader() })
+        defer { player.close() }
+        let updates = AsyncStream<StreamingPlayback.Snapshot>.makeStream()
+        player.onUpdate = { updates.continuation.yield($0) }
+        let before = ProcessInfo.processInfo.systemUptime
+        _ = try await player.prepare(files: [URL(fileURLWithPath: "/synthetic")])
+        try await player.seek(to: 1, revision: UUID())
+        try await player.play(rate: 1)
+        try await player.seek(to: 2, revision: UUID())
+        await player.shutdown()
+        let after = ProcessInfo.processInfo.systemUptime
+        updates.continuation.finish()
+        var stamps: [TimeInterval] = []
+        for await update in updates.stream { stamps.append(update.sampledAt) }
+        #expect(stamps.count >= 3)
+        #expect(zip(stamps, stamps.dropFirst()).allSatisfy { $0 <= $1 })
+        #expect(stamps.allSatisfy { $0 >= before && $0 <= after })
+    }
+
     @MainActor @Test func queuedSeekCompletesWhileMainActorIsBusy() async throws {
         let player = StreamingPlayback(manualRendering: true, openReader: { _ in SeekBoundaryReader() })
         defer { player.close() }

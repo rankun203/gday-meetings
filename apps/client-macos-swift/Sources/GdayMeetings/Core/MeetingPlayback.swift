@@ -494,35 +494,15 @@ final class MeetingPlayback: ObservableObject {
                     }
                 }
                 try Task.checkCancellation()
+                // The transport samples about 20 times per second. A busy main actor receives
+                // only the newest clock sample, while errors and completion stay queued in order.
+                let updates = CoalescingMailbox<StreamingPlayback.Snapshot>()
                 transport.onUpdate = { [weak self] snapshot in
+                    guard updates.post(snapshot, reliable: snapshot.isEvent) else { return }
                     Task { @MainActor in
-                        guard let self, self.generation == operation else { return }
-                        let errors = self.trackErrors.merging(snapshot.trackErrors) { _, new in new }
-                        if self.trackErrors != errors { self.trackErrors = errors }
-                        if snapshot.requiresReload { self.transportNeedsReload = true }
-                        guard self.seekGeneration == snapshot.revision,
-                            !self.isSeeking
-                        else { return }
-                        self.currentTime = snapshot.time
-                        let playing = snapshot.playing && self.wantsPlayback && !self.isPlaybackBlocked
-                        if self.isPlaying != playing { self.isPlaying = playing }
-                        if snapshot.ended {
-                            if snapshot.error == nil, self.wantsPlayback, !self.isPlaybackBlocked,
-                                self.excerptIndex + 1 < self.excerptRanges.count
-                            {
-                                self.excerptIndex += 1
-                                self.excerptRange = self.excerptRanges[self.excerptIndex]
-                                self.seek(to: self.excerptRanges[self.excerptIndex].lowerBound)
-                            }
-                            else {
-                                self.hasEnded = true
-                                self.wantsPlayback = false
-                            }
-                        }
-                        if let error = snapshot.error {
-                            self.pause()
-                            self.errorMessage = error
-                        }
+                        let snapshots = updates.drain()
+                        guard let self else { return }
+                        for snapshot in snapshots { self.applyTransportUpdate(snapshot, operation: operation) }
                     }
                 }
                 let length = try await transport.prepare(files: readableFiles, unavailableTracks: preparationErrors)
@@ -559,6 +539,36 @@ final class MeetingPlayback: ObservableObject {
                 }
             }
             if !transferred { await transport.shutdown(removing: temporary) }
+        }
+    }
+
+    private func applyTransportUpdate(_ snapshot: StreamingPlayback.Snapshot, operation: UUID) {
+        guard generation == operation else { return }
+        let errors = trackErrors.merging(snapshot.trackErrors) { _, new in new }
+        if trackErrors != errors { trackErrors = errors }
+        if snapshot.requiresReload { transportNeedsReload = true }
+        guard seekGeneration == snapshot.revision,
+            !isSeeking
+        else { return }
+        progress.update(snapshot.time, at: snapshot.sampledAt)
+        let playing = snapshot.playing && wantsPlayback && !isPlaybackBlocked
+        if isPlaying != playing { isPlaying = playing }
+        if snapshot.ended {
+            if snapshot.error == nil, wantsPlayback, !isPlaybackBlocked,
+                excerptIndex + 1 < excerptRanges.count
+            {
+                excerptIndex += 1
+                excerptRange = excerptRanges[excerptIndex]
+                seek(to: excerptRanges[excerptIndex].lowerBound)
+            }
+            else {
+                hasEnded = true
+                wantsPlayback = false
+            }
+        }
+        if let error = snapshot.error {
+            pause()
+            errorMessage = error
         }
     }
 

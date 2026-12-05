@@ -1,13 +1,15 @@
 import Foundation
+import Synchronization
 
 /// A durable user request groups the existing per-meeting scheduler intents.
 /// It does not run work independently of the managed task queue.
-struct SearchIndexRebuild: Codable, Equatable {
+struct SearchIndexRebuild: Codable, Equatable, Sendable {
     enum State: String, Codable { case requested, running, completed, cancelled }
     var id = UUID()
     var state: State = .requested
     var modelSpace: String?
-    var meetings: [UUID]?
+    // A set keeps membership checks constant-time; it encodes as the same JSON array.
+    var meetings: Set<UUID>?
     var children: [UUID: UUID] = [:]
     var finished = 0
     var failed = 0
@@ -29,12 +31,92 @@ struct SearchIndexRebuild: Codable, Equatable {
     }
 }
 
+/// The outcome of one submitted rebuild write. Awaiting it never affects write order.
+final class SearchIndexRebuildWrite: Sendable {
+    private struct State {
+        var result: Result<Void, Error>?
+        var waiters: [CheckedContinuation<Void, Error>] = []
+    }
+    private let state = Mutex(State())
+
+    fileprivate func finish(_ result: Result<Void, Error>) {
+        let waiters = state.withLock { state in
+            state.result = result
+            defer { state.waiters = [] }
+            return state.waiters
+        }
+        for waiter in waiters { waiter.resume(with: result) }
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let result = state.withLock { state in
+                if state.result == nil { state.waiters.append(continuation) }
+                return state.result
+            }
+            if let result { continuation.resume(with: result) }
+        }
+    }
+}
+
+/// Writes rebuild snapshots on one serial queue, off the main actor. `submit` is synchronous,
+/// so queue order is exactly the order in which callers changed the in-memory request.
+final class SearchIndexRebuildWriter: Sendable {
+    private let queue = DispatchQueue(label: "com.gdaymeetings.search-rebuild", qos: .utility)
+    private let writes = Mutex(0)
+    private let beforeWrite = Mutex<(@Sendable (SearchIndexRebuild) -> Void)?>(nil)
+    var writeCount: Int { writes.withLock { $0 } }
+
+    /// Tests hold or observe the queue here to check ordering.
+    func setBeforeWrite(_ hook: (@Sendable (SearchIndexRebuild) -> Void)?) { beforeWrite.withLock { $0 = hook } }
+
+    func submit(_ request: SearchIndexRebuild, to url: URL) -> SearchIndexRebuildWrite {
+        let write = SearchIndexRebuildWrite()
+        queue.async {
+            write.finish(
+                Result {
+                    self.beforeWrite.withLock { $0 }?(request)
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = [.sortedKeys]
+                    try encoder.encode(request).write(to: url, options: .atomic)
+                    self.writes.withLock { $0 += 1 }
+                })
+        }
+        return write
+    }
+}
+
 extension LocalSearchController {
-    func saveRebuild(_ request: SearchIndexRebuild) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try encoder.encode(request).write(to: rebuildURL, options: .atomic)
+    /// Memory changes and the write is queued in one main-actor step, so admission checks never
+    /// read a state older than one already saved and files land in the same order.
+    /// A failed write restores the previous request unless a newer one replaced it.
+    @discardableResult func submitRebuild(_ request: SearchIndexRebuild) -> Task<Void, Error> {
+        let previous = rebuildRequest
         rebuildRequest = request
+        let write = rebuildWriter.submit(request, to: rebuildURL)
+        return Task { [weak self] in
+            do { try await write.value() }
+            catch {
+                if let self, self.rebuildRequest == request { self.rebuildRequest = previous }
+                throw error
+            }
+        }
+    }
+
+    func saveRebuild(_ request: SearchIndexRebuild) async throws {
+        try await submitRebuild(request).value
+    }
+
+    /// Creates a request from a synchronous command without waiting for the file.
+    /// The scan admits no children until `awaitRebuildCreation()` confirms the write.
+    func beginRebuild() {
+        rebuildCreation = submitRebuild(.init())
+    }
+
+    func awaitRebuildCreation() async throws {
+        guard let creation = rebuildCreation else { return }
+        defer { if rebuildCreation == creation { rebuildCreation = nil } }
+        try await creation.value
     }
 }
 
@@ -44,7 +126,7 @@ extension MeetingStore {
         // Persist cancellation first, so launch recovery cannot admit more children.
         request.state = .cancelled
         do {
-            try localSearch.saveRebuild(request)
+            try await localSearch.saveRebuild(request)
             localSearch.status = request.progress
             if !((await cancelManagedTaskBatch(request.id))) {
                 localSearch.error = managedTaskJournalError ?? "Couldn't cancel all rebuild tasks. Try again in Tasks."
@@ -56,8 +138,12 @@ extension MeetingStore {
     func refreshSearchIndexRebuild() async throws {
         guard let original = localSearch.rebuildRequest, original.isActive else { return }
         let tasks = try await managedTasksForBatch(original.id)
+        let present = await existingMeetings(original.meetings ?? [])
         guard var request = localSearch.rebuildRequest, request.id == original.id, request.isActive else { return }
-        request.meetings = request.meetings?.filter { containsMeeting(id: $0) }
+        // A set collected during the await came from the index and needs no filtering.
+        if let meetings = request.meetings, meetings == original.meetings {
+            request.meetings = meetings.intersection(present)
+        }
         request.finished = 0
         request.failed = 0
         request.cancelled = 0
@@ -80,6 +166,26 @@ extension MeetingStore {
         if let meetings = request.meetings, request.finished == meetings.count {
             request.state = .completed
         }
-        if request != localSearch.rebuildRequest { try localSearch.saveRebuild(request) }
+        if request != localSearch.rebuildRequest { try await localSearch.saveRebuild(request) }
+    }
+
+    /// Matches `containsMeeting` for many meetings with one index query off the main actor.
+    /// Only meetings missing from the index fall back to a file check.
+    func existingMeetings(_ ids: Set<UUID>) async -> Set<UUID> {
+        guard !ids.isEmpty else { return [] }
+        let loaded = ids.intersection(meetings.map(\.id))
+        let libraryIndex = libraryIndex
+        let directory = dataDirectory
+        return await Task.detached(priority: .utility) {
+            var present = ids.intersection((try? libraryIndex?.meetingIDs()) ?? []).union(loaded)
+            for id in ids.subtracting(present)
+            where FileManager.default.fileExists(
+                atPath: MeetingFolderStorage.folder(id: id, directory: directory)
+                    .appendingPathComponent("metadata.json").path)
+            {
+                present.insert(id)
+            }
+            return present
+        }.value
     }
 }

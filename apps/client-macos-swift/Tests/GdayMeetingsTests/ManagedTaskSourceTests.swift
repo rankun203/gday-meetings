@@ -145,7 +145,7 @@ import Testing
         let meetingID = await store.createMeeting(title: "Synthetic search meeting")
         var request = SearchIndexRebuild()
         request.meetings = [meetingID]
-        try store.localSearch.saveRebuild(request)
+        try await store.localSearch.saveRebuild(request)
         let batch = request.id
         let first = try #require(
             await store.queueSearchIndex(id: meetingID, revision: "one", force: true, batchID: batch))
@@ -174,12 +174,12 @@ import Testing
         let id = await store.createMeeting(title: "Synthetic recovery meeting")
         var request = SearchIndexRebuild()
         request.meetings = [id]
-        try store.localSearch.saveRebuild(request)
+        try await store.localSearch.saveRebuild(request)
         let child = try #require(
             await store.queueSearchIndex(id: id, revision: "source", force: true, batchID: request.id))
         // Simulate termination after the durable cancel marker but before child cancellation.
         request.state = .cancelled
-        try store.localSearch.saveRebuild(request)
+        try await store.localSearch.saveRebuild(request)
         #expect(await store.queueSearchIndex(id: id, revision: "new source", force: true, batchID: request.id) == nil)
         store.isSchedulingManagedTasks = false
         await store.recoverUnfinishedManagedTasks()
@@ -210,7 +210,7 @@ import Testing
         try await store.restoreManagedTasks()
         var replacement = SearchIndexRebuild()
         replacement.meetings = [meetingID]
-        try store.localSearch.saveRebuild(replacement)
+        try await store.localSearch.saveRebuild(replacement)
         #expect(
             await store.queueSearchIndex(id: meetingID, revision: "source", force: true, batchID: replacement.id) == nil
         )

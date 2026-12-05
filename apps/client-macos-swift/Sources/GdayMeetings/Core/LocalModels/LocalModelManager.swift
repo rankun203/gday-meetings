@@ -132,13 +132,15 @@ final class LocalModelManager: ObservableObject {
         legacyRoot: URL? = nil,
         descriptor: @escaping (LocalModelID) -> LocalModelDescriptor = LocalModelRegistry.descriptor,
         preparer: LocalModelFiles.Preparer? = nil,
-        remover: LocalModelFiles.Remover? = nil
+        remover: LocalModelFiles.Remover? = nil,
+        downloadOrigin: String = "https://huggingface.co"
     ) {
         self.descriptor = descriptor
         self.root = root
         self.storageAvailable = storageAvailable
         self.legacyRoot = legacyRoot
-        worker = LocalModelFiles(root: self.root, preparer: preparer, remover: remover)
+        worker = LocalModelFiles(
+            root: self.root, preparer: preparer, remover: remover, downloadOrigin: downloadOrigin)
         for id in LocalModelID.allCases {
             states[id] = .init(totalBytes: descriptor(id).downloadBytes)
         }
@@ -200,6 +202,8 @@ final class LocalModelManager: ObservableObject {
         return await health(for: id)
     }
 
+    static let downloadProgressInterval = Duration.milliseconds(100)
+
     func download(_ id: LocalModelID) { start(id, download: true) }
     func retry(_ id: LocalModelID) { start(id, download: true) }
     func verify(_ id: LocalModelID) { start(id, download: false) }
@@ -217,9 +221,15 @@ final class LocalModelManager: ObservableObject {
             do {
                 try await prepareStorage()
                 if download {
+                    // URLSession reports every 16-64 KB. Every `states` change invalidates all
+                    // observers, so byte progress reaches the main actor at most at the UI rate.
+                    // Phase changes, completion and failure below are published immediately.
+                    let progress = CoalescingMailbox<Int64>()
                     try await worker.install(descriptor, directory: directory) { [weak self] count in
+                        guard progress.post(count) else { return }
                         Task { @MainActor in
-                            guard let self, self.operations[id] == operation,
+                            try? await Task.sleep(for: Self.downloadProgressInterval)
+                            guard let count = progress.drain().last, let self, self.operations[id] == operation,
                                 self.state(for: id).phase == .downloading
                             else { return }
                             self.states[id]?.completedBytes = max(self.state(for: id).completedBytes, count)
@@ -579,8 +589,15 @@ actor LocalModelFiles {
         else { return nil }
         return try? JSONDecoder().decode(ValidationReceipt.self, from: bytes)
     }
-    init(root: URL, preparer: Preparer? = nil, remover: Remover? = nil) {
+    /// Tests serve downloads from a loopback fixture; the app always uses Hugging Face.
+    let downloadOrigin: String
+
+    init(
+        root: URL, preparer: Preparer? = nil, remover: Remover? = nil,
+        downloadOrigin: String = "https://huggingface.co"
+    ) {
         self.root = root
+        self.downloadOrigin = downloadOrigin
         self.preparer = preparer
         self.remover = remover
     }
@@ -713,7 +730,7 @@ actor LocalModelFiles {
             if try !matches(asset, at: object) {
                 let url = URL(
                     string:
-                        "https://huggingface.co/\(descriptor.repository)/resolve/\(descriptor.revision)/\(asset.remotePath)"
+                        "\(downloadOrigin)/\(descriptor.repository)/resolve/\(descriptor.revision)/\(asset.remotePath)"
                 )!
                 let base = completed
                 let (temporary, response) = try await LocalModelDownload.download(

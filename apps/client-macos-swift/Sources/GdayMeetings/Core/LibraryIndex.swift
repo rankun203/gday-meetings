@@ -304,6 +304,23 @@ final class LibraryIndex: @unchecked Sendable {
         bind(id.uuidString, 1, stmt)
         return sqlite3_step(stmt) == SQLITE_ROW ? try decode(stmt) : nil
     }
+    /// Identifies every indexed meeting in one query, for bookkeeping over many meetings.
+    func meetingIDs() throws -> Set<UUID> {
+        lock.lock()
+        defer { lock.unlock() }
+        let stmt = try statement("SELECT id FROM meetings")
+        defer { release(stmt) }
+        var ids = Set<UUID>()
+        var status = sqlite3_step(stmt)
+        while status == SQLITE_ROW {
+            if let text = sqlite3_column_text(stmt, 0), let id = UUID(uuidString: String(cString: text)) {
+                ids.insert(id)
+            }
+            status = sqlite3_step(stmt)
+        }
+        guard status == SQLITE_DONE else { throw failure() }
+        return ids
+    }
     private func decode(_ stmt: OpaquePointer) throws -> MeetingListEntry {
         let count = Int(sqlite3_column_bytes(stmt, 0))
         return try JSONDecoder().decode(

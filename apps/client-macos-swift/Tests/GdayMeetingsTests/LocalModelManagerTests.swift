@@ -1,3 +1,4 @@
+import Combine
 import CoreML
 import CryptoKit
 import FluidAudio
@@ -124,6 +125,73 @@ private final class ModelDownloadObservations: @unchecked Sendable {
         #expect(try Data(contentsOf: retried).count == Int(expected))
         try FileManager.default.removeItem(at: retried)
         #expect(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
+    }
+
+    /// Byte progress is coalesced to the UI rate; phase changes still publish immediately.
+    @Test func downloadProgressPublishesAtUIRateAndCompletionImmediately() async throws {
+        let chunk = Data(repeating: 7, count: 65_536)
+        let chunks = 64
+        let fixture = try HTTPFixture { request in
+            request.target.contains("missing")
+                ? .init(status: 404, body: "Not found")
+                : .init(bodyChunks: Array(repeating: chunk, count: chunks), chunkDelay: 0.02)
+        }
+        try await fixture.start()
+        defer { fixture.stop() }
+        var payload = Data()
+        for _ in 0..<chunks { payload.append(chunk) }
+        let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        func model(_ id: LocalModelID) -> LocalModelDescriptor {
+            .init(
+                id: id, title: "Synthetic", repository: "synthetic/model", revision: "pinned",
+                assets: [
+                    .init(
+                        path: "Model.mlmodelc/data",
+                        remotePath: id == .granite97M ? "missing" : "Model.mlmodelc/data",
+                        bytes: Int64(payload.count),
+                        // A distinct object forces a request instead of reusing the first download.
+                        digest: id == .granite97M ? String(repeating: "0", count: 64) : digest)
+                ], modelNames: ["Model"])
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = LocalModelManager(
+            root: root, descriptor: model, preparer: { _, _ in [:] }, downloadOrigin: fixture.origin)
+        var phases: [LocalModelPhase] = []
+        var progressPublishes = 0
+        var observedBytes: [Int64] = []
+        let observation = manager.$states.sink { states in
+            guard let state = states[.community1] else { return }
+            if phases.last != state.phase { phases.append(state.phase) }
+            if state.phase == .downloading {
+                progressPublishes += 1
+                observedBytes.append(state.completedBytes)
+            }
+        }
+        defer { observation.cancel() }
+        let clock = ContinuousClock()
+        let started = clock.now
+        manager.download(.community1)
+        #expect(
+            try await waitForMainActorTestCondition(timeout: .seconds(10)) {
+                manager.state(for: .community1).phase == .ready
+            })
+        let elapsed = started.duration(to: clock.now)
+        let ceiling = Int(elapsed / LocalModelManager.downloadProgressInterval) + 3
+        // URLSession reports at least once per 64 KB chunk; publishes follow the clock instead.
+        #expect(progressPublishes <= ceiling)
+        #expect(progressPublishes < chunks / 2)
+        #expect(observedBytes.contains { $0 > 0 && $0 < Int64(payload.count) })
+        #expect(zip(observedBytes, observedBytes.dropFirst()).allSatisfy { $0 <= $1 })
+        #expect(phases == [.missing, .downloading, .verifying, .ready])
+        #expect(manager.state(for: .community1).completedBytes == Int64(payload.count))
+
+        manager.download(.granite97M)
+        #expect(
+            try await waitForMainActorTestCondition(timeout: .seconds(10)) {
+                manager.state(for: .granite97M).phase == .failed
+            })
+        #expect(manager.state(for: .granite97M).message == LocalModelError.download(404).errorDescription)
     }
 
     private let bytes = Data("synthetic model".utf8)

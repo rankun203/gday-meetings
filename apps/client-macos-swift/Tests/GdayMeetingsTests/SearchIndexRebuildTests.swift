@@ -1,10 +1,20 @@
+import Combine
 import Foundation
 import Testing
 
 @testable import GdayMeetings
 
+private final class WrittenStates: @unchecked Sendable {
+    private let lock = NSLock()
+    private var states: [SearchIndexRebuild.State] = []
+    func append(_ state: SearchIndexRebuild.State) { lock.withLock { states.append(state) } }
+    var snapshot: [SearchIndexRebuild.State] { lock.withLock { states } }
+}
+
+@MainActor private final class Opened { var value = false }
+
 @MainActor struct SearchIndexRebuildTests {
-    @Test func requestAndCancellationSurviveControllerReload() throws {
+    @Test func requestAndCancellationSurviveControllerReload() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -14,11 +24,11 @@ import Testing
         request.meetings = [meeting]
         request.children[meeting] = UUID()
         request.state = .running
-        try controller.saveRebuild(request)
+        try await controller.saveRebuild(request)
         let resumed = LocalSearchController(directory: root, indexDirectory: root)
         #expect(resumed.rebuildRequest == request)
         request.state = .cancelled
-        try resumed.saveRebuild(request)
+        try await resumed.saveRebuild(request)
         let cancelled = LocalSearchController(directory: root, indexDirectory: root)
         #expect(cancelled.rebuildRequest?.id == request.id)
         #expect(cancelled.rebuildRequest?.isActive == false)
@@ -26,6 +36,162 @@ import Testing
         var early = SearchIndexRebuild()
         early.state = .cancelled
         #expect(early.progress == "Rebuild cancelled.")
+    }
+
+    /// A running snapshot whose write is still waiting cannot land after a later cancellation:
+    /// each save queues its write in the same main-actor step that changes memory.
+    @Test func cancellationIsTheDurableStateAfterABlockedRunningSave() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = LocalSearchController(directory: root, indexDirectory: root)
+        let gate = DispatchSemaphore(value: 0)
+        let written = WrittenStates()
+        controller.rebuildWriter.setBeforeWrite { request in
+            if request.state == .running { gate.wait() }
+            written.append(request.state)
+        }
+        var running = SearchIndexRebuild()
+        running.meetings = Set((0..<2000).map { _ in UUID() })
+        running.state = .running
+        var cancelled = running
+        cancelled.state = .cancelled
+        let runningSave = Task { try await controller.saveRebuild(running) }
+        #expect(try await waitForMainActorTestCondition { controller.rebuildRequest?.state == .running })
+        let cancelSave = Task { try await controller.saveRebuild(cancelled) }
+        #expect(try await waitForMainActorTestCondition { controller.rebuildRequest?.state == .cancelled })
+        gate.signal()
+        try await runningSave.value
+        try await cancelSave.value
+        #expect(written.snapshot == [.running, .cancelled])
+        #expect(controller.rebuildRequest?.state == .cancelled)
+        let reloaded = LocalSearchController(directory: root, indexDirectory: root)
+        #expect(reloaded.rebuildRequest?.state == .cancelled)
+        #expect(reloaded.rebuildRequest?.meetings == running.meetings)
+
+        let missing = root.appendingPathComponent("missing", isDirectory: true)
+        let unwritable = LocalSearchController(directory: missing, indexDirectory: root)
+        await #expect(throws: (any Error).self) { try await unwritable.saveRebuild(running) }
+        #expect(unwritable.rebuildRequest == nil)
+    }
+
+    /// Creating a rebuild returns at once even behind a slow manifest write; the scan's
+    /// admission gate opens only after the creation write succeeds, and a failure restores memory.
+    @Test func rebuildCreationDoesNotBlockAndGatesAdmissionOnItsWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controller = LocalSearchController(directory: root, indexDirectory: root)
+        let gate = DispatchSemaphore(value: 0)
+        controller.rebuildWriter.setBeforeWrite { _ in gate.wait() }
+        var previous = SearchIndexRebuild()
+        previous.state = .completed
+        controller.submitRebuild(previous)
+        let clock = ContinuousClock()
+        let started = clock.now
+        controller.beginRebuild()
+        #expect(started.duration(to: clock.now) < .milliseconds(100))
+        #expect(controller.rebuildRequest?.isActive == true)
+        let opened = Opened()
+        let admission = Task {
+            try await controller.awaitRebuildCreation()
+            opened.value = true
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!opened.value)
+        gate.signal()
+        gate.signal()
+        try await admission.value
+        #expect(opened.value)
+        #expect(controller.rebuildCreation == nil)
+        controller.rebuildWriter.setBeforeWrite(nil)
+
+        let missing = root.appendingPathComponent("missing", isDirectory: true)
+        let unwritable = LocalSearchController(directory: missing, indexDirectory: root)
+        unwritable.beginRebuild()
+        await #expect(throws: (any Error).self) { try await unwritable.awaitRebuildCreation() }
+        #expect(unwritable.rebuildRequest == nil)
+    }
+
+    /// Retry loads the meeting from disk first, so a meeting missing from the index still re-queues.
+    @Test func retryRequeuesSearchForMeetingMissingFromIndex() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(dataDirectory: root)
+        await store.managedTaskPreparation?.value
+        store.isSchedulingManagedTasks = true
+        let provider = ServiceProvider(kind: .localSearch)
+        store.settings.serviceProviders = [provider]
+        store.settings.searchProviderID = provider.id
+        let id = await store.createMeeting(title: "Synthetic unindexed meeting")
+        try store.libraryIndex?.remove(id: id)
+        store.meetings = []
+        #expect(try store.libraryIndex?.entry(id: id) == nil)
+        var failed = ManagedTaskRecord(kind: .searchIndex, meetingID: id, meetingTitle: "Synthetic unindexed meeting")
+        failed.providerID = provider.id
+        failed.searchIndexRevision = "old source"
+        failed.state = .failed
+        failed.finishedAt = Date()
+        let record = failed
+        let journal = store.managedTaskJournal
+        try await store.managedTaskIO.perform { try journal.upsert(record) }
+        try await store.restoreManagedTasks()
+        #expect(store.managedTask(id: failed.id).map(store.canRetryManagedTask) == true)
+        await store.retryManagedTaskCommand(id: failed.id)
+        let retried = try #require(store.managedTask(id: failed.id))
+        #expect(retried.state == .queued)
+        #expect(retried.meetingTitle == "Synthetic unindexed meeting")
+        #expect(retried.searchIndexRevision != "old source")
+    }
+
+    @Test func refreshDropsDeletedMeetingsWithOneIndexQuery() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(dataDirectory: root)
+        await store.managedTaskPreparation?.value
+        store.isSchedulingManagedTasks = true
+        let kept = await store.createMeeting(title: "Synthetic kept meeting")
+        let unloaded = await store.createMeeting(title: "Synthetic unloaded meeting")
+        store.meetings.removeAll { $0.id == unloaded }
+        #expect(try store.libraryIndex?.meetingIDs().isSuperset(of: [kept, unloaded]) == true)
+        var request = SearchIndexRebuild()
+        request.meetings = [kept, unloaded, UUID()]
+        request.state = .running
+        try await store.localSearch.saveRebuild(request)
+        try await store.refreshSearchIndexRebuild()
+        #expect(store.localSearch.rebuildRequest?.meetings == [kept, unloaded])
+        #expect(!store.meetings.contains { $0.id == unloaded })
+    }
+
+    /// A scan enqueues from index entries: no meeting load, no `meetings` publish, and
+    /// one scheduling pass for the batch instead of one per meeting.
+    @Test func searchEnqueueUsesIndexTitleWithoutLoadingOrScheduling() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(dataDirectory: root)
+        await store.managedTaskPreparation?.value
+        store.isSchedulingManagedTasks = true
+        let provider = ServiceProvider(kind: .localSearch)
+        store.settings.serviceProviders = [provider]
+        store.settings.searchProviderID = provider.id
+        var ids: [UUID] = []
+        for index in 0..<10 { ids.append(await store.createMeeting(title: "Synthetic meeting \(index)")) }
+        store.meetings = []
+        var publishes = 0
+        let observation = store.$meetings.dropFirst().sink { _ in publishes += 1 }
+        defer { observation.cancel() }
+        store.managedTaskStartRequested = false
+        for (index, id) in ids.enumerated() {
+            let title = index == 0 ? nil : "Synthetic meeting \(index)"
+            let task = try #require(
+                await store.queueSearchIndex(id: id, title: title, revision: "source", startsTasks: false))
+            #expect(store.managedTask(id: task)?.meetingTitle == "Synthetic meeting \(index)")
+        }
+        #expect(publishes == 0)
+        #expect(store.meetings.isEmpty)
+        #expect(!store.managedTaskStartRequested)
+        // A meeting that is neither loaded nor indexed is not enqueued.
+        #expect(await store.queueSearchIndex(id: UUID(), revision: "source") == nil)
     }
 
     @Test func rebuildProgressRecoversCompletedChildrenFromJournal() async throws {
@@ -38,7 +204,7 @@ import Testing
         var request = SearchIndexRebuild()
         request.meetings = [id]
         request.state = .running
-        try store.localSearch.saveRebuild(request)
+        try await store.localSearch.saveRebuild(request)
         var child = ManagedTaskRecord(kind: .searchIndex, meetingID: id, meetingTitle: "Synthetic rebuild meeting")
         child.batchID = request.id
         child.state = .completed
@@ -65,7 +231,7 @@ import Testing
         child.batchID = request.id
         child.state = .cancelled
         child.userStopped = false
-        try store.localSearch.saveRebuild(request)
+        try await store.localSearch.saveRebuild(request)
         let superseded = child
         let journal = store.managedTaskJournal
         try await store.managedTaskIO.perform { try journal.upsert(superseded) }

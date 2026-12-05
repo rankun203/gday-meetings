@@ -36,6 +36,8 @@ final class LocalSearchController: ObservableObject {
     var observedSearchConfiguration: String?
     @Published var rebuildRequest: SearchIndexRebuild?
     let rebuildURL: URL
+    let rebuildWriter = SearchIndexRebuildWriter()
+    var rebuildCreation: Task<Void, Error>?
     private let directory: URL
     private let indexDirectory: URL
     private let makeEncoder: @MainActor (SemanticModelID, CoreMLSemanticEmbedding.Usage) -> any SemanticEmbedding
@@ -386,14 +388,8 @@ extension MeetingStore {
         controller.scanRequested = true
         controller.scanRequestedAt = .now
         if rebuild, controller.rebuildRequest?.isActive != true {
-            do {
-                try controller.saveRebuild(.init())
-                controller.status = "Preparing rebuild…"
-            }
-            catch {
-                controller.error = error.localizedDescription
-                return
-            }
+            controller.beginRebuild()
+            controller.status = "Preparing rebuild…"
         }
         guard recordingID == nil, !isStartingRecording, !isFinalizingRecording else {
             controller.deferredRecordingChanges = true
@@ -433,7 +429,10 @@ extension MeetingStore {
                     controller.status = "Waiting for \(model.title). Download or verify it in Service Providers."
                     return
                 }
+                // Queued tasks are admitted once per page; a failed pass still admits what it queued.
+                var unscheduledTasks = false
                 do {
+                    try await controller.awaitRebuildCreation()
                     let provider = try await controller.indexingProvider(selected, retainingResources: false)
                     try await self.refreshSearchIndexRebuild()
                     if var request = controller.rebuildRequest, request.isActive {
@@ -444,26 +443,46 @@ extension MeetingStore {
                             request.modelSpace = model.space
                             if request.meetings == nil {
                                 request.meetings = try await Task.detached(priority: .utility) {
-                                    var ids: [UUID] = []
-                                    var cursor: MeetingListEntry?
-                                    while true {
-                                        let page = try libraryIndex.page(after: cursor, limit: 200)
-                                        guard !page.isEmpty else { return ids }
-                                        ids.append(contentsOf: page.map(\.id))
-                                        cursor = page.last
-                                    }
+                                    try libraryIndex.meetingIDs()
                                 }.value
                             }
                             if controller.rebuildRequest?.id == request.id,
                                 controller.rebuildRequest?.isActive == true
                             {
                                 request.state = .running
-                                try controller.saveRebuild(request)
+                                try await controller.saveRebuild(request)
                             }
                         }
                     }
                     var cursor: MeetingListEntry?
                     var pending = 0
+                    // Children are recoverable from the task journal (`refreshSearchIndexRebuild`), so
+                    // the request records them once per page and writes them every 200 children.
+                    var queuedChildren: [(batch: UUID, meeting: UUID, task: UUID)] = []
+                    var unsavedChildren = 0
+                    @MainActor func recordChildren(flush: Bool = false) async throws {
+                        let queued = queuedChildren
+                        queuedChildren = []
+                        guard var request = controller.rebuildRequest, request.isActive else { return }
+                        // A child of a replaced request stays in the journal under its own batch.
+                        for child in queued where child.batch == request.id {
+                            request.children[child.meeting] = child.task
+                            unsavedChildren += 1
+                        }
+                        if unsavedChildren >= 200 || (flush && unsavedChildren > 0) {
+                            unsavedChildren = 0
+                            try await controller.saveRebuild(request)
+                        }
+                        else if request != controller.rebuildRequest {
+                            controller.rebuildRequest = request
+                        }
+                    }
+                    // One scheduling pass admits each page of queued tasks.
+                    @MainActor func scheduleQueuedTasks() async {
+                        guard unscheduledTasks else { return }
+                        unscheduledTasks = false
+                        await self.startManagedTasks()
+                    }
                     scan: while !Task.isCancelled {
                         let after = cursor
                         let entries = try await Task.detached(priority: .utility) {
@@ -476,11 +495,9 @@ extension MeetingStore {
                                 controller.deferredRecordingChanges = true
                                 return
                             }
-                            guard self.selectedSearchProvider == selected else {
-                                controller.scanRequested = true
-                                break scan
-                            }
-                            if controller.scanRequestedAt != sourceRequest {
+                            guard self.selectedSearchProvider == selected,
+                                controller.scanRequestedAt == sourceRequest
+                            else {
                                 controller.scanRequested = true
                                 break scan
                             }
@@ -499,19 +516,22 @@ extension MeetingStore {
                                 entry.id, space: model.space, fingerprint: fingerprint) || batch != nil
                             {
                                 pending += 1
+                                // The index entry supplies the title, so enqueueing never loads the meeting.
                                 let taskID = await self.queueSearchIndex(
-                                    id: entry.id, revision: model.space + ":" + fingerprint,
-                                    force: batch != nil, batchID: batch)
-                                if let batch, let taskID, var request = controller.rebuildRequest,
-                                    request.id == batch, request.isActive
-                                {
-                                    request.children[entry.id] = taskID
-                                    try controller.saveRebuild(request)
+                                    id: entry.id, title: entry.title, revision: model.space + ":" + fingerprint,
+                                    force: batch != nil, batchID: batch, startsTasks: false)
+                                if let taskID {
+                                    unscheduledTasks = true
+                                    if let batch { queuedChildren.append((batch, entry.id, taskID)) }
                                 }
                             }
                         }
+                        try await recordChildren()
+                        await scheduleQueuedTasks()
                         cursor = entries.last
                     }
+                    try await recordChildren(flush: true)
+                    await scheduleQueuedTasks()
                     try await self.refreshSearchIndexRebuild()
                     if let request = controller.rebuildRequest, request.isActive {
                         controller.status = request.progress
@@ -531,6 +551,7 @@ extension MeetingStore {
                 catch {
                     if !Task.isCancelled { controller.error = error.localizedDescription }
                 }
+                if unscheduledTasks { await self.startManagedTasks() }
             }
         }
     }

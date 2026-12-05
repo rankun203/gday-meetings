@@ -45,11 +45,13 @@ extension MeetingStore {
         }
     }
 
-    @discardableResult func queueSearchIndex(id: UUID, revision: String, force: Bool = false, batchID: UUID? = nil)
-        async -> UUID?
-    {
+    @discardableResult func queueSearchIndex(
+        id: UUID, title: String? = nil, revision: String, force: Bool = false, batchID: UUID? = nil,
+        startsTasks: Bool = true
+    ) async -> UUID? {
         await enqueueCommand(kind: .searchIndex, meetingID: id) {
-            await self.queueSearchIndexCommand(id: id, revision: revision, force: force, batchID: batchID)
+            await self.queueSearchIndexCommand(
+                id: id, title: title, revision: revision, force: force, batchID: batchID, startsTasks: startsTasks)
         }
     }
 
