@@ -38,6 +38,11 @@ final class LocalSearchController: ObservableObject {
     let rebuildURL: URL
     let rebuildWriter = SearchIndexRebuildWriter()
     var rebuildCreation: Task<Void, Error>?
+    /// The request as last written. `rebuildRequest` runs ahead of it while a write is pending,
+    /// so it can suspend admission, but only a committed state may cancel children durably.
+    var durableRebuildRequest: SearchIndexRebuild?
+    var rebuildWriteSequence = 0
+    var durableRebuildSequence = 0
     private let directory: URL
     private let indexDirectory: URL
     private let makeEncoder: @MainActor (SemanticModelID, CoreMLSemanticEmbedding.Usage) -> any SemanticEmbedding
@@ -62,6 +67,7 @@ final class LocalSearchController: ObservableObject {
         if FileManager.default.fileExists(atPath: rebuildURL.path) {
             do {
                 rebuildRequest = try JSONDecoder().decode(SearchIndexRebuild.self, from: Data(contentsOf: rebuildURL))
+                durableRebuildRequest = rebuildRequest
             }
             catch { self.error = error.localizedDescription }
         }

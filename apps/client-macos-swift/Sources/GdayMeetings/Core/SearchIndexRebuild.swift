@@ -64,18 +64,20 @@ final class SearchIndexRebuildWrite: Sendable {
 final class SearchIndexRebuildWriter: Sendable {
     private let queue = DispatchQueue(label: "com.gdaymeetings.search-rebuild", qos: .utility)
     private let writes = Mutex(0)
-    private let beforeWrite = Mutex<(@Sendable (SearchIndexRebuild) -> Void)?>(nil)
+    private let beforeWrite = Mutex<(@Sendable (SearchIndexRebuild) throws -> Void)?>(nil)
     var writeCount: Int { writes.withLock { $0 } }
 
     /// Tests hold or observe the queue here to check ordering.
-    func setBeforeWrite(_ hook: (@Sendable (SearchIndexRebuild) -> Void)?) { beforeWrite.withLock { $0 = hook } }
+    func setBeforeWrite(_ hook: (@Sendable (SearchIndexRebuild) throws -> Void)?) {
+        beforeWrite.withLock { $0 = hook }
+    }
 
     func submit(_ request: SearchIndexRebuild, to url: URL) -> SearchIndexRebuildWrite {
         let write = SearchIndexRebuildWrite()
         queue.async {
             write.finish(
                 Result {
-                    self.beforeWrite.withLock { $0 }?(request)
+                    try self.beforeWrite.withLock { $0 }?(request)
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys]
                     try encoder.encode(request).write(to: url, options: .atomic)
@@ -93,9 +95,18 @@ extension LocalSearchController {
     @discardableResult func submitRebuild(_ request: SearchIndexRebuild) -> Task<Void, Error> {
         let previous = rebuildRequest
         rebuildRequest = request
+        rebuildWriteSequence += 1
+        let sequence = rebuildWriteSequence
         let write = rebuildWriter.submit(request, to: rebuildURL)
         return Task { [weak self] in
-            do { try await write.value() }
+            do {
+                try await write.value()
+                // Writes finish in queue order; a later success already covers earlier ones.
+                if let self, sequence > self.durableRebuildSequence {
+                    self.durableRebuildSequence = sequence
+                    self.durableRebuildRequest = request
+                }
+            }
             catch {
                 if let self, self.rebuildRequest == request { self.rebuildRequest = previous }
                 throw error
@@ -121,6 +132,22 @@ extension LocalSearchController {
 }
 
 extension MeetingStore {
+    /// True only when neither the in-memory nor the written request keeps this batch active.
+    /// A cancellation still being written suspends admission (`isSearchRebuildActive`) but does
+    /// not cancel children: if the write fails, the rebuild resumes with its children intact.
+    func isSearchRebuildCancelled(_ batchID: UUID) -> Bool {
+        !isSearchRebuildActive(batchID)
+            && !(localSearch.durableRebuildRequest?.id == batchID
+                && localSearch.durableRebuildRequest?.isActive == true)
+    }
+
+    /// The written, active batch whose in-memory request is no longer active; its children wait.
+    var searchRebuildPendingCancellation: UUID? {
+        guard let durable = localSearch.durableRebuildRequest, durable.isActive, !isSearchRebuildActive(durable.id)
+        else { return nil }
+        return durable.id
+    }
+
     func cancelSearchIndexRebuild() async {
         guard var request = localSearch.rebuildRequest, request.isActive else { return }
         // Persist cancellation first, so launch recovery cannot admit more children.

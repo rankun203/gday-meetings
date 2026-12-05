@@ -595,6 +595,7 @@ extension MeetingStore {
                 // Waiting tasks are filtered out rather than skipped so they never block tasks behind them.
                 let waitsForPower = automaticDiarizationWaitsForPowerAdapter
                 let diarizationEnabled = settings.automaticDiarizationEnabled
+                let suspendedBatch = searchRebuildPendingCancellation
                 let excludedMeetings = deletingMeetingIDs.map { ManagedTaskIndex.literal($0.uuidString) }.joined(
                     separator: ",")
                 let deletionPredicate = excludedMeetings.isEmpty ? "" : " AND meeting NOT IN (\(excludedMeetings))"
@@ -606,6 +607,7 @@ extension MeetingStore {
                         admitting: {
                             !(waitsForPower
                                 && Self.waitsForPowerAdapter($0, automaticDiarizationEnabled: diarizationEnabled))
+                                && (suspendedBatch == nil || $0.batchID != suspendedBatch)
                         })
                 }
                 catch {
@@ -634,8 +636,10 @@ extension MeetingStore {
                     let id = candidate.id
                     var task = candidate
                     cacheManagedTask(task)
+                    // A cancellation still being written holds the child; the next read filters it out.
+                    if let batchID = task.batchID, batchID == searchRebuildPendingCancellation { continue }
                     if managedTaskStopRequests.contains(id)
-                        || task.batchID.map({ !isSearchRebuildActive($0) }) == true
+                        || task.batchID.map(isSearchRebuildCancelled) == true
                         || (task.pipelineID == nil && task.kind == .summary && task.isAutomatic
                             && !settings.autoSummarize)
                         || (task.pipelineID == nil && task.kind == .diarization && task.isAutomatic
@@ -702,7 +706,7 @@ extension MeetingStore {
                 throw ServiceError("Couldn’t read this meeting. Check that the library is available, then retry.")
             }
             try Task.checkCancellation()
-            if let batchID = task.batchID, !isSearchRebuildActive(batchID) { throw CancellationError() }
+            if let batchID = task.batchID, isSearchRebuildCancelled(batchID) { throw CancellationError() }
             if try meeting.completedTaskIDs[task.kind.rawValue] == task.id
                 || (task.kind == .summary && hasCompletedSummary(taskID: task.id, meetingID: task.meetingID))
             {
@@ -1330,7 +1334,7 @@ extension MeetingStore {
             guard original.state != .completed,
                 !(original.state == .cancelled && original.recovery == .none)
             else { continue }
-            if let batchID = original.batchID, !isSearchRebuildActive(batchID),
+            if let batchID = original.batchID, isSearchRebuildCancelled(batchID),
                 original.state.isActive || original.state == .paused
             {
                 await cancelManagedTaskCommand(id: original.id)

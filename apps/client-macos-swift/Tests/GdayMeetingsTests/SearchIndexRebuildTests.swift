@@ -113,6 +113,66 @@ private final class WrittenStates: @unchecked Sendable {
         #expect(unwritable.rebuildRequest == nil)
     }
 
+    /// A cancellation waiting on its manifest write suspends admission and holds queued children.
+    /// If the write fails, memory restores the active rebuild and its children are untouched;
+    /// if it succeeds, the children are cancelled only after the write commits.
+    @Test(arguments: [false, true])
+    func pendingCancellationHoldsChildrenUntilItsWriteCommits(writeSucceeds: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(dataDirectory: root)
+        await store.managedTaskPreparation?.value
+        store.isSchedulingManagedTasks = true
+        let provider = ServiceProvider(kind: .localSearch)
+        store.settings.serviceProviders = [provider]
+        store.settings.searchProviderID = provider.id
+        let first = await store.createMeeting(title: "Synthetic first meeting")
+        let second = await store.createMeeting(title: "Synthetic second meeting")
+        var request = SearchIndexRebuild()
+        request.meetings = [first, second]
+        request.state = .running
+        try await store.localSearch.saveRebuild(request)
+        let child = try #require(
+            await store.queueSearchIndex(id: first, revision: "source", force: true, batchID: request.id))
+        let gate = DispatchSemaphore(value: 0)
+        store.localSearch.rebuildWriter.setBeforeWrite { written in
+            guard written.state == .cancelled else { return }
+            gate.wait()
+            if !writeSucceeds { throw CocoaError(.fileWriteNoPermission) }
+        }
+        let cancellation = Task { await store.cancelSearchIndexRebuild() }
+        #expect(try await waitForMainActorTestCondition { store.localSearch.rebuildRequest?.state == .cancelled })
+
+        // While the write is pending: no new children, and a scheduling pass neither starts nor cancels.
+        #expect(!store.isSearchRebuildActive(request.id))
+        #expect(!store.isSearchRebuildCancelled(request.id))
+        #expect(await store.queueSearchIndex(id: second, revision: "source", force: true, batchID: request.id) == nil)
+        store.isSchedulingManagedTasks = false
+        await store.startManagedTasks()
+        store.isSchedulingManagedTasks = true
+        #expect(store.managedTask(id: child)?.state == .queued)
+        #expect(store.managedTask(id: child)?.userStopped == false)
+
+        gate.signal()
+        await cancellation.value
+        if writeSucceeds {
+            #expect(store.localSearch.durableRebuildRequest?.state == .cancelled)
+            #expect(store.isSearchRebuildCancelled(request.id))
+            #expect(store.managedTask(id: child)?.state == .cancelled)
+            #expect(store.managedTask(id: child)?.userStopped == true)
+        }
+        else {
+            #expect(store.localSearch.rebuildRequest?.state == .running)
+            #expect(store.localSearch.error != nil)
+            #expect(store.isSearchRebuildActive(request.id))
+            #expect(store.managedTask(id: child)?.state == .queued)
+            #expect(store.managedTask(id: child)?.userStopped == false)
+            store.localSearch.rebuildWriter.setBeforeWrite(nil)
+            #expect(
+                await store.queueSearchIndex(id: second, revision: "source", force: true, batchID: request.id) != nil)
+        }
+    }
+
     /// Retry loads the meeting from disk first, so a meeting missing from the index still re-queues.
     @Test func retryRequeuesSearchForMeetingMissingFromIndex() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
