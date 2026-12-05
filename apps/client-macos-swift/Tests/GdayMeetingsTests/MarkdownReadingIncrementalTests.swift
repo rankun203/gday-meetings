@@ -367,4 +367,36 @@ import Testing
         await second.waitForRender()
         #expect(second.string.contains("Image unavailable"))
     }
+
+    @Test func aThumbnailFailureDuringARenderStillShowsTheFallback() async throws {
+        let root = try NotesImageTests().directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = try NotesImageStore.write(NotesImageTests().png(), filename: "late.png", directory: root)
+        let options = MarkdownReadingOptions(
+            timestamps: false, emptyMessage: "", directory: root, interactiveTasks: false)
+        let (window, _, text) = host()
+        defer { window.close() }
+        // The decoder waits until released, then fails.
+        let (released, release) = AsyncStream<Void>.makeStream()
+        text.loadThumbnail = { _ in
+            for await _ in released { break }
+            return nil
+        }
+        let source = "![Late diagram](\(path))"
+        text.requestRender(source, options: options)
+        await text.waitForRender()
+        #expect(text.string.contains("\u{FFFC}"))
+        // A long append starts a render that reuses the placeholder block.
+        let paragraphs = (0..<10_000).map { "Paragraph \($0) of synthetic text." }
+        let appended = source + "\n\n" + paragraphs.joined(separator: "\n\n")
+        text.requestRender(appended, options: options)
+        // The decode fails before that render returns.
+        release.yield()
+        await text.waitForThumbnails()
+        #expect(text.source == source, "the render returned before the decode failed")
+        await text.waitForRender()
+        #expect(text.source == appended)
+        #expect(text.string.hasPrefix("Late diagram"))
+        #expect(!text.string.contains("\u{FFFC}"))
+    }
 }

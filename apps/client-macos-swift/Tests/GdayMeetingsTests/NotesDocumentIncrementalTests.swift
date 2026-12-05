@@ -411,4 +411,67 @@ import Testing
         #expect(text.document.markdown == final)
         #expect(seen.count > 2)
     }
+
+    @Test func splittingAndJoiningALongParagraphRetainsTheEditNotTheParagraph() {
+        var random = Generator(state: 0x5B11)
+        let words = ["synthetic", "会议", "👩🏽‍💻", "e\u{301}", "note"]
+        var paragraph = "Start <!-- gday:t=0:01 --> "
+        while paragraph.utf16.count < 200_000 {
+            paragraph += random.pick(words) + " "
+            if random.next(500) == 0 { paragraph += "<!-- gday:t=0:\(10 + random.next(49)) --> " }
+        }
+        let source = "Heading\n" + paragraph + "\nTail <!-- gday:t=0:59 -->"
+        var document = NotesDocument(source)
+        var reference = LegacyNotesDocument(source)
+        // The first edit after loading normalizes the whole document once.
+        document.replace(NSRange(location: 0, length: 0), with: "#", clock: 2)
+        reference.replace(NSRange(location: 0, length: 0), with: "#", clock: 2)
+        var snapshots = [document]
+        var changes: [NotesDocument.Change] = []
+        var retained = 0
+        for step in 0..<40 {
+            let text = document.text as NSString
+            let change: NotesDocument.Change?
+            let range: NSRange
+            let inserted: String
+            if step.isMultiple(of: 2) {
+                // Split the long line at a random character.
+                let start = document.range(of: 1).location
+                let offset = start + 1 + random.next(document.lines[1].text.utf16.count - 1)
+                range = NSRange(location: boundary(text, offset), length: 0)
+                inserted = random.next(3) == 0 ? "\n\n" : "\n"
+            }
+            else {
+                // Join it again by deleting the line breaks after line 1.
+                let end = document.range(of: 1).location + document.lines[1].text.utf16.count
+                var length = 0
+                while end + length < text.length, text.character(at: end + length) == 10 { length += 1 }
+                range = NSRange(location: end, length: length)
+                inserted = ""
+            }
+            change = document.replace(range, with: inserted, clock: 4)
+            reference.replace(range, with: inserted, clock: 4)
+            expectEquivalent(document, reference, "step \(step)")
+            if document.lines != reference.lines { return }
+            guard let change else { continue }
+            retained += change.retainedBytes
+            changes.append(change)
+            snapshots.append(document)
+        }
+        // A few kilobytes of metadata per split or join, never the 200 KiB paragraph.
+        #expect(retained < 40 * 8_192)
+        var inverses: [NotesDocument.Change] = []
+        for (index, change) in changes.enumerated().reversed() {
+            inverses.append(document.revert(change)!)
+            #expect(document.lines == snapshots[index].lines, "undo \(index)")
+            expectEquivalent(document, LegacyNotesDocument(lines: document.lines), "undo \(index)")
+            if document.lines != snapshots[index].lines { return }
+            #expect(inverses.last!.retainedBytes < 8_192)
+        }
+        for (index, inverse) in inverses.reversed().enumerated() {
+            _ = document.revert(inverse)
+            #expect(document.lines == snapshots[index + 1].lines, "redo \(index)")
+            if document.lines != snapshots[index + 1].lines { return }
+        }
+    }
 }

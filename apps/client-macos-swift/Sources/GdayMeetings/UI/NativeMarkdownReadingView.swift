@@ -78,6 +78,9 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
     private var renderedBlocks: [MarkdownRenderedBlock] = []
     /// Shown blocks need rendering again although source and options are unchanged.
     private var needsRender = false
+    /// Advances when shown blocks stop being reusable; a render that captured
+    /// them earlier would reinstall them, so its result is discarded.
+    private var blockGeneration = 0
     private var blocksDescribeStorage = false
     /// Changes whenever this view replaces its storage; renders based on an older revision are discarded.
     private var storageRevision = 0
@@ -132,16 +135,19 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
         else { return }
         let reusable = blocksDescribeStorage && options == appliedOptions ? renderedBlocks : []
         let base = storageRevision
+        let generation = blockGeneration
         let fonts = MarkdownReadingFonts.shared
         renderTask = Task { [weak self] in
             let document = await MarkdownReadingRenderer.renderDocument(
                 markdown, options: options, reusing: reusable, fonts: fonts)
             guard let self else { return }
             self.renderTask = nil
-            // A result for other options or older storage never applies. With
+            // A result for other options, older storage or since-invalidated
+            // blocks never applies. With
             // interactive tasks a superseded source would be editable, so only
             // the latest request applies; summaries show intermediate results.
-            if !Task.isCancelled, self.storageRevision == base, self.requestedOptions == options,
+            if !Task.isCancelled, self.storageRevision == base, self.blockGeneration == generation,
+                self.requestedOptions == options,
                 !options.interactiveTasks || self.requestedSource == markdown
             {
                 self.apply(document, source: markdown, options: options)
@@ -231,12 +237,13 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
         guard !pending.isEmpty else { return }
         for image in pending { image.requested = true }
         let previous = thumbnailTask
+        let load = loadThumbnail
         thumbnailTask = Task { [weak self] in
             await previous?.value
             var failed: [MarkdownPendingImage] = []
             for image in pending {
                 guard !Task.isCancelled else { return }
-                guard let decoded = await loadThumbnail(image.url) else {
+                guard let decoded = await load(image.url) else {
                     failed.append(image)
                     continue
                 }
@@ -259,6 +266,7 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
         }
         guard renderedBlocks.contains(where: { !$0.reusable }) else { return }
         // Render the shown source again; reusable blocks are kept.
+        blockGeneration &+= 1
         needsRender = true
         startRender()
     }

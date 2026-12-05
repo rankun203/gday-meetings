@@ -55,100 +55,120 @@ struct NotesDocument: Equatable {
     struct Change {
         fileprivate var start: Int
         fileprivate var count: Int
-        fileprivate var saved: [Saved]
+        fileprivate var saved: Saved
         fileprivate var normalized: Bool
 
-        /// A prior line, kept whole or as the difference from the line that
-        /// replaced it. Undo applies changes in reverse order, so a difference
-        /// always meets the exact line it was computed against.
+        /// The prior lines, kept whole or as the difference from the lines that
+        /// replaced them. Undo applies changes in reverse order, so a difference
+        /// always meets the exact lines it was computed against.
         fileprivate enum Saved {
-            case line(Line)
-            case delta(LineDelta)
+            case lines([Line])
+            case delta(WindowDelta)
         }
 
         fileprivate init(start: Int, count: Int, lines: [Line], normalized: Bool) {
             self.start = start
             self.count = count
-            self.saved = lines.map(Saved.line)
+            self.saved = .lines(lines)
             self.normalized = normalized
         }
 
         /// Approximate memory retained by this change, for Undo accounting.
         var retainedBytes: Int {
-            saved.reduce(saved.count * MemoryLayout<Saved>.stride) { total, value in
-                switch value {
-                case .line(let line): total + line.retainedBytes
-                case .delta(let delta): total + delta.retainedBytes
-                }
+            switch saved {
+            case .lines(let lines): lines.reduce(0) { $0 + $1.retainedBytes }
+            case .delta(let delta): delta.retainedBytes
             }
         }
 
-        /// Replaces long lines that changed in place with their differences
-        /// from the current lines, so Undo memory follows the edit size.
+        /// Replaces long prior text with its difference from the current
+        /// window, so Undo memory follows the edit size, including edits that
+        /// split or join lines.
         fileprivate func compacted(against lines: [Line]) -> Self {
-            guard saved.count == count else { return self }
+            guard case .lines(let prior) = saved,
+                let delta = WindowDelta(old: prior, new: lines[start..<(start + count)])
+            else { return self }
             var result = self
-            for index in saved.indices {
-                guard case .line(let old) = saved[index] else { continue }
-                if let delta = LineDelta(old: old, new: lines[start + index]) { result.saved[index] = .delta(delta) }
-            }
+            result.saved = .delta(delta)
             return result
         }
 
         /// The prior lines of a change that has not been compacted yet.
         fileprivate var priorLines: [Line] {
-            saved.map { value in
-                guard case .line(let line) = value else { preconditionFailure("Compacted change") }
-                return line
-            }
+            guard case .lines(let lines) = saved else { preconditionFailure("Compacted change") }
+            return lines
         }
 
         fileprivate func restoredLines(from lines: [Line]) -> [Line] {
-            saved.enumerated().map { index, value in
-                switch value {
-                case .line(let line): line
-                case .delta(let delta): delta.restore(from: lines[start + index])
-                }
+            switch saved {
+            case .lines(let prior): prior
+            case .delta(let delta): delta.restore(from: lines[start..<(start + count)])
             }
         }
     }
 
-    /// A line's prior text and metadata, relative to its current value.
-    fileprivate struct LineDelta {
-        /// Lines shorter than this are cheaper to keep whole.
+    /// Prior lines relative to the lines that replaced them: the changed span
+    /// of their joined text, plus each prior line's length and metadata.
+    fileprivate struct WindowDelta {
+        /// Shorter text is cheaper to keep whole.
         static let minimumLength = 256
         enum Markers {
             case unchanged
-            /// Markers from `index` on moved by `offset` UTF-16 units.
+            /// The current line's markers from `index` on, moved by `offset` UTF-16 units.
             case shifted(index: Int, offset: Int)
             case replaced([PhraseMarker])
+        }
+        struct Metadata {
+            var textLength: Int
+            /// The prior line without its text and markers.
+            var line: Line
+            /// Relative to the current line at the same position.
+            var markers: Markers
         }
         var head: Int
         var tail: Int
         var middle: String
-        /// The prior line without its text and markers.
-        var metadata: Line
-        var markers: Markers
+        var lines: [Metadata]
 
-        init?(old: Line, new: Line) {
-            let before = Array(old.text.utf16)
-            guard before.count >= Self.minimumLength else { return nil }
-            let after = Array(new.text.utf16)
+        private static func units(_ lines: some Collection<Line>) -> [UInt16] {
+            var result: [UInt16] = []
+            result.reserveCapacity(lines.reduce(0) { $0 + $1.length })
+            for line in lines {
+                result += line.text.utf16
+                result += line.newline.utf16
+            }
+            return result
+        }
+
+        init?(old: [Line], new: ArraySlice<Line>) {
+            guard old.reduce(0, { $0 + $1.length }) >= Self.minimumLength else { return nil }
+            let before = Self.units(old)
+            let after = Self.units(new)
             let shared = min(before.count, after.count)
             var head = 0
             while head < shared, before[head] == after[head] { head += 1 }
             // Boundaries never split a surrogate pair, so each part decodes losslessly.
-            if head < before.count, UTF16.isTrailSurrogate(before[head]), head > 0 { head -= 1 }
+            if head < before.count, head > 0, UTF16.isTrailSurrogate(before[head]) { head -= 1 }
             var tail = 0
             while tail < shared - head, before[before.count - 1 - tail] == after[after.count - 1 - tail] { tail += 1 }
             if tail > 0, tail < before.count, UTF16.isTrailSurrogate(before[before.count - tail]) { tail -= 1 }
             self.head = head
             self.tail = tail
             middle = String(decoding: before[head..<(before.count - tail)], as: UTF16.self)
-            metadata = old
-            metadata.text = ""
-            metadata.markers = []
-            markers = Self.markers(old: old.markers, new: new.markers)
+            let current = Array(new)
+            lines = old.enumerated().map { index, line in
+                var metadata = line
+                metadata.text = ""
+                metadata.markers = []
+                let markers: Markers
+                if index < current.count {
+                    markers = Self.markers(old: line.markers, new: current[index].markers)
+                }
+                else {
+                    markers = .replaced(line.markers)
+                }
+                return Metadata(textLength: line.text.utf16.count, line: metadata, markers: markers)
+            }
         }
 
         private static func markers(old: [PhraseMarker], new: [PhraseMarker]) -> Markers {
@@ -164,28 +184,34 @@ struct NotesDocument: Equatable {
             return .shifted(index: index, offset: offset)
         }
 
-        func restore(from current: Line) -> Line {
-            let units = Array(current.text.utf16)
-            var line = metadata
-            line.text =
-                String(decoding: units[..<head], as: UTF16.self) + middle
-                + String(decoding: units[(units.count - tail)...], as: UTF16.self)
-            switch markers {
-            case .unchanged: line.markers = current.markers
-            case .replaced(let value): line.markers = value
-            case .shifted(let index, let offset):
-                line.markers = current.markers
-                for position in index..<line.markers.count { line.markers[position].offset += offset }
+        func restore(from window: ArraySlice<Line>) -> [Line] {
+            let current = Array(window)
+            let units = Self.units(current)
+            let joined = Array(units[..<head]) + Array(middle.utf16) + Array(units[(units.count - tail)...])
+            var cursor = 0
+            return lines.enumerated().map { index, saved in
+                var line = saved.line
+                line.text = String(decoding: joined[cursor..<(cursor + saved.textLength)], as: UTF16.self)
+                cursor += saved.textLength + line.newline.utf16.count
+                switch saved.markers {
+                case .unchanged: line.markers = current[index].markers
+                case .replaced(let value): line.markers = value
+                case .shifted(let start, let offset):
+                    line.markers = current[index].markers
+                    for position in start..<line.markers.count { line.markers[position].offset += offset }
+                }
+                return line
             }
-            return line
         }
 
         var retainedBytes: Int {
-            var total = MemoryLayout<Self>.stride + middle.utf8.count + metadata.retainedBytes
-            if case .replaced(let value) = markers {
-                total += value.reduce(0) { $0 + MemoryLayout<PhraseMarker>.stride + $1.raw.utf8.count }
+            lines.reduce(MemoryLayout<Self>.stride + middle.utf8.count) { total, saved in
+                var bytes = total + MemoryLayout<Metadata>.stride + saved.line.retainedBytes
+                if case .replaced(let value) = saved.markers {
+                    bytes += value.reduce(0) { $0 + MemoryLayout<PhraseMarker>.stride + $1.raw.utf8.count }
+                }
+                return bytes
             }
-            return total
         }
     }
 
