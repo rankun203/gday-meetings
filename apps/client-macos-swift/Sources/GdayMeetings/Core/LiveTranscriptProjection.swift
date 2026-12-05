@@ -63,6 +63,15 @@ enum LiveTranscriptProjection {
     }
 }
 
+extension LiveTranscriptEffectiveSnapshot {
+    /// Snapshots hold only sealed and finalized rows, so a provisional revision
+    /// leaves this unchanged.
+    func persistsSameContent(as other: Self) -> Bool {
+        head === other.head && tail == other.tail && identityAliases == other.identityAliases
+            && speakers == other.speakers && personOverrides == other.personOverrides
+    }
+}
+
 /// One writer appends completed display paragraphs and atomically checkpoints the
 /// recent tail. Editing sealed text rewrites the small segment document at edit time.
 actor LiveTranscriptProjectionStorage {
@@ -73,6 +82,16 @@ actor LiveTranscriptProjectionStorage {
     private var committedSpeakerIDs = Set<UUID>()
     private var initialized = false
     private var lastOverrides: [LiveTranscriptOverride] = []
+    private var savedCheckpoint: Data?
+    /// Bytes past the committed prefix from an append whose checkpoint failed.
+    private var uncommittedRows = false
+    /// Work counters for regression tests and performance measurement.
+    struct Activity: Equatable, Sendable {
+        var saves = 0
+        var rowSyncs = 0
+        var checkpointWrites = 0
+    }
+    private(set) var activity = Activity()
 
     private func additions(after previous: LiveTranscriptFrozenBlock?, through next: LiveTranscriptFrozenBlock?)
         -> [LiveTranscriptPhrase]
@@ -100,6 +119,7 @@ actor LiveTranscriptProjectionStorage {
         _ metadata: LiveTranscriptDraft, snapshot: LiveTranscriptEffectiveSnapshot, at directory: URL,
         finished: Bool = false
     ) throws {
+        activity.saves += 1
         try TranscriptStorage.coordinated(at: directory) {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -127,13 +147,19 @@ actor LiveTranscriptProjectionStorage {
                     if !initialized && !FileManager.default.fileExists(atPath: url.path) {
                         try PrivateTranscriptFile.write(Data(), name: LiveTranscriptProjection.rowsName, at: directory)
                     }
-                    let handle = try FileHandle(forWritingTo: url)
-                    defer { try? handle.close() }
-                    // Discard an append whose checkpoint was never committed.
-                    try handle.truncate(atOffset: bytes)
-                    try handle.seek(toOffset: bytes)
-                    try handle.write(contentsOf: added)
-                    try handle.synchronize()
+                    // A finished checkpoint is read to the end of the file, so
+                    // stale bytes from a failed append must be removed first.
+                    if !added.isEmpty || uncommittedRows {
+                        let handle = try FileHandle(forWritingTo: url)
+                        defer { try? handle.close() }
+                        uncommittedRows = true
+                        // Discard an append whose checkpoint was never committed.
+                        try handle.truncate(atOffset: bytes)
+                        try handle.seek(toOffset: bytes)
+                        try handle.write(contentsOf: added)
+                        try handle.synchronize()
+                        activity.rowSyncs += 1
+                    }
                 }
                 nextBytes += UInt64(added.count)
                 nextCount += committed.count
@@ -148,13 +174,22 @@ actor LiveTranscriptProjectionStorage {
                         overrides: metadata.overrides ?? [], finished: finished)
                 }
                 if !finished { draft.complete = false }
-                let checkpoint = LiveTranscriptProjection.Checkpoint(
-                    bytes: nextBytes, rows: nextCount,
-                    draft: draft, segments: finished ? [] : recent.map { TranscriptSegment(live: $0) },
-                    finished: finished)
-                try PrivateTranscriptFile.write(
-                    try JSONEncoder().encode(checkpoint), name: LiveTranscriptProjection.checkpointName, at: directory)
+                let checkpoint = try JSONEncoder().encode(
+                    LiveTranscriptProjection.Checkpoint(
+                        bytes: nextBytes, rows: nextCount,
+                        draft: draft, segments: finished ? [] : recent.map { TranscriptSegment(live: $0) },
+                        finished: finished))
+                if rewriting || checkpoint != savedCheckpoint {
+                    // The data history records the checkpoint when it is created
+                    // and when the recording finishes, not every recording update.
+                    try PrivateTranscriptFile.write(
+                        checkpoint, name: LiveTranscriptProjection.checkpointName, at: directory,
+                        recordEvent: !initialized || finished)
+                    activity.checkpointWrites += 1
+                }
                 if rewriting { try transaction.commit() }
+                savedCheckpoint = checkpoint
+                uncommittedRows = false
                 head = snapshot.head
                 carry = finished ? [] : nextCarry
                 bytes = nextBytes
@@ -180,9 +215,11 @@ actor LiveTranscriptProjectionStorage {
         var finished: Bool
         var report: @MainActor (String?) -> Void
     }
-    private let storage = LiveTranscriptProjectionStorage()
+    let storage = LiveTranscriptProjectionStorage()
     private var pending: Pending?
     private var worker: Task<Void, Never>?
+    private var pause: Task<Void, Never>?
+    private var flushes = 0
     private(set) var issue: String?
 
     func submit(
@@ -191,10 +228,10 @@ actor LiveTranscriptProjectionStorage {
     ) {
         pending = Pending(draft: draft, snapshot: snapshot, directory: directory, finished: finished, report: report)
         guard worker == nil else { return }
+        // Save at once, then coalesce later updates to one save per interval.
+        // A flush ends the interval early so Stop never waits on it.
         worker = Task(name: "Save live transcript projection") {
-            while pending != nil {
-                try? await Task.sleep(for: .milliseconds(250))
-                guard let next = pending else { continue }
+            while let next = pending {
                 pending = nil
                 do {
                     try await storage.save(
@@ -206,12 +243,22 @@ actor LiveTranscriptProjectionStorage {
                     issue = "Couldn’t save transcript segments. Check available storage."
                     next.report(issue)
                 }
+                guard flushes == 0 else { continue }
+                let interval = Task { _ = try? await Task.sleep(for: .milliseconds(250)) }
+                pause = interval
+                await interval.value
+                pause = nil
             }
             worker = nil
         }
     }
 
     func flush() async {
-        while let worker { await worker.value }
+        flushes += 1
+        defer { flushes -= 1 }
+        while let worker {
+            pause?.cancel()
+            await worker.value
+        }
     }
 }

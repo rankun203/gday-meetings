@@ -34,7 +34,38 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
     private let filesChanged: @Sendable ([URL], Bool) -> Void
     private let documentsChanged: @Sendable ([URL], Bool) -> Void
     private let discoveryProgress: @Sendable (Int) -> Void
+    /// Both spellings of the library root: FSEvents reports the canonical path,
+    /// while canonical saves report the store's directory spelling.
+    private let rootPaths: [String]
+    /// Meetings whose folders an active recording owns, guarded by `pendingLock`.
+    /// Their own writes would otherwise re-index the growing transcript about once
+    /// a second. Held paths replay as one batch when the recording finalizes.
+    private var exempt = Set<UUID>()
+    private var held: [UUID: Set<URL>] = [:]
+    private var heldEventID: UInt64 = 0
+    private var recordingObservation: AnyCancellable?
+    /// One index for the coordinator's lifetime, used only on `queue`. It is
+    /// dropped after any failure so the next batch reopens and recovers it.
+    private var openedIndex: LibraryIndex?
+    /// Test seam: runs on the queue just before a batch decides whether to acknowledge its events.
+    var beforeAcknowledgement: (@Sendable () -> Void)?
     private var cursor: URL { indexDirectory.appendingPathComponent(".index-events.json") }
+    /// Work counters for regression tests and performance measurement.
+    struct Activity: Equatable, Sendable {
+        var reconciles = 0
+        var indexOpens = 0
+    }
+    private var counters = Activity()
+    var activity: Activity {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return counters
+    }
+    private func tally(_ update: (inout Activity) -> Void) {
+        pendingLock.lock()
+        update(&counters)
+        pendingLock.unlock()
+    }
 
     init(
         root: URL, indexDirectory: URL? = nil, forceRebuild: Bool = false,
@@ -43,9 +74,11 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
         directoryChanged: @escaping @Sendable ([URL], Bool) -> Void = { _, _ in },
         filesChanged: @escaping @Sendable ([URL], Bool) -> Void = { _, _ in },
         documentsChanged: @escaping @Sendable ([URL], Bool) -> Void = { _, _ in },
-        discoveryProgress: @escaping @Sendable (Int) -> Void = { _ in }
+        discoveryProgress: @escaping @Sendable (Int) -> Void = { _ in },
+        monitorsFiles: Bool = true
     ) {
         self.root = LibraryFileMonitor.canonicalRoot(root)
+        rootPaths = Array(Set([self.root.standardized.path, root.standardized.path]))
         self.indexDirectory = indexDirectory ?? root
         self.report = report
         self.changed = changed
@@ -56,7 +89,9 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
         let saved =
             forceRebuild
             ? nil : (try? Data(contentsOf: cursor)).flatMap { try? JSONDecoder().decode(UInt64.self, from: $0) }
-        monitor = LibraryFileMonitor(root: self.root, since: saved) { [weak self] batch in self?.process(batch) }
+        if monitorsFiles {
+            monitor = LibraryFileMonitor(root: self.root, since: saved) { [weak self] batch in self?.process(batch) }
+        }
         if saved != nil { queue.async { [weak self] in self?.refreshCounts() } }
     }
 
@@ -73,6 +108,8 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
                 pendingLock.unlock()
                 monitor = nil
                 wakeObserver = nil
+                recordingObservation = nil
+                openedIndex = nil
                 continuation.resume()
             }
         }
@@ -86,26 +123,129 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
                     return
                 }
                 do {
-                    let index = try LibraryIndex(directory: root, indexDirectory: indexDirectory)
-                    let removed = try index.reconcileMissingMeeting(id: id)
+                    let removed = try openIndex().reconcileMissingMeeting(id: id)
                     if removed {
                         refreshCounts()
                         changed(false)
                     }
                     continuation.resume(returning: removed)
                 }
-                catch { continuation.resume(throwing: error) }
+                catch {
+                    openedIndex = nil
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
 
+    /// Returns after every batch queued before this call has been reconciled.
+    func waitUntilIdle() async {
+        await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
+    }
+
     func rebuild() { process(.init(paths: [], requiresScan: true, eventID: 0)) }
 
-    func process(_ batch: LibraryFileMonitor.Batch) {
+    private func openIndex() throws -> LibraryIndex {
+        if let openedIndex { return openedIndex }
+        tally { $0.indexOpens += 1 }
+        let index = try LibraryIndex(directory: root, indexDirectory: indexDirectory)
+        openedIndex = index
+        return index
+    }
+
+    /// The recording meeting is exempt from the moment it records until its
+    /// finalization ends. `owner` publishes that meeting's ID, or nil.
+    func followRecording<Owner: Publisher>(_ owner: Owner) where Owner.Output == UUID?, Owner.Failure == Never {
+        var current: UUID?
+        recordingObservation = owner.removeDuplicates().sink { [weak self] id in
+            guard let self, id != current else { return }
+            let previous = current
+            current = id
+            if let previous { self.endRecordingExemption(previous) }
+            if let id { self.beginRecordingExemption(id) }
+        }
+    }
+
+    /// Keeps the exemption through finalization: Stop clears the recording ID
+    /// before the finalizing flag.
+    static func recordingOwner<ID: Publisher, Finalizing: Publisher>(
+        recordingID: ID, finalizing: Finalizing
+    ) -> AnyPublisher<UUID?, Never>
+    where ID.Output == UUID?, ID.Failure == Never, Finalizing.Output == Bool, Finalizing.Failure == Never {
+        recordingID.combineLatest(finalizing)
+            .scan(UUID?.none) { previous, state in state.0 ?? (state.1 ? previous : nil) }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
+    func beginRecordingExemption(_ id: UUID) {
+        pendingLock.lock()
+        exempt.insert(id)
+        pendingLock.unlock()
+    }
+
+    /// Replays the meeting's held paths once, which indexes the finished
+    /// recording and reconciles any outside edit made while it recorded.
+    func endRecordingExemption(_ id: UUID) {
+        pendingLock.lock()
+        exempt.remove(id)
+        pendingLock.unlock()
+        // Release and replay on the reconciliation queue. Held paths keep the
+        // cursor behind them until their own replay reconciles, so a batch already
+        // running cannot acknowledge them first.
+        queue.async { [weak self] in
+            guard let self else { return }
+            pendingLock.lock()
+            let paths = stopped ? [] : held.removeValue(forKey: id) ?? []
+            let eventID = held.isEmpty ? heldEventID : 0
+            if held.isEmpty { heldEventID = 0 }
+            pendingLock.unlock()
+            guard !stopped, !paths.isEmpty || eventID > 0 else { return }
+            reconcile(.init(paths: Array(paths), requiresScan: false, eventID: eventID))
+        }
+    }
+
+    /// Call with `pendingLock` held.
+    private func exemptMeeting(_ url: URL) -> (id: UUID, folder: URL)? {
+        let path = url.standardized.path
+        for rootPath in rootPaths {
+            let meetings = rootPath + "/meetings/"
+            guard path.hasPrefix(meetings),
+                let name = path.dropFirst(meetings.count).split(separator: "/").first,
+                let id = MeetingFolderLocation.identity(String(name))
+            else { continue }
+            return exempt.contains(id) ? (id, URL(fileURLWithPath: meetings + name, isDirectory: true)) : nil
+        }
+        return nil
+    }
+
+    func process(_ incoming: LibraryFileMonitor.Batch) {
         pendingLock.lock()
         guard !stopped else {
             pendingLock.unlock()
             return
+        }
+        var batch = incoming
+        if !exempt.isEmpty && !batch.paths.isEmpty {
+            var kept: [URL] = []
+            for path in batch.paths {
+                guard let owner = exemptMeeting(path) else {
+                    kept.append(path)
+                    continue
+                }
+                var paths = held[owner.id, default: []]
+                paths.insert(path)
+                // A folder event reconciles every document in that folder.
+                held[owner.id] = paths.count > 256 ? [owner.folder] : paths
+            }
+            if kept.count != batch.paths.count {
+                heldEventID = max(heldEventID, batch.eventID)
+                batch.paths = kept
+                if kept.isEmpty && !batch.requiresScan {
+                    pendingLock.unlock()
+                    return
+                }
+            }
         }
         if var waiting = queued {
             waiting.eventID = max(waiting.eventID, batch.eventID)
@@ -152,8 +292,9 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
             // cannot open; recovery conservatively invalidates known projections.
             if !notifiedFiles { filesChanged(batch.paths, true) }
         }
+        tally { $0.reconciles += 1 }
         do {
-            let index = try LibraryIndex(directory: self.root, indexDirectory: self.indexDirectory)
+            let index = try openIndex()
             batch.requiresScan = batch.requiresScan || index.requiresRebuild
             filesChanged(batch.paths, batch.requiresScan)
             notifiedFiles = true
@@ -267,11 +408,16 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
             if indexChanged || !documentChanges.intersection([.people, .tags]).isEmpty {
                 directoryChanged(paths, batch.requiresScan)
             }
-            if batch.eventID > 0 && pendingImports.isEmpty && !unsettledOverflow {
+            beforeAcknowledgement?()
+            pendingLock.lock()
+            // Held recording paths are not yet reconciled. A crash must replay them on relaunch.
+            let holding = !held.isEmpty
+            pendingLock.unlock()
+            if batch.eventID > 0 && pendingImports.isEmpty && !unsettledOverflow && !holding {
                 try JSONEncoder().encode(batch.eventID).write(to: self.cursor, options: .atomic)
             }
             needsRecoveryScan = false
-            if index.lastRebuildErrorCount > 0 {
+            if batch.requiresScan && index.lastRebuildErrorCount > 0 {
                 importErrorCount += index.lastRebuildErrorCount
                 importErrors.append("\(index.lastRebuildErrorCount) meeting documents could not be indexed.")
             }
@@ -283,6 +429,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
             if !documentChanges.isEmpty { self.documentsChanged(paths, batch.requiresScan) }
         }
         catch {
+            openedIndex = nil
             needsRecoveryScan = true
             self.report(nil, nil, false, 0, error.localizedDescription)
         }
@@ -299,10 +446,13 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
 
     private func refreshCounts(error: String? = nil) {
         do {
-            let count = try LibraryIndex(directory: root, indexDirectory: indexDirectory).count()
+            let count = try openIndex().count()
             report(count, indexSize(), false, 0, error)
         }
-        catch { report(nil, nil, false, 0, error.localizedDescription) }
+        catch {
+            openedIndex = nil
+            report(nil, nil, false, 0, error.localizedDescription)
+        }
     }
 }
 
@@ -371,5 +521,7 @@ extension MeetingStore {
                 }
             })
         libraryMonitor?.watchWake()
+        libraryMonitor?.followRecording(
+            LibraryMonitorCoordinator.recordingOwner(recordingID: $recordingID, finalizing: $isFinalizingRecording))
     }
 }

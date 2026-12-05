@@ -43,6 +43,10 @@ final class LiveTranscriptController: ObservableObject {
     @Published private var checkpointIssue: String?
     @Published private var dataEventIssue: String?
     private var projectionWriter = LiveTranscriptProjectionWriter()
+    var projectionStorage: LiveTranscriptProjectionStorage { projectionWriter.storage }
+    /// The last submitted checkpoint input. Revisions that leave it unchanged,
+    /// such as provisional text, need no save.
+    private var lastSubmission: (draft: LiveTranscriptDraft, snapshot: LiveTranscriptEffectiveSnapshot)?
     @Published private var projectionIssue: String?
     private var checkpointGeneration = UUID()
     private let resolutionCache = LiveTranscriptResolutionCache()
@@ -119,6 +123,7 @@ final class LiveTranscriptController: ObservableObject {
         checkpointIssue = nil
         dataEventIssue = nil
         projectionWriter = LiveTranscriptProjectionWriter()
+        lastSubmission = nil
         projectionIssue = nil
         checkpointGeneration = UUID()
         stream.reset(labeling: false, sources: sources)
@@ -441,10 +446,17 @@ final class LiveTranscriptController: ObservableObject {
 
     private func saveProjection(_ draft: LiveTranscriptDraft, finished: Bool = false) {
         guard let directory else { return }
+        let snapshot = stream.snapshot
+        if !finished, let last = lastSubmission, last.draft == draft, last.snapshot.persistsSameContent(as: snapshot) {
+            return
+        }
+        lastSubmission = finished ? nil : (draft, snapshot)
         let generation = checkpointGeneration
-        projectionWriter.submit(draft, snapshot: stream.snapshot, at: directory, finished: finished) {
+        projectionWriter.submit(draft, snapshot: snapshot, at: directory, finished: finished) {
             [weak self] issue in
             guard let self, self.checkpointGeneration == generation else { return }
+            // The next update retries a failed save even when its content is unchanged.
+            if issue != nil { self.lastSubmission = nil }
             self.projectionIssue = issue
             if let issue { self.status = issue }
         }

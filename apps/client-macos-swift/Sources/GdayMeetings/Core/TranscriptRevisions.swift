@@ -219,7 +219,8 @@ enum PrivateTranscriptFile {
             attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let target = directory.appendingPathComponent(name)
-        let previous = try? Data(contentsOf: target)
+        // The previous bytes only decide whether the data history needs an event.
+        let previous = recordEvent ? try? Data(contentsOf: target) : nil
         let temporary = directory.appendingPathComponent(".transcript-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: temporary) }
         guard
