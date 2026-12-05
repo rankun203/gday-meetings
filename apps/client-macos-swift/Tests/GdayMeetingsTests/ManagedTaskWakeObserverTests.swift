@@ -17,4 +17,17 @@ import Testing
         for _ in 0..<10 { await Task.yield() }
         #expect(wakes == 1)
     }
+
+    @Test func sleepUsesWorkspaceNotification() async throws {
+        let center = NotificationCenter()
+        var events: [String] = []
+        let observer = ManagedTaskWakeObserver(center: center, onSleep: { events.append("sleep") }) {
+            events.append("wake")
+        }
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        #expect(try await waitForMainActorTestCondition { events == ["sleep"] })
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(try await waitForMainActorTestCondition { events == ["sleep", "wake"] })
+        withExtendedLifetime(observer) {}
+    }
 }

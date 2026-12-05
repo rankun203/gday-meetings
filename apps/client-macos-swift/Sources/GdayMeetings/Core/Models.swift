@@ -103,7 +103,13 @@ struct AppSettings: Codable, Equatable {
     var summaryProviderID: UUID?
     var searchProviderID: UUID? = Self.defaultSearchProvider.id
     var diarizationProviderID: UUID? = Self.defaultSpeakerProvider.id
-    var labelRecordedSpeakers = true
+    /// Automatic diarization runs a local model, so battery use has its own switch.
+    var autoDiarizeOnPowerAdapter = true
+    /// Stored independently so turning the adapter switch back on restores this choice.
+    var autoDiarizeOnBattery = false
+    /// The After Recording diarization step. On Battery only extends it.
+    var automaticDiarizationEnabled: Bool { autoDiarizeOnPowerAdapter }
+    var automaticallyDiarizesOnBattery: Bool { autoDiarizeOnPowerAdapter && autoDiarizeOnBattery }
     var explicitlyDisabledFeatures: Set<String> = []
     var initializedProviderCapabilities: Set<ProviderCapability> = []
     var recognizeSpeakers = false
@@ -143,7 +149,9 @@ struct AppSettings: Codable, Equatable {
     /// `nil` records from the macOS default input.
     var microphoneDevice: MicrophoneDeviceChoice?
     enum CodingKeys: String, CodingKey {
-        case labelRecordedSpeakers = "autoDiarize"
+        // The single switch's key keeps its saved value for the power adapter.
+        case autoDiarizeOnPowerAdapter = "autoDiarize"
+        case autoDiarizeOnBattery
         case diarizationProviderID = "speakerDiarizationProviderID"
         case serviceProviders, transcriptionProviderID, summaryProviderID, searchProviderID,
             searchDefaultsVersion,
@@ -292,7 +300,11 @@ extension AppSettings {
         selectSoleSearchProvider()
         diarizationProviderID = try values.decodeIfPresent(UUID.self, forKey: .diarizationProviderID)
         recognizeSpeakers = try values.decodeIfPresent(Bool.self, forKey: .recognizeSpeakers) ?? false
-        labelRecordedSpeakers = try values.decodeIfPresent(Bool.self, forKey: .labelRecordedSpeakers) ?? true
+        autoDiarizeOnPowerAdapter =
+            try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnPowerAdapter) ?? true
+        // Settings saved before the battery switch keep their single-switch behavior on battery.
+        autoDiarizeOnBattery =
+            try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnBattery) ?? autoDiarizeOnPowerAdapter
         explicitlyDisabledFeatures =
             try values.decodeIfPresent(Set<String>.self, forKey: .explicitlyDisabledFeatures) ?? []
         if values.contains(.initializedProviderCapabilities),
@@ -337,8 +349,8 @@ extension AppSettings {
             for (key, path) in legacyFeatures where values.contains(key) && !self[keyPath: path] {
                 recordExplicitFeatureChoice(path, enabled: false)
             }
-            if values.contains(.recognizeSpeakers), !labelRecordedSpeakers {
-                recordExplicitFeatureChoice(\.labelRecordedSpeakers, enabled: false)
+            if values.contains(.recognizeSpeakers), !automaticDiarizationEnabled {
+                recordExplicitFeatureChoice(\.autoDiarizeOnPowerAdapter, enabled: false)
             }
         }
         if !values.contains(.initializedProviderCapabilities) {
@@ -347,7 +359,7 @@ extension AppSettings {
             }
         }
         if diarizationProviderID == nil,
-            !values.contains(.labelRecordedSpeakers) || !initializedProviderCapabilities.contains(.diarization)
+            !values.contains(.autoDiarizeOnPowerAdapter) || !initializedProviderCapabilities.contains(.diarization)
         {
             let local =
                 serviceProviders.first { $0.kind == .speakerLabeling }

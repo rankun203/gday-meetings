@@ -28,7 +28,7 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, meeting, _) = try await fixture(root: root)
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let task = try #require(store.managedTasks.first { $0.kind == .diarization })
         #expect(task.isAutomatic)
@@ -41,7 +41,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
         store.settings.serviceProviders = []
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         let id = await store.createMeeting(title: "Remote transcript only")
         await store.scheduleAutomaticSpeakerLabeling(id: id)
         #expect(store.managedTasks.allSatisfy { $0.kind != .diarization })
@@ -52,10 +52,11 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, meeting, _) = try await fixture(root: root)
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         #expect(store.managedTasks.filter { $0.kind == .diarization }.isEmpty)
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let task = try #require(store.managedTasks.first { $0.kind == .diarization })
         #expect(task.state == .queued)
@@ -71,7 +72,7 @@ import Testing
         let provider = ServiceProvider(kind: .speakerLabeling)
         store.settings.serviceProviders = [provider]
         store.settings.diarizationProviderID = provider.id
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         store.settings.recognizeSpeakers = false
         let id = await store.createMeeting(title: "Stop and label saved audio")
         var meeting = try #require(store.meeting(id: id))
@@ -111,7 +112,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, meeting, _) = try await fixture(root: root)
         store.recordingID = meeting.id
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         #expect(store.managedTasks.filter { $0.kind == .diarization }.isEmpty)
         store.recordingID = nil
@@ -121,14 +122,15 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, meeting, _) = try await fixture(root: root)
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let taskID = try #require(store.managedTasks.first { $0.kind == .diarization }?.id)
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.isSchedulingManagedTasks = false
         await store.recoverUnfinishedManagedTasks()
-        let task = try #require(store.managedTask(id: taskID))
-        #expect(task.state == .cancelled)
+        // Turning the switches off also schedules immediately; either pass cancels the task.
+        #expect(try await waitForMainActorTestCondition { store.managedTask(id: taskID)?.state == .cancelled })
         #expect(store.managedTaskOperations[taskID] == nil)
         #expect(store.meeting(id: meeting.id)?.speakerLabelSource == nil)
     }
@@ -140,7 +142,7 @@ import Testing
         let provider = ServiceProvider(kind: .speakerLabeling)
         store.settings.serviceProviders = [provider]
         store.settings.diarizationProviderID = provider.id
-        store.settings.labelRecordedSpeakers = true
+        store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let task = try #require(store.managedTasks.first { $0.kind == .diarization })
         #expect(task.isAutomatic)

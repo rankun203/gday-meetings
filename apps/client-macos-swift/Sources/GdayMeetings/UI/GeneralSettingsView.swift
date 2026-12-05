@@ -77,9 +77,24 @@ struct GeneralSettingsView: View {
                                 .font(.callout).padding(.leading, 16)
                             }
                             feature(
-                                "Automatically Diarize", enabled: setting(\.labelRecordedSpeakers),
+                                "Automatically Diarize", enabled: .constant(store.settings.automaticDiarizationEnabled),
                                 capability: .diarization, provider: store.settings.diarizationProviderID,
-                                prerequisite: recordedLabelingPrerequisite)
+                                prerequisite: recordedLabelingPrerequisite, togglesFeature: false)
+                            Group {
+                                switchRow(
+                                    "On Power Adapter", enabled: setting(\.autoDiarizeOnPowerAdapter),
+                                    accessibilityLabel: "Automatically Diarize on Power Adapter")
+                                // Shown off while On Power Adapter is off; the saved choice returns with it.
+                                switchRow(
+                                    "On Battery",
+                                    enabled: Binding(
+                                        get: { store.settings.automaticallyDiarizesOnBattery },
+                                        set: { setting(\.autoDiarizeOnBattery).wrappedValue = $0 }),
+                                    accessibilityLabel: "Automatically Diarize on Battery"
+                                )
+                                .disabled(!store.settings.autoDiarizeOnPowerAdapter)
+                            }
+                            .font(.callout).padding(.leading, 16)
                             feature(
                                 "Automatically Associate People", enabled: setting(\.recognizeSpeakers), status: .ready)
                             feature(
@@ -192,16 +207,19 @@ struct GeneralSettingsView: View {
 
     private func feature(
         _ title: String, enabled: Binding<Bool>, capability: ProviderCapability,
-        provider: UUID?, prerequisite: String? = nil
+        provider: UUID?, prerequisite: String? = nil, togglesFeature: Bool = true
     ) -> some View {
         let status: ProviderHealth =
             provider.map { health.state(providerID: $0, capability: capability) }
             ?? .notReady("Choose a provider.")
-        return feature(title, enabled: enabled, status: status, prerequisite: prerequisite)
+        return feature(
+            title, enabled: enabled, status: status, prerequisite: prerequisite, togglesFeature: togglesFeature)
     }
 
+    /// Without its own switch, the row heads the switches that follow it.
     private func feature(
-        _ title: String, enabled: Binding<Bool>, status: ProviderHealth, prerequisite: String? = nil
+        _ title: String, enabled: Binding<Bool>, status: ProviderHealth, prerequisite: String? = nil,
+        togglesFeature: Bool = true
     ) -> some View {
         let reason = prerequisite ?? status.reason
         let ready = prerequisite == nil && status.isReady
@@ -222,9 +240,11 @@ struct GeneralSettingsView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                Toggle(title, isOn: enabled).labelsHidden()
-                    .accessibilityLabel(title)
-                    .accessibilityHint(enabled.wrappedValue ? (reason ?? status.title) : "Off")
+                if togglesFeature {
+                    Toggle(title, isOn: enabled).labelsHidden()
+                        .accessibilityLabel(title)
+                        .accessibilityHint(enabled.wrappedValue ? (reason ?? status.title) : "Off")
+                }
             }
             if enabled.wrappedValue, let reason {
                 AppInlineMessage(text: reason, systemImage: "exclamationmark.circle", tint: .orange)
@@ -232,11 +252,12 @@ struct GeneralSettingsView: View {
         }
     }
 
-    private func switchRow(_ title: String, enabled: Binding<Bool>) -> some View {
+    /// `accessibilityLabel` names a sub-row's switch completely when its visible title depends on the row above.
+    private func switchRow(_ title: String, enabled: Binding<Bool>, accessibilityLabel: String? = nil) -> some View {
         HStack {
             Text(title).fixedSize(horizontal: false, vertical: true)
             Spacer()
-            Toggle(title, isOn: enabled).labelsHidden().accessibilityLabel(title)
+            Toggle(title, isOn: enabled).labelsHidden().accessibilityLabel(accessibilityLabel ?? title)
         }
     }
 

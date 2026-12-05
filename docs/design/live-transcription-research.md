@@ -30,7 +30,7 @@ Saved transcripts expose speaker review and person assignment. **Transcripts** s
 
 ## Settings and models
 
-**General → Recording** controls live transcription. **After Recording** controls recorded transcription, **Automatically Diarize**, and **Automatically Associate People**. Speaker Association is app behavior, not a separately selected provider capability.
+**General → Recording** controls live transcription. **After Recording** controls recorded transcription, **Automatically Diarize** (separately on power adapter and on battery), and **Automatically Associate People**. Speaker Association is app behavior, not a separately selected provider capability.
 
 The local **Speaker Diarization** provider exposes Community-1 model installation and readiness. It uses pinned Core ML assets through FluidAudio for saved-audio analysis and voice extraction. Apple speech assets are managed through the system speech APIs. Downloading or verifying a model does not enable a disabled processing preference.
 

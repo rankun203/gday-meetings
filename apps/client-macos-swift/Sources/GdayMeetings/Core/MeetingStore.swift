@@ -1,4 +1,5 @@
 import AVFoundation
+import AppKit
 import Combine
 import Foundation
 import Synchronization
@@ -68,7 +69,16 @@ final class MeetingStore: ObservableObject {
         }
     }
     @Published var tags: [MeetingTag] = [] { didSet { if oldValue != tags { tagsMutationRevision = UUID() } } }
-    @Published var settings = AppSettings()
+    @Published var settings = AppSettings() {
+        didSet {
+            // A changed power-source rule can release automatic diarization waiting for the power adapter.
+            if settings.autoDiarizeOnPowerAdapter != oldValue.autoDiarizeOnPowerAdapter
+                || settings.autoDiarizeOnBattery != oldValue.autoDiarizeOnBattery
+            {
+                Task { [weak self] in await self?.startManagedTasks() }
+            }
+        }
+    }
     private var savedVoiceMatchingPolicy = VoiceMatchingPolicy.default
     @Published var providerLanguageStates: [ProviderLanguageIdentity: ProviderLanguageState] = [:]
     /// Saved language and model lists. providerLanguageStates holds only loading and failure.
@@ -120,9 +130,24 @@ final class MeetingStore: ObservableObject {
         url: dataDirectory.appendingPathComponent("tasks.jsonl"),
         indexURL: indexDirectory.appendingPathComponent("index.db"))
     private var managedTaskWakeObserver: ManagedTaskWakeObserver?
+    /// Increments when the Mac begins to sleep. A run that sees a different value overlapped a sleep.
+    private(set) var systemSleepGeneration: UInt64 = 0
+    /// Set from sleep until a full wake. Dark wakes post no wake notification, so it stays set.
+    private(set) var isSystemAsleep = false
+    let powerSource: PowerSourceMonitor
+    /// Waits for the network after a full wake, up to the given time. Tests replace it.
+    var waitForNetworkAfterWake: @MainActor (Duration) async -> Void = {
+        await NetworkReadiness.waitUntilSatisfied(timeout: $0)
+    }
+    private var wakeRecovery: Task<Void, Never>?
+    /// Set while queued tasks may show the power-adapter wait, so ordinary text can be restored.
+    var powerAdapterWaitMayBeShown = false
     var processingRecordingGeneration: UInt64 = 0
     let processingRecordingOwner = UUID()
     var isSchedulingManagedTasks = false
+    /// Coalesced requests that arrived while a scheduling or recovery pass was running.
+    var managedTaskStartRequested = false
+    var managedTaskRecoveryRequested = false
     var managedTaskOperations: [UUID: Task<Void, Never>] = [:]
     var managedTaskWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     var transcriptionPollDelay: Duration = .seconds(2)
@@ -270,8 +295,13 @@ final class MeetingStore: ObservableObject {
             && !captureTransition && canSave
     }
 
-    init(voiceLibraryLoading: VoiceLibraryStore.Loading = .deferred, dataDirectory: URL? = nil) {
+    init(
+        voiceLibraryLoading: VoiceLibraryStore.Loading = .deferred, dataDirectory: URL? = nil,
+        workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        powerSource: PowerSourceMonitor? = nil
+    ) {
         self.voiceLibraryLoading = voiceLibraryLoading
+        self.powerSource = powerSource ?? PowerSourceMonitor()
         let dataDirectory =
             dataDirectory
             ?? ProcessInfo.processInfo.environment["GDAY_SWIFT_DATA_DIR"].map {
@@ -379,8 +409,12 @@ final class MeetingStore: ObservableObject {
                 managedTasksLoading = true
                 managedTaskPreparation = Task { [weak self] in await self?.prepareManagedTasks() }
             }
-            managedTaskWakeObserver = ManagedTaskWakeObserver { [weak self] in
-                Task { await self?.recoverUnfinishedManagedTasks() }
+            managedTaskWakeObserver = ManagedTaskWakeObserver(
+                center: workspaceNotifications,
+                onSleep: { [weak self] in self?.systemWillSleep() },
+                onWake: { [weak self] in self?.systemDidWake() })
+            self.powerSource.onChange = { [weak self] in
+                Task { await self?.startManagedTasks() }
             }
             do { try AgentGuides.ensure(directory: self.dataDirectory) }
             catch { errorMessage = "Couldn’t prepare the library’s AGENTS.md. \(error.localizedDescription)" }
@@ -391,6 +425,32 @@ final class MeetingStore: ObservableObject {
                 "Could not open the local library. Existing files have been preserved. \(error.localizedDescription)"
         }
     }
+    private func systemWillSleep() {
+        systemSleepGeneration &+= 1
+        isSystemAsleep = true
+        wakeRecovery?.cancel()
+        wakeRecovery = nil
+    }
+
+    private func systemDidWake() {
+        isSystemAsleep = false
+        wakeRecovery?.cancel()
+        wakeRecovery = nil
+        recoverAfterWake()
+    }
+
+    /// Resumes tasks offered automatic recovery, including runs interrupted by sleep, once
+    /// the network is ready or 30 seconds pass. A later sleep or wake supersedes the wait.
+    func recoverAfterWake() {
+        guard wakeRecovery == nil else { return }
+        wakeRecovery = Task { [weak self] in
+            await self?.waitForNetworkAfterWake(.seconds(30))
+            guard let self, !Task.isCancelled, !self.isSystemAsleep else { return }
+            self.wakeRecovery = nil
+            await self.recoverUnfinishedManagedTasks()
+        }
+    }
+
     /// Called after the main window's initial update. Loading publishes saved
     /// jobs and decisions together without constructing a processing provider.
     func prepareVoiceLibraryAfterLaunch() async {

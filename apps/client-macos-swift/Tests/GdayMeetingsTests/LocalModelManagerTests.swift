@@ -159,7 +159,8 @@ private final class ModelDownloadObservations: @unchecked Sendable {
         var settings = AppSettings()
         settings.serviceProviders = [provider]
         settings.diarizationProviderID = provider.id
-        settings.labelRecordedSpeakers = false
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.autoDiarizeOnBattery = false
         let health = ProviderHealthStore { _, capability, captured in
             await provider.health(for: capability, settings: captured, models: manager)
         }

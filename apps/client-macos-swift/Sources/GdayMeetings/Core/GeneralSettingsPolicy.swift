@@ -14,7 +14,7 @@ extension AppSettings {
     private static var featureNames: [WritableKeyPath<AppSettings, Bool>: String] {
         [
             \.showLiveTranscript: "liveTranscription",
-            \.labelRecordedSpeakers: "recordedLabeling",
+            \.autoDiarizeOnPowerAdapter: "recordedLabeling",
             \.recognizeSpeakers: "recordedAssociation", \.autoTranscribe: "recordedTranscription",
             \.autoSummarize: "summary", \.autoExtractTodos: "todos",
         ]
@@ -77,7 +77,8 @@ extension AppSettings {
         switch capability {
         case .liveTranscription: enableInitially(\.showLiveTranscript)
         case .transcription: enableInitially(\.autoTranscribe)
-        case .diarization: enableInitially(\.labelRecordedSpeakers)
+        // Battery use stays an explicit choice.
+        case .diarization: enableInitially(\.autoDiarizeOnPowerAdapter)
         case .summarization:
             enableInitially(\.autoSummarize)
             enableInitially(\.autoExtractTodos)
@@ -86,6 +87,6 @@ extension AppSettings {
     }
 
     func shouldLabelDuringTranscription(providerID: UUID) -> Bool {
-        labelRecordedSpeakers && diarizationProviderID == providerID
+        automaticDiarizationEnabled && diarizationProviderID == providerID
     }
 }

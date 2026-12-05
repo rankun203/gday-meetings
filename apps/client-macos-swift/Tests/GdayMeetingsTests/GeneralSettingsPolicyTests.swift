@@ -33,21 +33,48 @@ struct GeneralSettingsPolicyTests {
         #expect(!settings.autoExtractTodos)
     }
 
+    @Test func firstDiarizationProviderTurnsOnPowerAdapterOnly() {
+        var settings = AppSettings()
+        settings.diarizationProviderID = nil
+        settings.initializedProviderCapabilities.remove(.diarization)
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.autoDiarizeOnBattery = false
+        settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
+        #expect(settings.autoDiarizeOnPowerAdapter)
+        #expect(!settings.autoDiarizeOnBattery)
+    }
+
+    /// On Power Adapter is the feature switch; On Battery only extends it and is never an explicit choice.
+    @Test func powerAdapterSwitchIsTheExplicitDiarizationChoice() {
+        var settings = AppSettings()
+        settings.autoDiarizeOnBattery = true
+        settings.recordExplicitFeatureChoice(\.autoDiarizeOnBattery, enabled: true)
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.recordExplicitFeatureChoice(\.autoDiarizeOnPowerAdapter, enabled: false)
+        settings.diarizationProviderID = nil
+        settings.initializedProviderCapabilities.remove(.diarization)
+        settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
+        #expect(!settings.automaticDiarizationEnabled)
+        #expect(!settings.automaticallyDiarizesOnBattery)
+        #expect(settings.autoDiarizeOnBattery)
+    }
+
     @Test func recoveryDoesNotOverrideExplicitOffOrClear() throws {
         var settings = AppSettings()
         let provider = UUID()
         settings.assignInitiallyHealthyProvider(provider, capabilities: [.diarization])
-        settings.labelRecordedSpeakers = false
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.autoDiarizeOnBattery = false
         let reassigned = settings.assignInitiallyHealthyProvider(provider, capabilities: [.diarization])
         #expect(!reassigned)
-        #expect(!settings.labelRecordedSpeakers)
+        #expect(!settings.automaticDiarizationEnabled)
         settings.selectProvider(nil, for: .diarization)
         let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         var next = restored
         let restoredAssignment = next.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
         #expect(!restoredAssignment)
         #expect(next.diarizationProviderID == nil)
-        #expect(!next.labelRecordedSpeakers)
+        #expect(!next.automaticDiarizationEnabled)
     }
 
     @Test func legacyExplicitOffSurvivesFirstHealthyProvider() throws {
@@ -64,23 +91,24 @@ struct GeneralSettingsPolicyTests {
         #expect(!settings.autoSummarize)
         #expect(!settings.autoExtractTodos)
         #expect(!settings.recognizeSpeakers)
-        #expect(settings.labelRecordedSpeakers)
+        #expect(settings.automaticDiarizationEnabled)
     }
 
     @Test func missingLegacyPreferencesAllowInitialSetup() throws {
         var settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.summarization, .diarization])
         #expect(settings.autoSummarize)
-        #expect(settings.labelRecordedSpeakers)
+        #expect(settings.automaticDiarizationEnabled)
     }
 
     @Test func remoteLabelingRequiresDesiredSwitchAndSelectedProvider() {
         var settings = AppSettings()
         let provider = UUID()
         settings.diarizationProviderID = provider
-        settings.labelRecordedSpeakers = false
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.autoDiarizeOnBattery = false
         #expect(!settings.shouldLabelDuringTranscription(providerID: provider))
-        settings.labelRecordedSpeakers = true
+        settings.autoDiarizeOnPowerAdapter = true
         #expect(settings.shouldLabelDuringTranscription(providerID: provider))
         #expect(!settings.shouldLabelDuringTranscription(providerID: UUID()))
     }

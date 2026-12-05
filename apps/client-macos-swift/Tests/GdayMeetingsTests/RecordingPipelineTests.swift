@@ -11,7 +11,8 @@ import Testing
     @Test func disabledStagesStillWaitForTheirTransitiveDependencies() throws {
         var settings = AppSettings()
         settings.autoTranscribe = true
-        settings.labelRecordedSpeakers = false
+        settings.autoDiarizeOnPowerAdapter = false
+        settings.autoDiarizeOnBattery = false
         settings.recognizeSpeakers = true
         settings.autoSummarize = true
         let tasks = RecordingPipeline.tasks(meeting: Meeting(), settings: settings, transcribeAfter: true)
@@ -83,7 +84,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         store.settings.autoTranscribe = false
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.settings.recognizeSpeakers = false
         store.settings.autoSummarize = false
         store.settings.autoExtractTodos = true
@@ -105,7 +107,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         store.settings.autoTranscribe = false
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.settings.recognizeSpeakers = false
         store.settings.autoSummarize = false
         store.settings.autoExtractTodos = true
@@ -129,7 +132,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         store.settings.autoTranscribe = true
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.settings.recognizeSpeakers = false
         store.settings.autoSummarize = false
         store.settings.autoExtractTodos = false
@@ -168,7 +172,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         store.settings.autoTranscribe = false
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.settings.recognizeSpeakers = false
         store.settings.autoSummarize = false
         store.settings.autoExtractTodos = true
@@ -251,7 +256,8 @@ import Testing
         store.settings.serviceProviders = [provider]
         store.settings.summaryProviderID = provider.id
         store.settings.autoTranscribe = false
-        store.settings.labelRecordedSpeakers = false
+        store.settings.autoDiarizeOnPowerAdapter = false
+        store.settings.autoDiarizeOnBattery = false
         store.settings.recognizeSpeakers = false
         store.settings.autoSummarize = true
         store.settings.autoExtractTodos = true

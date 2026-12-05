@@ -25,6 +25,8 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
 }
 
 @MainActor struct AutomaticSummaryTests {
+    /// Recording pipelines summarize after diarization, which waits on battery; fix the power source.
+    private static func powerAdapter() -> PowerSourceMonitor { PowerSourceMonitor(isOnBattery: false) }
     private func directory() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
@@ -78,7 +80,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
             gate.resume()
             server.stop()
         }
-        let store = MeetingStore(dataDirectory: root)
+        let store = MeetingStore(dataDirectory: root, powerSource: Self.powerAdapter())
         configure(store, endpoint: server.origin)
         let id = await store.createMeeting(title: "Two transcripts")
         if manualFirst {
@@ -108,7 +110,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
         #expect(!bodies[0].contains("Completed provider words"))
         #expect(bodies[1].contains("Completed provider words"))
         #expect(!bodies[1].contains("Saved live words"))
-        let reopened = MeetingStore(dataDirectory: root)
+        let reopened = MeetingStore(dataDirectory: root, powerSource: Self.powerAdapter())
         #expect(await reopened.ensureMeetingLoaded(id: id))
         #expect(reopened.meeting(id: id)?.summary == "Summary 2")
         #expect(store.pendingAutomaticSummaries.isEmpty)
@@ -124,7 +126,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
             gate.resume()
             server.stop()
         }
-        let store = MeetingStore(dataDirectory: root)
+        let store = MeetingStore(dataDirectory: root, powerSource: Self.powerAdapter())
         configure(store, endpoint: server.origin)
         let id = await store.createMeeting(title: "Disable queued summary")
         await finishLive(store, id: id)
@@ -143,7 +145,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
     @Test func disabledEmptyAndDiscardedTranscriptsDoNotSchedule() async throws {
         let root = directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = MeetingStore(dataDirectory: root)
+        let store = MeetingStore(dataDirectory: root, powerSource: Self.powerAdapter())
         let id = await store.createMeeting(title: "No automatic request")
         var original = try #require(store.meetings.first)
         var attempt = ProviderTranscriptionAttempt(provider: .init(kind: .runpod), meeting: original)
@@ -163,7 +165,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
     @Test func failedTranscriptSaveDoesNotSchedule() async throws {
         let root = directory()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = MeetingStore(dataDirectory: root)
+        let store = MeetingStore(dataDirectory: root, powerSource: Self.powerAdapter())
         store.settings.autoSummarize = true
         let id = await store.createMeeting(title: "Failed save")
         let original = try #require(store.meetings.first)

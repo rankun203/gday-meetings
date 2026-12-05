@@ -18,7 +18,8 @@ extension UIPreview {
         settings.liveTranscriptionProviderID = ThisMacProvider.id
         settings.diarizationProviderID = speakers.id
         settings.showLiveTranscript = true
-        settings.labelRecordedSpeakers = true
+        settings.autoDiarizeOnPowerAdapter = true
+        settings.autoDiarizeOnBattery = true
         settings.recognizeSpeakers = true
         settings.autoSummarize = true
         settings.autoExtractTodos = true
@@ -34,7 +35,8 @@ extension UIPreview {
         case 2:
             settings.showLiveTranscript = false
             settings.autoTranscribe = false
-            settings.labelRecordedSpeakers = false
+            settings.autoDiarizeOnPowerAdapter = false
+            settings.autoDiarizeOnBattery = false
             settings.recognizeSpeakers = false
             settings.autoSummarize = false
             settings.autoExtractTodos = false
@@ -61,7 +63,8 @@ extension UIPreview {
                 health: .unknown("The server did not respond."))
         case 9:
             settings.autoTranscribe = false
-            settings.labelRecordedSpeakers = false
+            settings.autoDiarizeOnPowerAdapter = false
+            settings.autoDiarizeOnBattery = false
             settings.recognizeSpeakers = false
             settings.autoExtractTodos = false
         case 10:

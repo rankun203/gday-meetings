@@ -47,7 +47,7 @@ enum RecordingPipeline {
             dependencies: [saved], provider: settings.transcriptionProviderID)
         records[records.count - 1].preferFinalizedLiveTranscript = !settings.autoTranscribeEvenWithLiveTranscript
         let labels = node(
-            .diarization, enabled: settings.labelRecordedSpeakers,
+            .diarization, enabled: settings.automaticDiarizationEnabled,
             dependencies: [saved, transcript], provider: settings.diarizationProviderID)
         let people = node(
             .speakerAssociation, enabled: settings.recognizeSpeakers,
@@ -125,9 +125,10 @@ extension MeetingStore {
         }
     }
 
-    func runnableManagedTasks(kind: BackgroundJob.Kind, limit: Int, excluding: String) async throws
-        -> [ManagedTaskRecord]
-    {
+    func runnableManagedTasks(
+        kind: BackgroundJob.Kind, limit: Int, excluding: String,
+        admitting admits: @escaping @Sendable (ManagedTaskRecord) -> Bool = { _ in true }
+    ) async throws -> [ManagedTaskRecord] {
         let journal = managedTaskJournal
         let occupied = Set(backgroundJobs.filter { $0.key.kind == kind }.compactMap(\.meetingID))
         return try await managedTaskIO.perform {
@@ -138,7 +139,7 @@ extension MeetingStore {
                 let page = try journal.query(
                     where: "kind=" + ManagedTaskIndex.literal(kind.rawValue)
                         + " AND state='queued'" + excluding + cursor, order: "priority DESC,created,id", limit: 50)
-                for candidate in page where !occupiedMeetings.contains(candidate.meetingID) {
+                for candidate in page where !occupiedMeetings.contains(candidate.meetingID) && admits(candidate) {
                     let ids = candidate.dependencyIDs ?? []
                     let dependencies =
                         ids.isEmpty

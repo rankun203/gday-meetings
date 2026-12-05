@@ -395,8 +395,9 @@ enum LocalDiarizationAssignment {
 }
 
 extension MeetingStore {
+    /// On battery with On Battery off, the queued task waits for the power adapter.
     func scheduleAutomaticSpeakerLabeling(id: UUID) async {
-        guard settings.labelRecordedSpeakers, recordingID != id,
+        guard settings.automaticDiarizationEnabled, recordingID != id,
             let meeting = meeting(id: id), !meeting.audioFiles.isEmpty
         else { return }
         // Always analyze the saved recording. A historical live evidence journal

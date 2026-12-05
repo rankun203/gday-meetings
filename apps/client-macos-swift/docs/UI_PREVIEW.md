@@ -164,7 +164,7 @@ Compare feature on/off state with readiness, open a provider dropdown, and follo
 
 Launch with `--synthetic-local-speakers`, or set the `GdaySyntheticLocalSpeakers` Boolean bundle flag, to add a local Speaker Diarization provider and select it for recorded diarization. This flag does not download models or start inference. Open **Service Providers** and select the provider to inspect its capability switch, Community-1 model controls, and readiness.
 
-In **General**, **Recording** exposes live transcription. **After Recording** exposes recorded transcription, **Automatically Diarize**, and **Automatically Associate People**. Capability providers occupy the right column. Both columns share one scroll area. Provider warnings link to the affected provider’s settings.
+In **General**, **Recording** exposes live transcription. **After Recording** exposes recorded transcription, **Automatically Diarize** with its **On Power Adapter** and **On Battery** switches, and **Automatically Associate People**. Capability providers occupy the right column. Both columns share one scroll area. Provider warnings link to the affected provider’s settings.
 
 Use **Download**, the cancel button, **Retry**, and **Remove Download** only when deliberately testing installation. These controls use the real model manager and its app-managed model folder, even in Preview. **Open Model Folder** reveals the selected revision's directory. Expand **Manual Installation** for its required folder layout; after copying files, choose **Refresh**. The app verifies and prepares discovered files before marking the model ready. Removing a provider configuration keeps downloaded models.
 

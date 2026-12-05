@@ -524,9 +524,13 @@ extension MeetingStore {
     }
 
     func startManagedTasks() async {
-        guard !isChangingLibrary, !isPreparingToQuit, !isSchedulingManagedTasks, !managedTasksLoading else { return }
+        guard !isChangingLibrary, !isPreparingToQuit, !managedTasksLoading else { return }
+        guard !isSchedulingManagedTasks else {
+            managedTaskStartRequested = true
+            return
+        }
         isSchedulingManagedTasks = true
-        defer { isSchedulingManagedTasks = false }
+        defer { finishManagedTaskSchedulingPass() }
         for kind in [
             BackgroundJob.Kind.transcription, .diarization, .speakerAssociation, .summary, .todoExtraction,
             .searchIndex,
@@ -541,9 +545,13 @@ extension MeetingStore {
                 ? Self.maximumConcurrentTranscriptions
                 : kind == .searchIndex
                     ? 1 : kind == .diarization ? Self.maximumConcurrentSpeakerLabeling : Self.maximumConcurrentSummaries
+            if kind == .diarization { await markTasksWaitingForPowerAdapter() }
             while true {
                 let running = managedTasks.filter { $0.kind == kind && $0.state == .running && !$0.isPreview }.count
                 guard running < limit else { break }
+                // Waiting tasks are filtered out rather than skipped so they never block tasks behind them.
+                let waitsForPower = automaticDiarizationWaitsForPowerAdapter
+                let diarizationEnabled = settings.automaticDiarizationEnabled
                 let excludedMeetings = deletingMeetingIDs.map { ManagedTaskIndex.literal($0.uuidString) }.joined(
                     separator: ",")
                 let deletionPredicate = excludedMeetings.isEmpty ? "" : " AND meeting NOT IN (\(excludedMeetings))"
@@ -551,7 +559,11 @@ extension MeetingStore {
                 do {
                     candidates = try await runnableManagedTasks(
                         kind: kind, limit: limit - running,
-                        excluding: deletionPredicate)
+                        excluding: deletionPredicate,
+                        admitting: {
+                            !(waitsForPower
+                                && Self.waitsForPowerAdapter($0, automaticDiarizationEnabled: diarizationEnabled))
+                        })
                 }
                 catch {
                     managedTaskJournalError = "Couldn’t read tasks. \(error.localizedDescription)"
@@ -564,6 +576,13 @@ extension MeetingStore {
                 guard !candidates.isEmpty else { break }
                 for candidate in candidates {
                     guard !deletingMeetingIDs.contains(candidate.meetingID) else { continue }
+                    // The power source can change while candidates are read; the next pass filters it.
+                    if automaticDiarizationWaitsForPowerAdapter,
+                        Self.waitsForPowerAdapter(
+                            candidate, automaticDiarizationEnabled: settings.automaticDiarizationEnabled)
+                    {
+                        continue
+                    }
                     if [.searchIndex, .diarization].contains(kind),
                         recordingID != nil || isStartingRecording || isFinalizingRecording
                     {
@@ -577,7 +596,7 @@ extension MeetingStore {
                         || (task.pipelineID == nil && task.kind == .summary && task.isAutomatic
                             && !settings.autoSummarize)
                         || (task.pipelineID == nil && task.kind == .diarization && task.isAutomatic
-                            && !settings.labelRecordedSpeakers)
+                            && !settings.automaticDiarizationEnabled)
                     {
                         await cancelManagedTaskCommand(id: id)
                         // A rejected durable transition must not retry the same head forever.
@@ -627,6 +646,9 @@ extension MeetingStore {
 
     private func runManagedTask(_ id: UUID) async {
         guard let task = managedTask(id: id) else { return }
+        // A run that starts during a dark wake, or sees the Mac go to sleep, overlaps a sleep.
+        let sleepGeneration = systemSleepGeneration
+        let startedAsleep = isSystemAsleep
         do {
             try Task.checkCancellation()
             guard await ensureMeetingLoaded(id: task.meetingID),
@@ -751,9 +773,15 @@ extension MeetingStore {
                     latest.kind == .transcription && latest.remoteJobID != nil
                     && !latest.providerFailed && !latest.hasSavedResult
                     && (error is URLError || (error as? ServiceHTTPStatusError).map { $0.statusCode >= 500 } == true)
+                // Sleep can stop local models and the network mid-run; the same input usually
+                // succeeds afterward. A retry without a sleep overlap gets manual recovery.
+                let interruptedBySleep = startedAsleep || systemSleepGeneration != sleepGeneration
                 await completeManagedTask(
-                    id, state: .failed, recovery: retryOnWake ? .automatic : .manual,
-                    message: error.localizedDescription)
+                    id, state: .failed, recovery: retryOnWake || interruptedBySleep ? .automatic : .manual,
+                    message: interruptedBySleep ? Self.sleepInterruptionMessage : error.localizedDescription)
+                // Wake recovery skips a task whose operation is still running. If the Mac is
+                // already awake, recover now (after the network is ready) instead of at the next wake.
+                if interruptedBySleep, !isSystemAsleep { recoverAfterWake() }
             }
         }
     }
@@ -871,7 +899,7 @@ extension MeetingStore {
             let journal = self.managedTaskJournal
             let wasScheduling = self.isSchedulingManagedTasks
             self.isSchedulingManagedTasks = true
-            defer { self.isSchedulingManagedTasks = wasScheduling }
+            defer { if !wasScheduling { self.finishManagedTaskSchedulingPass() } }
             do {
                 var cursor: ManagedTaskJournal.Cursor?
                 while true {
@@ -1199,14 +1227,18 @@ extension MeetingStore {
 
     /// Launch and wake share this path. Existing local operations are never duplicated.
     func recoverUnfinishedManagedTasksCommand() async {
-        guard !isChangingLibrary, !isPreparingToQuit, !isSchedulingManagedTasks, !managedTasksLoading else { return }
+        guard !isChangingLibrary, !isPreparingToQuit, !managedTasksLoading else { return }
+        guard !isSchedulingManagedTasks else {
+            managedTaskRecoveryRequested = true
+            return
+        }
         isSchedulingManagedTasks = true
         await recoverManagedTaskBatch(after: nil)
     }
 
     private func recoverManagedTaskBatch(after cursor: ManagedTaskJournal.Cursor?) async {
         guard !isChangingLibrary else {
-            isSchedulingManagedTasks = false
+            finishManagedTaskSchedulingPass()
             return
         }
         let journal = managedTaskJournal
@@ -1221,11 +1253,11 @@ extension MeetingStore {
         }
         catch {
             managedTaskJournalError = "Couldn’t recover tasks. \(error.localizedDescription)"
-            isSchedulingManagedTasks = false
+            finishManagedTaskSchedulingPass()
             return
         }
         guard let last = batch.last else {
-            isSchedulingManagedTasks = false
+            finishManagedTaskSchedulingPass(startsNext: true)
             await startManagedTasks()
             return
         }
@@ -1311,13 +1343,15 @@ extension MeetingStore {
                     task.id, state: .cancelled, recovery: .manual, message: "Stopped waiting on this Mac.")
                 continue
             }
-            if task.kind == .diarization, task.state != .queued {
+            // Only a task that was running is interrupted mid-run. A failed task offered
+            // automatic recovery (for example, after sleep) ended and can start again.
+            if task.kind == .diarization, task.state != .queued, task.state != .failed {
                 await finishManagedTask(
                     task.id, state: .failed, recovery: .manual,
                     message: "Speaker diarization was interrupted. Retry starts analysis again.")
                 continue
             }
-            if task.kind == .summary && task.state != .queued {
+            if task.kind == .summary && task.state != .queued && task.state != .failed {
                 await finishManagedTask(
                     task.id, state: .failed, recovery: .manual,
                     message: "The provider may have processed the summary. Retry starts a new request.")
@@ -1361,7 +1395,7 @@ extension MeetingStore {
             guard await saveManagedTask(task) else { continue }
         }
         if batch.count < 50 {
-            isSchedulingManagedTasks = false
+            finishManagedTaskSchedulingPass(startsNext: true)
             await startManagedTasks()
         }
         else {
@@ -1426,6 +1460,62 @@ extension MeetingStore {
         {
             meeting.completedTaskIDs[kind.rawValue] = task.id
         }
+    }
+}
+
+extension MeetingStore {
+    /// Ends a scheduling or recovery pass. A request skipped while it ran runs once more,
+    /// so power, settings, and sleep triggers are not lost. `startsNext` means the caller
+    /// starts tasks itself.
+    func finishManagedTaskSchedulingPass(startsNext: Bool = false) {
+        isSchedulingManagedTasks = false
+        // A new task keeps the rerun out of any command the pass belongs to.
+        if managedTaskRecoveryRequested {
+            managedTaskRecoveryRequested = false
+            managedTaskStartRequested = false
+            Task { await recoverUnfinishedManagedTasks() }
+        }
+        else if managedTaskStartRequested {
+            managedTaskStartRequested = false
+            if !startsNext { Task { await startManagedTasks() } }
+        }
+    }
+}
+
+extension MeetingStore {
+    static let sleepInterruptionMessage = "Interrupted when the Mac went to sleep."
+    static let powerAdapterWaitMessage = "Waiting for power adapter"
+
+    /// Automatic diarization runs a local model. On battery it waits unless On Battery is turned on.
+    var automaticDiarizationWaitsForPowerAdapter: Bool {
+        powerSource.isOnBattery && !settings.automaticallyDiarizesOnBattery
+    }
+
+    /// Manual requests and pipeline steps that will be skipped never wait for power. With
+    /// automatic diarization off, a standalone automatic task is cancelled rather than held.
+    nonisolated static func waitsForPowerAdapter(_ task: ManagedTaskRecord, automaticDiarizationEnabled: Bool) -> Bool {
+        task.kind == .diarization && task.isAutomatic && task.pipelineOutcome != .disabled
+            && (automaticDiarizationEnabled || task.pipelineID != nil)
+    }
+
+    /// Explain why runnable automatic diarization has not started, and restore the
+    /// ordinary text once it may start.
+    fileprivate func markTasksWaitingForPowerAdapter() async {
+        let waiting = automaticDiarizationWaitsForPowerAdapter
+        let enabled = settings.automaticDiarizationEnabled
+        guard waiting || powerAdapterWaitMayBeShown else { return }
+        guard
+            let candidates = try? await runnableManagedTasks(
+                kind: .diarization, limit: 50, excluding: "",
+                admitting: { Self.waitsForPowerAdapter($0, automaticDiarizationEnabled: enabled) })
+        else { return }  // The scheduling pass reports journal read failures.
+        let progress = waiting ? Self.powerAdapterWaitMessage : "Waiting to start"
+        for var task in candidates
+        where task.progress != progress && (waiting || task.progress == Self.powerAdapterWaitMessage) {
+            task.progress = progress
+            _ = await saveManagedTask(task)
+        }
+        powerAdapterWaitMayBeShown = waiting
     }
 }
 
