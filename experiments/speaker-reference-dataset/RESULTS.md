@@ -1,7 +1,8 @@
 ---
 title: Speaker reference dataset results
 date: 2026-10-26
-status: not-run
+updated: 2026-10-27
+status: human-review-ready
 scope: reference-quality-resource-cost-and-reproducibility
 ---
 
@@ -9,7 +10,7 @@ scope: reference-quality-resource-cost-and-reproducibility
 
 ## Findings
 
-No dataset capture, model inference, paid provisioning, or audio upload has run for this experiment. The detailed construction plan is ready for another agent. Teacher quality, cost, repeatability, and the benefit of execution optimizations remain unmeasured.
+Imported outputs contain 18 extraction-worker recordings and 17 VibeVoice recordings, covering 9.24 hours of selected audio. The local reviewer is implemented. This task performed no paid provisioning or inference; cost, resource usage, repeatability, and execution optimizations remain unmeasured here.
 
 The motivating listening feedback found different clustering settings preferable in different meetings, with some configurations merging speakers and others leaving substantial speech unresolved. These observations motivate a common audited reference; they do not establish a quantitative ranking.
 
@@ -19,11 +20,27 @@ The motivating listening feedback found different clustering settings preferable
 
 ## Experiment setup
 
-Planned pilot: two or three complete meetings around ten minutes each, independently copied from the main library. Selection is pending. Existing candidate outputs are excluded from teacher inputs. Full recordings, timing maps, immutable teacher responses, reviewed annotation events, and release manifests remain in ignored private storage.
+The original pilot protocol remains in PLAN.md. Current imported results use 18 selected recordings, including one excerpt. Outputs, audio, review states, and recovery snapshots remain in ignored private storage. The reviewer verifies normalized-output hashes and binds review state to input audio hashes. Seventeen full recordings match the uploaded input hashes; the excerpt uses selection offsets, with its original-file hash retained and its weaker provenance explicitly recorded.
 
-Two proposal sources: pinned VibeVoice-ASR on Runpod and an explicitly selected pyannote commercial model. The user has authorized both services; Runpod credentials are available in the app's local environment file. pyannote access and a numerical spending ceiling remain pending. No credential values were read during planning.
+Current proposal sources are VibeVoice-ASR and an extraction worker reporting large-v2 with a WhisperX pipeline. The exact deployed diarization model revision is not established; these outputs are not described as pyannote commercial results. The commercial comparison remains planned.
 
 A verified reference contains explicitly human-audited regions. A provisional reference contains machine-generated labels and unresolved evidence. Report scores against these separately. Exact execution equivalence means equal normalized text, boundaries, and speaker partitions after arbitrary speaker-ID alignment; aggregate score similarity is insufficient.
+
+## Imported-output agreement
+
+Speaker agreement uses an exact duration sweep and a one-to-one mapping of recording-local speaker IDs that maximizes shared duration. Its denominator includes only time where each provider assigns exactly one speaker. Transcript coverage overlap is interval intersection divided by interval union; these intervals are model output, not audited speech activity.
+
+| Measure | Result |
+| --- | --- |
+| Paired recordings | 17 |
+| Speaker agreement | 90.51% |
+| Comparable single-speaker duration | 6.09 hours |
+| Speaker disagreement | 34.7 minutes |
+| VibeVoice unassigned-label duration | 86.4 minutes |
+| Transcript coverage overlap | 74.16% |
+| Review cases | 1,117 contiguous ranges, up to 30 seconds each |
+
+The initial queue selects 20 cases across recordings, including agreement controls. It prioritizes useful feedback and is not an unbiased accuracy sample. No human labels were added to the production review state during implementation.
 
 ## Pilot and optimization matrix
 
@@ -37,8 +54,8 @@ A verified reference contains explicitly human-audited regions. A provisional re
 
 | Measure | Result |
 | --- | --- |
-| Captured meetings | 0 |
-| Teacher-labeled audio | 0 hours |
+| Imported recordings | 18 |
+| Selected audio | 9.24 hours; paired outputs for 17 recordings |
 | Verified audio | 0 hours |
 | Random agreement audit | Pending |
 | Targeted disagreement audit | Pending |
