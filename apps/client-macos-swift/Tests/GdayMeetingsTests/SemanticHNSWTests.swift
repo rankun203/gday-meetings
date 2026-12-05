@@ -235,7 +235,10 @@ struct SemanticHNSWTests {
         var changed = item.0
         changed.title = "Changed"
         try MeetingFolderStorage.write(changed, directory: root)
-        #expect(try await reopened.search(vector: vector(1), model: .granite97M, request: request, boost: 0).isEmpty)
+        // Until reindexing, results come from the index; ranking reads no meeting files.
+        #expect(
+            try await reopened.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count
+                == item.1.windows.count)
     }
     @Test func rebuildUsesPackedArtifactWithoutEncodingAndCancellationDoesNotPublish() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

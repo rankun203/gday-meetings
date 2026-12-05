@@ -27,6 +27,46 @@ private actor FixtureSemanticEncoder: SemanticEmbedding {
 }
 
 struct SemanticSearchTests {
+    /// Ranking reads only the index; displayed rows still skip a meeting whose folder
+    /// was removed outside the app before the next indexing scan.
+    @Test func resultsSkipMeetingsRemovedOutsideTheApp() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var kept = Meeting(title: "Synthetic kept")
+        kept.transcript = (0..<3).map { .init(start: Double($0 * 60), end: Double($0 * 60 + 8), text: "Kept \($0)") }
+        var removed = Meeting(title: "Synthetic removed")
+        removed.transcript = (0..<3).map {
+            .init(start: Double($0 * 60), end: Double($0 * 60 + 8), text: "Removed \($0)")
+        }
+        try MeetingFolderStorage.write(kept, directory: root)
+        try MeetingFolderStorage.write(removed, directory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let provider = SemanticSearchProvider(
+            id: UUID(), configuration: .init(), directory: root, index: index, encoder: FixtureSemanticEncoder())
+        try await provider.updateIndex(meetingID: kept.id) { _ in }
+        try await provider.updateIndex(meetingID: removed.id) { _ in }
+        var unreadable = Meeting(title: "Synthetic unreadable")
+        unreadable.transcript = [.init(start: 0, end: 8, text: "Unreadable 0")]
+        try MeetingFolderStorage.write(unreadable, directory: root)
+        try await provider.updateIndex(meetingID: unreadable.id) { _ in }
+        try FileManager.default.removeItem(at: MeetingFolderLocation.resolve(id: removed.id, directory: root))
+        try FileManager.default.removeItem(
+            at: MeetingFolderLocation.resolve(id: unreadable.id, directory: root).appendingPathComponent(
+                "metadata.json"))
+        let request = ProviderSearchRequest(query: "Synthetic", mode: .semantic, limit: 100)
+        for try await result in SearchCoordinator(providers: [provider]).search(request) where result.isFinal {
+            let meetings = Set(result.results.map(\.meetingID))
+            #expect(meetings == [kept.id])
+            #expect(result.results.count == 4)
+        }
+        // The first search removed the orphaned rows, so they no longer take candidate slots.
+        var query = Array(repeating: 0.0, count: SemanticModelID.granite97M.dimensions)
+        query[0] = 1
+        let again = try await index.searchWithTrace(vector: query, model: .granite97M, request: request, boost: 0)
+        #expect(again.trace.removedMeetings == nil)
+        #expect(Set(again.trace.reranked.map { String($0.prefix { $0 != ":" }) }) == [kept.id.uuidString])
+    }
+
     @Test func hundredthResultBoundaryIncludesSpeakerBoostBeforeTruncation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -150,7 +190,8 @@ struct SemanticSearchTests {
         #expect(try await index.search(vector: otherModel, model: .granite311M, request: request, boost: 0.1).isEmpty)
         meeting.title = "Changed discussion"
         try MeetingFolderStorage.write(meeting, directory: root)
-        for try await result in provider.search(request) { #expect(result.value.results.isEmpty) }
+        // Search serves the index until the scan reindexes the changed meeting; it reads no meeting files.
+        for try await result in provider.search(request) { #expect(!result.value.results.isEmpty) }
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
         #expect(await encoder.passages == before + 1)
         // A separate connection sees replacements and removals without a stale vector cache.

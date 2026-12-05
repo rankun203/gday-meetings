@@ -512,7 +512,13 @@ extension MeetingStore {
                 }
             },
             documentsChanged: { [weak self] paths, rebuild in
-                Task { @MainActor in self?.requestExternalLibraryReload(paths: paths, rebuild: rebuild) }
+                Task { @MainActor in
+                    self?.requestExternalLibraryReload(paths: paths, rebuild: rebuild)
+                    // Search ranks from its index alone, so every committed source change must reach
+                    // the indexing scan, including files the catalog ignores (content.json speakers).
+                    // The scan compares content fingerprints and reindexes only changed meetings.
+                    self?.scheduleSearchIndexing()
+                }
             },
             discoveryProgress: { [weak self] count in
                 Task { @MainActor in

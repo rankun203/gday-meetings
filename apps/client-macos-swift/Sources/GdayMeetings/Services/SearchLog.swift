@@ -61,6 +61,8 @@ struct SearchRetrievalTrace: Codable, Sendable {
     var rounds: [Round] = []
     var reranked: [String] = []
     var timingsMS: [String: Double] = [:]
+    /// Meetings whose folders were gone at display time; their orphaned rows were removed.
+    var removedMeetings: Int?
 }
 
 /// A serial queue preserves event order without doing file I/O on the UI thread.

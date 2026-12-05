@@ -20,7 +20,7 @@ jobs:
   build:
     name: Release build on ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: ${{ matrix.developer_dir || '/Applications/Xcode.app/Contents/Developer' }}
     strategy:
