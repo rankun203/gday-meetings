@@ -60,13 +60,13 @@ extension MeetingStore {
         return true
     }
     func jobProgressAttemptID(_ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope) -> UUID? {
-        backgroundJobs.first { $0.key == .init(kind: kind, scope: scope) }?.attemptID
+        taskActivity.attemptID(for: .init(kind: kind, scope: scope))
     }
 
     func setJobProgress(_ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope, _ progress: String) {
         // Legacy messages may contain changing counts. They do not declare a phase boundary.
-        updateJobProgress(
-            kind, scope, progress, details: TaskProgress(phase: progress),
+        taskActivity.submitProgress(
+            .init(kind: kind, scope: scope), progress: progress, details: TaskProgress(phase: progress),
             attemptID: nil, publishesPhaseChanges: false)
     }
 
@@ -74,62 +74,14 @@ extension MeetingStore {
         _ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope, _ progress: String,
         details: TaskProgress, attemptID: UUID? = nil
     ) {
-        updateJobProgress(
-            kind, scope, progress, details: details, attemptID: attemptID,
+        taskActivity.submitProgress(
+            .init(kind: kind, scope: scope), progress: progress, details: details, attemptID: attemptID,
             publishesPhaseChanges: true)
     }
 
-    private func updateJobProgress(
-        _ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope, _ progress: String,
-        details: TaskProgress, attemptID: UUID?, publishesPhaseChanges: Bool
-    ) {
-        let key = BackgroundJob.Key(kind: kind, scope: scope)
-        guard let index = backgroundJobs.firstIndex(where: { $0.key == key }),
-            attemptID == nil || backgroundJobs[index].attemptID == attemptID
-        else { return }
-        var update = backgroundJobs[index]
-        update.progress = progress
-        update.progressDetails = details
-        if update.progressDetails?.phase == backgroundJobs[index].progressDetails?.phase,
-            let startedAt = backgroundJobs[index].progressDetails?.startedAt
-        {
-            update.progressDetails?.startedAt = startedAt
-        }
-        if (publishesPhaseChanges && backgroundJobs[index].progressDetails?.phase != details.phase)
-            || (jobProgressUpdatedAt[key].map({ $0.duration(to: .now) >= .milliseconds(500) }) ?? true)
-        {
-            pendingJobProgress.removeValue(forKey: key)
-            jobProgressUpdatedAt[key] = .now
-            if backgroundJobs[index] != update {
-                backgroundJobs[index] = update
-                recordManagedTaskProgress(key, progress: progress, details: update.progressDetails)
-            }
-            return
-        }
-        pendingJobProgress[key] = update
-        guard jobProgressFlush == nil else { return }
-        jobProgressFlush = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard let self else { return }
-            let pending = pendingJobProgress
-            pendingJobProgress.removeAll()
-            jobProgressFlush = nil
-            var jobs = backgroundJobs
-            for (key, update) in pending {
-                guard let index = jobs.firstIndex(where: { $0.key == key }),
-                    jobs[index].attemptID == update.attemptID, jobs[index] != update
-                else { continue }
-                jobs[index] = update
-                jobProgressUpdatedAt[key] = .now
-                recordManagedTaskProgress(key, progress: update.progress, details: update.progressDetails)
-            }
-            if jobs != backgroundJobs { backgroundJobs = jobs }
-        }
-    }
     func endJob(_ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope) {
         let key = BackgroundJob.Key(kind: kind, scope: scope)
-        pendingJobProgress.removeValue(forKey: key)
-        jobProgressUpdatedAt.removeValue(forKey: key)
+        taskActivity.discardPendingProgress(key)
         backgroundJobs.removeAll { $0.key == key }
     }
     func isJobRunning(_ kind: BackgroundJob.Kind, _ scope: BackgroundJob.Scope) -> Bool {

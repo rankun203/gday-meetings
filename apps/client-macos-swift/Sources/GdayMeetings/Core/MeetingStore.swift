@@ -21,19 +21,14 @@ final class MeetingStore: ObservableObject {
                 ids: Set(previous.keys).union(current.keys).filter { previous[$0] != current[$0] })
         }
     }
-    @Published var meetingCatalog: [MeetingListEntry] = []
-    @Published var visibleMeetingIDs: [UUID] = []
+    /// The list window and paging status; observed apart from the store. See MeetingListState.
+    let meetingList = MeetingListState()
     @Published var latestCreatedMeetingID: UUID?
-    @Published var isLoadingMeetingPage = false
-    @Published var isSearchingMeetings = false
-    @Published var meetingPageError: String?
     var previewPreparation: Task<Void, Never>?
     let summaryDrafts = SummaryDraftState()
     var summaryDraftGenerationIDs: [UUID: UUID] = [:]
     @Published var summaryHistoryRevisions: [UUID: Int] = [:]
     let meetingPrefetch = MeetingPrefetchState()
-    var meetingPageHasMore = true
-    @Published var meetingPageHasPrevious = false
     let taskVisibilityCache = TaskVisibilityCache()
     var libraryIndex: LibraryIndex?
     @Published var meetingIndexRevision = UUID()
@@ -95,33 +90,17 @@ final class MeetingStore: ObservableObject {
     @Published var recordingID: UUID?
     private var lastStartedRecordingID: UUID?
     @Published var presentsRecordingSetup = false
-    /// Transcription, summaries, chat, archiving, and imports in progress; see
-    /// BackgroundJobs.swift. Change only through beginJob and endJob. Jobs never
-    /// block recording. Progress is transient: outcomes appear in the content
-    /// itself, and failures use errorMessage.
-    @Published var backgroundJobs: [BackgroundJob] = []
-    var pendingJobProgress: [BackgroundJob.Key: BackgroundJob] = [:]
-    var jobProgressUpdatedAt: [BackgroundJob.Key: ContinuousClock.Instant] = [:]
-    var jobProgressFlush: Task<Void, Never>?
+    /// Transcription, summaries, chat, archiving, and imports in progress, plus managed-task
+    /// records and counts; observed apart from the store. See TaskActivity and BackgroundJobs.swift.
+    /// Change jobs only through beginJob and endJob. Jobs never block recording. Progress is
+    /// transient: outcomes appear in the content itself, and failures use errorMessage.
+    let taskActivity = TaskActivity()
     lazy var taskPerformanceCache = TaskPerformanceCache(
         url: indexDirectory.appendingPathComponent("task-performance-v1.json"))
-    @Published var managedTasks: [ManagedTaskRecord] = []
-    @Published var managedTaskRevision = 0
-    @Published var managedTaskScopeRevisions: [TaskHistoryScope: Int] = [:]
-    @Published var managedTaskDisplayRevisions: [TaskHistoryQuery: Int] = [:]
-    @Published var managedTaskFilterCountRevision = 0
-    @Published var searchMaintenanceBatchActive = false
-    @Published var managedTasksLoading = false
-    @Published var managedTaskAttentionCount = 0
-    @Published var managedMaintenanceStateCounts: [ManagedTaskState: Int] = [:]
-    @Published var managedTaskScopeCounts: [TaskHistoryScope: Int] = [:]
-    @Published var managedTaskStateCounts: [ManagedTaskState: Int] = [:]
-    @Published var managedTaskJournalError: String?
     var managedTaskIO = ManagedTaskIO()
     let managedTaskCommands = ManagedTaskCommands()
     var managedTaskPreparation: Task<Void, Never>?
     var managedTaskActiveCounts: [BackgroundJob.Key: Int] = [:]
-    @Published var managedTaskReservations = Set<BackgroundJob.Key>()
     var managedTaskStopRequests = Set<UUID>()
     var managedMaintenancePauseRequests = Set<UUID>()
     @Published var isPreparingToQuit = false
@@ -166,6 +145,8 @@ final class MeetingStore: ObservableObject {
     /// 10 Hz meter state lives outside the store's publisher; only the meters observe it.
     let recordingMeter = RecordingMeterState()
     let liveTranscript = LiveTranscriptController()
+    /// Created by the app scene; tests and previews without commands never subscribe it.
+    lazy var commandState = AppCommandState(store: self)
     var recordingLevels: RecordingLevels { recordingMeter.levels }
     let dataDirectory: URL
     let indexDirectory: URL
@@ -236,9 +217,10 @@ final class MeetingStore: ObservableObject {
                 self.voicePreparation.resumePendingReferences(directory: self.directory(for:))
             }
         }
+        // Views that list voice jobs observe the library directly; forwarding each jobs
+        // publication through the store re-evaluated the whole window.
         voiceJobObservation = library.$jobs.dropFirst().sink { [weak self] jobs in
             guard let self else { return }
-            self.objectWillChange.send()
             let kind = BackgroundJob.Kind(rawValue: "voiceLibrary")
             if let job = jobs.first(where: { $0.state == .running || $0.state == .queued }) {
                 if self.isJobRunning(kind, .library) {
@@ -274,12 +256,19 @@ final class MeetingStore: ObservableObject {
             return await self.flushCanonicalWrites()
         })
     private var recorder: AudioCapture?
-    private var captureTransition = false
+    // Recording and writability commands read these through canStartRecording and
+    // libraryWritable. Publish their changes so command snapshots never wait for an
+    // unrelated publication.
+    private var captureTransition = false {
+        didSet { if oldValue != captureTransition { objectWillChange.send() } }
+    }
     private var activeRecordingFormat: RecordingFormat = .opus
     private var peopleMutationRevision = UUID()
     private var tagsMutationRevision = UUID()
     private var chatsMutationRevision = UUID()
-    private var canSave = true
+    private var canSave = true {
+        didSet { if oldValue != canSave { objectWillChange.send() } }
+    }
     private var lastSavedLibrary = LibrarySnapshot()
     var libraryWritable: Bool { canSave }
     /// Derived from each meeting's server-archive.json; see ServerArchive.swift.

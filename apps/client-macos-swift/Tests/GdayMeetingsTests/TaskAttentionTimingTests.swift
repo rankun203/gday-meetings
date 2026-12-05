@@ -132,14 +132,14 @@ extension TaskAttentionTimingTests {
         #expect(store.beginJob(.archive, .library, progress: "Starting"))
         for index in 0..<1_000 { store.setJobProgress(.archive, .library, "Item \(index)") }
         #expect(store.backgroundJobs.first?.progress == "Item 0")
-        await store.jobProgressFlush?.value
+        await store.taskActivity.scheduledProgressFlush?.value
         #expect(store.backgroundJobs.first?.progress == "Item 999")
-        #expect(store.pendingJobProgress.isEmpty)
+        #expect(store.taskActivity.pendingProgress.isEmpty)
         store.setJobProgress(.archive, .library, "Pending")
         store.endJob(.archive, .library)
-        await store.jobProgressFlush?.value
+        await store.taskActivity.scheduledProgressFlush?.value
         #expect(store.backgroundJobs.isEmpty)
-        #expect(store.pendingJobProgress.isEmpty)
+        #expect(store.taskActivity.pendingProgress.isEmpty)
     }
 }
 
@@ -184,7 +184,7 @@ extension TaskAttentionTimingTests {
         store.settings.serviceProviders = [provider]
         store.settings.diarizationProviderID = provider.id
         var recordingBegan = false
-        let observation = store.$managedTasks.sink { tasks in
+        let observation = store.managedTaskUpdates.sink { tasks in
             if tasks.contains(where: { $0.kind == .diarization && $0.state == .running }) {
                 recordingBegan = true
                 store.recordingID = UUID()
@@ -251,12 +251,12 @@ extension TaskAttentionTimingTests {
         #expect(store.beginJob(.archive, .library, progress: "Starting"))
         store.setJobProgress(.archive, .library, "Item 0")
         store.setJobProgress(.archive, .library, "Item 1")
-        #expect(!store.pendingJobProgress.isEmpty)
+        #expect(!store.taskActivity.pendingProgress.isEmpty)
         store.setJobProgress(.archive, .library, "Saving archive", details: .init(phase: "Saving archive"))
         #expect(store.backgroundJobs.first?.progress == "Saving archive")
-        await store.jobProgressFlush?.value
+        await store.taskActivity.scheduledProgressFlush?.value
         #expect(store.backgroundJobs.first?.progressDetails?.phase == "Saving archive")
-        #expect(store.pendingJobProgress.isEmpty)
+        #expect(store.taskActivity.pendingProgress.isEmpty)
         store.endJob(.archive, .library)
     }
 }

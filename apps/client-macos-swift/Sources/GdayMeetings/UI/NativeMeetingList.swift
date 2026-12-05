@@ -86,6 +86,8 @@ struct NativeMeetingList: NSViewRepresentable {
         weak var scroll: NSScrollView?
         var observer: NSObjectProtocol?
         private(set) var rows: [MeetingListEntry] = []
+        /// Rows reloaded by the latest `update`, or nil after a full reload; tests read it.
+        private(set) var lastReloadedRows: IndexSet?
         private var updating = false
         private var scheduledViewport = false
         private var revealed: UUID?
@@ -107,17 +109,66 @@ struct NativeMeetingList: NSViewRepresentable {
                 rows.indices.contains(anchorIndex)
                 ? bounds.minY - table.rect(ofRow: anchorIndex).minY
                 : value.retainedViewport?.anchor?.offset ?? 0
+            let entriesChanged = rows != value.entries
             let changed =
-                rows != value.entries || parent.displaySummaryTitle != value.displaySummaryTitle
+                entriesChanged || parent.displaySummaryTitle != value.displaySummaryTitle
                 || parent.totalCount != value.totalCount
+            // A save usually changes a few entries in place. Reload only those rows, as
+            // NativeTaskList does; a changed ID sequence or footer still reloads everything.
+            let sameFooter = (parent.totalCount == nil) == (value.totalCount == nil)
+            let footerCountChanged = parent.totalCount != value.totalCount && value.totalCount != nil
+            var changedRows: IndexSet?
+            if changed, parent.displaySummaryTitle == value.displaySummaryTitle, sameFooter,
+                rows.count == value.entries.count
+            {
+                changedRows = IndexSet()
+                for index in rows.indices where entriesChanged && rows[index] != value.entries[index] {
+                    guard rows[index].id == value.entries[index].id else {
+                        changedRows = nil
+                        break
+                    }
+                    changedRows?.insert(index)
+                }
+            }
             let appearanceChanged =
                 parent.recordingID != value.recordingID || parent.isFinalizing != value.isFinalizing
                 || parent.playingID != value.playingID || parent.isPlaying != value.isPlaying
                 || parent.archiveStatuses != value.archiveStatuses
             parent = value
             updating = true
-            if changed {
+            if changed, var changedRows {
+                let resized = IndexSet(
+                    changedRows.filter {
+                        MeetingSummaryPreview.rowHeight(rows[$0].summary, enabled: value.displaySummaryTitle)
+                            != MeetingSummaryPreview.rowHeight(
+                                value.entries[$0].summary, enabled: value.displaySummaryTitle)
+                    })
+                if footerCountChanged { changedRows.insert(rows.count) }
+                if appearanceChanged {
+                    let visible = table.rows(in: Self.visibleContentBounds(scroll))
+                    if visible.location != NSNotFound, visible.length > 0 {
+                        changedRows.formUnion(
+                            IndexSet(integersIn: visible.location..<min(rows.count, NSMaxRange(visible))))
+                    }
+                }
                 rows = value.entries
+                lastReloadedRows = changedRows
+                if !changedRows.isEmpty {
+                    table.reloadData(forRowIndexes: changedRows, columnIndexes: IndexSet(integer: 0))
+                }
+                if !resized.isEmpty {
+                    table.noteHeightOfRows(withIndexesChanged: resized)
+                    table.layoutSubtreeIfNeeded()
+                    if let anchor, let row = rows.firstIndex(where: { $0.id == anchor }) {
+                        scroll.contentView.scroll(
+                            to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + offset - scroll.contentInsets.top))
+                        scroll.reflectScrolledClipView(scroll.contentView)
+                    }
+                }
+            }
+            else if changed {
+                rows = value.entries
+                lastReloadedRows = nil
                 table.reloadData()
                 table.layoutSubtreeIfNeeded()
                 if let anchor, let row = rows.firstIndex(where: { $0.id == anchor }) {

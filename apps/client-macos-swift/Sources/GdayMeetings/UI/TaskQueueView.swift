@@ -2,6 +2,8 @@ import SwiftUI
 
 struct TaskQueueView: View {
     @EnvironmentObject private var store: MeetingStore
+    /// Voice jobs no longer publish through the store; this page lists them.
+    @ObservedObject var voiceLibrary: VoiceLibraryStore
     let showMeeting: (UUID) -> Void
     var focusedTaskID: UUID? = nil
     var focusedTaskRequest: UUID? = nil
@@ -174,7 +176,7 @@ struct TaskQueueView: View {
                     resetRows()
                 }
             }
-            .onReceive(store.$managedTasks) { cached in
+            .onReceive(store.managedTaskUpdates) { cached in
                 let current = Dictionary(cached.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                 let updated = rows.map { row -> TaskHistoryRow in
                     if case .managed(let task) = row, let replacement = current[task.id] {
@@ -357,7 +359,9 @@ struct TaskQueueView: View {
     }
 
     private var taskDetailPane: some View {
-        ScrollView {
+        // The detail shows live progress, which arrives on its own channel.
+        let _ = store.taskActivity.progressRevision
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let error = store.managedTaskJournalError {
                     AppInlineMessage(text: error, systemImage: "exclamationmark.triangle", tint: .red)
@@ -885,12 +889,31 @@ struct TaskQueueView: View {
     }
 }
 
+/// Reads task status itself, so task transitions re-evaluate the dock rather than the window root.
+struct TaskQueueStatusDock<Transport: View>: View {
+    @EnvironmentObject private var store: MeetingStore
+    /// Voice jobs no longer publish through the store; the status counts them.
+    @ObservedObject var voiceLibrary: VoiceLibraryStore
+    let open: (_ needsAttention: Bool) -> Void
+    @ViewBuilder let transport: Transport
+
+    var body: some View {
+        LibraryBottomDock(showsStatus: store.showsTaskQueueStatus) {
+            TaskQueueStatusButton(voiceLibrary: voiceLibrary) { open(store.taskAttentionCount > 0) }
+        } transport: {
+            transport
+        }
+    }
+}
+
 struct TaskQueueStatusButton: View {
     @EnvironmentObject private var store: MeetingStore
+    @ObservedObject var voiceLibrary: VoiceLibraryStore
     let action: () -> Void
 
     var body: some View {
         let attention = store.taskAttentionCount
+        let summary = store.taskQueueSummary
         let reviewTitle = attention == 1 ? "Review Task" : "Review \(attention) Tasks"
         let attentionTitle = attention == 1 ? "1 Task Needs Attention" : "\(attention) Tasks Need Attention"
         Button(action: action) {
@@ -912,7 +935,7 @@ struct TaskQueueStatusButton: View {
                     else {
                         Image(systemName: "list.bullet.rectangle")
                     }
-                    Text(store.taskQueueSummary).font(.caption).lineLimit(1)
+                    Text(summary).font(.caption).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Text(attention > 0 ? reviewTitle : "Tasks")
@@ -926,9 +949,8 @@ struct TaskQueueStatusButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).background(.bar)
-        .help(attention > 0 ? "\(attentionTitle). \(reviewTitle)." : "Show tasks: \(store.taskQueueSummary)")
-        .accessibilityLabel(
-            attention > 0 ? "\(reviewTitle): \(attentionTitle)" : "Show Tasks: \(store.taskQueueSummary)")
+        .help(attention > 0 ? "\(attentionTitle). \(reviewTitle)." : "Show tasks: \(summary)")
+        .accessibilityLabel(attention > 0 ? "\(reviewTitle): \(attentionTitle)" : "Show Tasks: \(summary)")
     }
 
 }

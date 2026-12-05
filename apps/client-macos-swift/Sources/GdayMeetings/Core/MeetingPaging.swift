@@ -357,10 +357,7 @@ extension MeetingStore {
                 !(try libraryIndex?.page(
                     before: meetingCatalog.first, limit: 1, query: meetingSearch, excludingTagIDs: excludedTagIDs) ?? [])
                 .isEmpty
-            if more != meetingPageHasMore {
-                objectWillChange.send()
-                meetingPageHasMore = more
-            }
+            if more != meetingPageHasMore { meetingPageHasMore = more }
             if previous != meetingPageHasPrevious { meetingPageHasPrevious = previous }
         }
         catch { meetingPageError = error.localizedDescription }

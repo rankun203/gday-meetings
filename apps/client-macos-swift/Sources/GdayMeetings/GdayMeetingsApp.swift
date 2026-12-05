@@ -8,36 +8,39 @@ struct GdayMeetingsApp: App {
     @FocusedValue(\.librarySearchAction) private var librarySearchAction
     @FocusedValue(\.newMeetingNotesAction) private var newMeetingNotesAction
     @NSApplicationDelegateAdaptor(MeetingsAppDelegate.self) private var delegate
-    @StateObject private var store = UIPreview.makeStore()
+    /// Held without observing: the scene, commands, and menu bar extra read `commands`, so
+    /// unrelated library publishes don't rebuild them.
+    @ViewState private var store = UIPreview.makeStore()
     @StateObject private var playback = MeetingPlayback()
     @StateObject private var appearance = AppearanceSettings()
     @StateObject private var providerDrafts = ProviderDraftCoordinator()
 
     var body: some Scene {
         Window("Meetings", id: "main") {
-            PreviewContainer { LibraryView() }.environmentObject(store).environmentObject(playback)
-                .environmentObject(appearance)
-                .disabled(store.isChangingLibrary || store.isPreparingToQuit)
-                .onAppear {
-                    delegate.store = store
-                    delegate.providerDrafts = providerDrafts
-                    delegate.mainWindowLifecycle.openMainWindow = { openWindow(id: "main") }
+            MainWindowContent(commands: store.commandState) {
+                PreviewContainer { LibraryView() }.environmentObject(store).environmentObject(playback)
+                    .environmentObject(appearance)
+            }
+            .onAppear {
+                delegate.store = store
+                delegate.providerDrafts = providerDrafts
+                delegate.mainWindowLifecycle.openMainWindow = { openWindow(id: "main") }
+            }
+            .task {
+                await store.previewPreparation?.value
+                if UIPreview.enabled,
+                    !UIPreviewPerformanceFixtures.flag("--preview-chrome-only", infoKey: "GdayPreviewChromeOnly"),
+                    !playback.hasSelection, let meeting = store.meetings.first
+                {
+                    playback.select(meeting: meeting, files: store.audioURLs(for: meeting))
                 }
-                .task {
-                    await store.previewPreparation?.value
-                    if UIPreview.enabled,
-                        !UIPreviewPerformanceFixtures.flag("--preview-chrome-only", infoKey: "GdayPreviewChromeOnly"),
-                        !playback.hasSelection, let meeting = store.meetings.first
-                    {
-                        playback.select(meeting: meeting, files: store.audioURLs(for: meeting))
-                    }
-                }
-                .onReceive(store.$isStartingRecording.combineLatest(store.$recordingID, store.$isFinalizingRecording)) {
-                    starting, recording, saving in
-                    playback.setRecordingActive(starting || recording != nil || saving)
-                }
-                .onReceive(store.$meetings) { meetings in playback.reconcile(meetings: meetings) }
-                .frame(minWidth: 900, minHeight: 600)
+            }
+            .onReceive(store.$isStartingRecording.combineLatest(store.$recordingID, store.$isFinalizingRecording)) {
+                starting, recording, saving in
+                playback.setRecordingActive(starting || recording != nil || saving)
+            }
+            .onReceive(store.$meetings) { meetings in playback.reconcile(meetings: meetings) }
+            .frame(minWidth: 900, minHeight: 600)
         }
         .defaultSize(width: 1200, height: 800)
         .windowToolbarStyle(.unified(showsTitle: true))
@@ -51,28 +54,7 @@ struct GdayMeetingsApp: App {
             // HIG: expose frequent commands in the menu bar, with standard shortcuts.
             // https://developer.apple.com/design/human-interface-guidelines/designing-for-macos
             CommandGroup(replacing: .newItem) {
-                Button("New Recording…") {
-                    openWindow(id: "main")
-                    store.presentsRecordingSetup = true
-                }
-                .keyboardShortcut("n")
-                .disabled(!store.canStartRecording)
-                Button("New Meeting Notes") { newMeetingNotesAction?() }
-                    .disabled(!store.libraryWritable || newMeetingNotesAction == nil)
-                Button("Import Audio or Video…") { MeetingPanels.importAudio(store) }.keyboardShortcut("o")
-                    .disabled(
-                        !store.libraryWritable || store.recordingID != nil || store.isStartingRecording
-                            || store.isFinalizingRecording || store.isImportingAudio)
-                Divider()
-                Button("Import Existing Gday Library…") { MeetingPanels.importLegacy(store) }
-                    .disabled(!store.libraryWritable)
-                Button("Import Meeting Archive…") { MeetingPanels.importArchive(store) }
-                    .disabled(!store.libraryWritable)
-                Button("Open Meetings Folder") {
-                    if !NSWorkspace.shared.open(store.dataDirectory) {
-                        store.errorMessage = "Could not open the meetings folder in Finder."
-                    }
-                }
+                NewItemCommands(store: store, newMeetingNotesAction: newMeetingNotesAction)
             }
             CommandMenu("Format") {
                 Button("Bold") { NSApp.sendAction(#selector(NotesTextView.markdownBold(_:)), to: nil, from: nil) }
@@ -83,19 +65,7 @@ struct GdayMeetingsApp: App {
                     .keyboardShortcut("k")
             }
             CommandMenu("Recording") {
-                Button(store.recordingID == nil ? "New Recording…" : "Stop & Save") {
-                    if store.recordingID == nil {
-                        openWindow(id: "main")
-                        store.presentsRecordingSetup = true
-                    }
-                    else {
-                        Task { await store.stopRecording() }
-                    }
-                }.keyboardShortcut("r", modifiers: [.command, .shift])
-                    // Background jobs never disable this; only the recording lifecycle does.
-                    .disabled(
-                        store.isStartingRecording || store.isFinalizingRecording
-                            || (store.recordingID == nil && !store.canStartRecording))
+                RecordingCommand(store: store)
             }
             CommandGroup(after: .help) {
                 Button("Follow Logs") { MeetingPanels.followLogs(store) }
@@ -120,14 +90,139 @@ struct GdayMeetingsApp: App {
                 .environmentObject(providerDrafts)
         }
         MenuBarExtra {
-            RecordingMenuView().environmentObject(store).environmentObject(playback)
+            RecordingMenuView(store: store)
         } label: {
+            MenuBarLabel(commands: store.commandState)
+        }
+    }
+}
+
+/// The store values that the scene, menu commands, and menu bar extra read. The app
+/// previously observed the whole store, so every library publish, including task progress
+/// and list paging, rebuilt the commands and menu bar extra. This snapshot changes only when
+/// one of these values does.
+@MainActor @Observable
+final class AppCommandState {
+    struct Snapshot: Equatable {
+        var isChangingLibrary = false
+        var isPreparingToQuit = false
+        var canStartRecording = false
+        var libraryWritable = false
+        var recordingID: UUID?
+        var isStartingRecording = false
+        var isFinalizingRecording = false
+        var recordingStartedAt: Date?
+        /// The main window ignores input while the library moves or the app prepares to quit.
+        var windowDisabled: Bool { isChangingLibrary || isPreparingToQuit }
+        var recordingActionDisabled: Bool {
+            isStartingRecording || isFinalizingRecording || (recordingID == nil && !canStartRecording)
+        }
+    }
+    private(set) var snapshot = Snapshot()
+    @ObservationIgnored private weak var store: MeetingStore?
+    @ObservationIgnored private var subscription: AnyCancellable?
+    @ObservationIgnored private var refreshScheduled = false
+
+    init(store: MeetingStore) {
+        self.store = store
+        refresh()
+        // Published values send before they change, and writability has no publisher of its
+        // own. Read the completed change on the next main-queue turn, folding related
+        // publications together, as VoiceReviewObservation does.
+        subscription = store.objectWillChange.sink { [weak self] _ in self?.scheduleRefresh() }
+    }
+
+    private func scheduleRefresh() {
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.refreshScheduled = false
+            self.refresh()
+        }
+    }
+
+    func refresh() {
+        guard let store else { return }
+        let next = Snapshot(
+            isChangingLibrary: store.isChangingLibrary, isPreparingToQuit: store.isPreparingToQuit,
+            canStartRecording: store.canStartRecording, libraryWritable: store.libraryWritable,
+            recordingID: store.recordingID, isStartingRecording: store.isStartingRecording,
+            isFinalizingRecording: store.isFinalizingRecording, recordingStartedAt: store.recordingStartedAt)
+        if next != snapshot { snapshot = next }
+    }
+}
+
+private struct MainWindowContent<Content: View>: View {
+    let commands: AppCommandState
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content.disabled(commands.snapshot.windowDisabled)
+    }
+}
+
+private struct NewItemCommands: View {
+    @Environment(\.openWindow) private var openWindow
+    let store: MeetingStore
+    let newMeetingNotesAction: (() -> Void)?
+
+    var body: some View {
+        let state = store.commandState.snapshot
+        Button("New Recording…") {
+            openWindow(id: "main")
+            store.presentsRecordingSetup = true
+        }
+        .keyboardShortcut("n")
+        .disabled(!state.canStartRecording)
+        Button("New Meeting Notes") { newMeetingNotesAction?() }
+            .disabled(!state.libraryWritable || newMeetingNotesAction == nil)
+        Button("Import Audio or Video…") { MeetingPanels.importAudio(store) }.keyboardShortcut("o")
+            .disabled(
+                !state.libraryWritable || state.recordingID != nil || state.isStartingRecording
+                    || state.isFinalizingRecording || store.isImportingAudio)
+        Divider()
+        Button("Import Existing Gday Library…") { MeetingPanels.importLegacy(store) }
+            .disabled(!state.libraryWritable)
+        Button("Import Meeting Archive…") { MeetingPanels.importArchive(store) }
+            .disabled(!state.libraryWritable)
+        Button("Open Meetings Folder") {
+            if !NSWorkspace.shared.open(store.dataDirectory) {
+                store.errorMessage = "Could not open the meetings folder in Finder."
+            }
+        }
+    }
+}
+
+private struct RecordingCommand: View {
+    @Environment(\.openWindow) private var openWindow
+    let store: MeetingStore
+
+    var body: some View {
+        let state = store.commandState.snapshot
+        Button(state.recordingID == nil ? "New Recording…" : "Stop & Save") {
             if store.recordingID == nil {
-                Image(nsImage: MenuBarArtwork.normal).accessibilityLabel("Gday Meetings")
+                openWindow(id: "main")
+                store.presentsRecordingSetup = true
             }
             else {
-                Image(nsImage: MenuBarArtwork.recording).accessibilityLabel("Gday Meetings — Recording")
+                Task { await store.stopRecording() }
             }
+        }.keyboardShortcut("r", modifiers: [.command, .shift])
+            // Background jobs never disable this; only the recording lifecycle does.
+            .disabled(state.recordingActionDisabled)
+    }
+}
+
+private struct MenuBarLabel: View {
+    let commands: AppCommandState
+
+    var body: some View {
+        if commands.snapshot.recordingID == nil {
+            Image(nsImage: MenuBarArtwork.normal).accessibilityLabel("Gday Meetings")
+        }
+        else {
+            Image(nsImage: MenuBarArtwork.recording).accessibilityLabel("Gday Meetings — Recording")
         }
     }
 }
@@ -229,20 +324,21 @@ final class MeetingsAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct RecordingMenuView: View {
-    @EnvironmentObject private var store: MeetingStore
+    let store: MeetingStore
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        if store.isFinalizingRecording {
+        let state = store.commandState.snapshot
+        if state.isFinalizingRecording {
             Text("Saving recording…")
         }
-        else if store.isStartingRecording {
+        else if state.isStartingRecording {
             Text("Starting recording…")
         }
-        else if let started = store.recordingStartedAt {
+        else if let started = state.recordingStartedAt {
             Text("Recording since \(started.formatted(date: .omitted, time: .shortened))")
         }
         Group {
-            if store.recordingID == nil {
+            if state.recordingID == nil {
                 // Native Option-key menu replacement, including while the menu is open.
                 // https://developer.apple.com/documentation/swiftui/view/modifierkeyalternate(_:_:)
                 recordingButton.modifierKeyAlternate(.option) {
@@ -254,9 +350,7 @@ private struct RecordingMenuView: View {
             else {
                 recordingButton
             }
-        }.disabled(
-            store.isStartingRecording || store.isFinalizingRecording
-                || (store.recordingID == nil && !store.canStartRecording))
+        }.disabled(state.recordingActionDisabled)
         Button {
             openWindow(id: "main")
             NSApp.activate()
@@ -292,9 +386,10 @@ private struct RecordingMenuView: View {
                 Task { await store.stopRecording() }
             }
         } label: {
+            let recording = store.commandState.snapshot.recordingID != nil
             Label(
-                store.recordingID == nil ? "Start Recording" : "Stop Recording",
-                systemImage: store.recordingID == nil ? "record.circle" : "stop.circle")
+                recording ? "Stop Recording" : "Start Recording",
+                systemImage: recording ? "stop.circle" : "record.circle")
         }
     }
 }

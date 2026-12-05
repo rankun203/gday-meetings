@@ -27,8 +27,8 @@ struct MeetingTranscriptView: View {
     @ViewState private var displayedMeetingID: UUID?
     @ViewState private var showsSpeakers = false
     @ViewState private var showsLiveText = false
-    @ViewState private var passageAnalysis: LocalDiarizationResult?
     @ViewState private var labelingHistory: SpeakerLabelingHistory?
+    @ViewState private var labelingHistoryKeyLoaded: SpeakerLabelingHistoryReadKey?
     @ViewState private var showsLabelingHistory = false
 
     private var historyReadKey: TranscriptHistoryReadKey {
@@ -54,7 +54,9 @@ struct MeetingTranscriptView: View {
         .init(
             meetingID: meetingID, sourceID: meeting?.transcriptSource?.id,
             labelingResultID: meeting?.speakerLabelSource?.resultID,
-            taskStates: ["journal:\(store.managedTaskRevision)"]
+            // This meeting's journal history revision covers records outside the cached window;
+            // the cached states cover preview tasks. Work elsewhere in the library doesn't reload.
+            taskStates: ["history:" + store.taskActivity.diarizationHistoryRevision(for: meetingID)]
                 + labelingTasks.map {
                     $0.id.uuidString + ":" + $0.state.rawValue + ":" + ($0.speakerLabelingResultID?.uuidString ?? "")
                 })
@@ -282,7 +284,12 @@ struct MeetingTranscriptView: View {
 
     private func loadLabelingHistory() async {
         let key = labelingHistoryKey
-        labelingHistory = nil
+        // Keep the previous history for the same transcript while a task transition reloads it.
+        if labelingHistoryKeyLoaded?.meetingID != key.meetingID || labelingHistoryKeyLoaded?.sourceID != key.sourceID
+            || labelingHistoryKeyLoaded?.labelingResultID != key.labelingResultID
+        {
+            labelingHistory = nil
+        }
         let journal = store.managedTaskJournal
         let id = meetingID
         let (tasks, taskWarning) = await Task.detached(priority: .utility) { () -> ([ManagedTaskRecord], String?) in
@@ -308,6 +315,7 @@ struct MeetingTranscriptView: View {
         result.warning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
         guard !Task.isCancelled, key == labelingHistoryKey else { return }
         labelingHistory = result
+        labelingHistoryKeyLoaded = key
     }
     @ViewBuilder private var historyMenu: some View {
         if let meeting, draft?.hasUsableText == true || !meeting.transcript.isEmpty || !revisions.isEmpty {
@@ -430,9 +438,7 @@ struct MeetingTranscriptView: View {
         let mapped = Dictionary(uniqueKeysWithValues: visible.map { ($0.id, $0) })
         let source = segments.filter { !hidden.contains($0.id) }
         let groups = TranscriptPassagePresentation.groups(
-            source, speakers: usesCheckpoint ? draft?.speakers ?? [] : meeting?.speakers ?? [],
-            analysis: !usesCheckpoint && passageAnalysis?.id == meeting?.speakerLabelSource?.resultID
-                ? passageAnalysis : nil)
+            source, speakers: usesCheckpoint ? draft?.speakers ?? [] : meeting?.speakers ?? [], analysis: nil)
         visibleRows = groups.compactMap { group in
             let rows = group.compactMap { mapped[$0.id] }
             return TranscriptDisplayRow.passage(rows: rows, segments: group)
@@ -442,18 +448,6 @@ struct MeetingTranscriptView: View {
 
     private func loadHistory() async {
         let key = historyReadKey
-        let folder = store.directory(for: meetingID)
-        let resultID = meeting?.speakerLabelSource?.resultID
-        passageAnalysis = nil
-        if let resultID {
-            let analysis = await Task.detached(priority: .utility) {
-                try? JSONDecoder().decode(
-                    LocalDiarizationResult.self,
-                    from: Data(contentsOf: folder.appendingPathComponent("speaker-labels-\(resultID).json")))
-            }.value
-            guard !Task.isCancelled, key == historyReadKey else { return }
-            if analysis?.id == resultID { passageAnalysis = analysis }
-        }
         if historyOwner?.meetingID != key.meetingID || historyOwner?.directory != key.directory {
             draft = nil
             revisions = []

@@ -438,6 +438,7 @@ extension MeetingStore {
 
     func invalidateTaskHistory(previous: ManagedTaskRecord?, current: ManagedTaskRecord?) {
         guard previous != current else { return }
+        taskActivity.noteDiarizationHistoryChange(previous: previous, current: current)
         if previous?.meetingID != current?.meetingID
             || TaskHistoryQuery.allCases.contains(where: {
                 previous.map($0.includes) != current.map($0.includes)
@@ -1240,6 +1241,7 @@ extension MeetingStore {
         var displayRevisions = managedTaskDisplayRevisions
         for query in TaskHistoryQuery.allCases { displayRevisions[query, default: 0] += 1 }
         managedTaskDisplayRevisions = displayRevisions
+        taskActivity.noteJournalReload()
         managedTaskRevision += 1
     }
 
@@ -1447,14 +1449,10 @@ extension MeetingStore {
     }
 
     func recordManagedTaskProgress(_ key: BackgroundJob.Key, progress: String, details: TaskProgress? = nil) {
-        guard var task = managedTasks.first(where: { $0.key == key && $0.state == .running }),
-            task.progress != progress || task.progressDetails != details
-        else { return }
-        task.progress = progress
-        task.progressDetails = details
         // Progress is presentation, not recovery state. The next durable transition
         // captures it; provider intent/checkpoint bindings still synchronize first.
-        cacheManagedTask(task)
+        // It travels on the progress channel, leaving structural task observers untouched.
+        taskActivity.recordProgress(key, progress: progress, details: details)
     }
 
     /// Persist the binding before a provider can receive any audio or request.

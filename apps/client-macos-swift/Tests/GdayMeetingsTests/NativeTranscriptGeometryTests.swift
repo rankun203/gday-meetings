@@ -69,6 +69,7 @@ import Testing
         let longRow = TranscriptDisplayRow(
             id: shortRows[0].id, start: 0, end: 1,
             speaker: "Speaker", speakerID: nil, text: String(repeating: "Synthetic wrapping passage. ", count: 50))
+        view.generation += 1
         view.rows[0] = longRow
         fixture.coordinator.update(view)
         fixture.coordinator.requestVisibleMeasurements()
@@ -97,6 +98,7 @@ import Testing
             last = now
             let row = fixture.table.row(at: NSPoint(x: 0, y: clip.bounds.minY))
             let offset = clip.bounds.minY - fixture.table.rect(ofRow: row).minY
+            view.generation += 1
             view.rows[0] = index.isMultiple(of: 2) ? shortRows[0] : longRow
             fixture.coordinator.update(view)
             fixture.coordinator.settleLayout()
@@ -152,6 +154,7 @@ import Testing
         fixture.coordinator.requestVisibleMeasurements()
         await fixture.coordinator.heights.waitUntilIdle()
         fixture.coordinator.requestVisibleMeasurements()
+        view.generation += 1
         view.rows[0] = TranscriptDisplayRow(
             id: initialRows[0].id, start: 0, end: 1,
             speaker: "Speaker", speakerID: nil, text: String(repeating: "Synthetic wrapping passage. ", count: 50))
@@ -169,6 +172,7 @@ import Testing
         let before = fixture.table.row(at: NSPoint(x: 0, y: clip.bounds.minY))
         let offset = clip.bounds.minY - fixture.table.rect(ofRow: before).minY
         // Restore a cached text revision above the reader's viewport.
+        view.generation += 1
         view.rows[0] = initialRows[0]
         fixture.coordinator.update(view)
         fixture.coordinator.settleLayout()
@@ -264,6 +268,7 @@ import Testing
         fixture.coordinator.requestVisibleMeasurements()
         let wide = fixture.table.rect(ofRow: 0).height
         fixture.column.width = 310
+        view.generation += 1
         view.rows[2] = TranscriptDisplayRow(
             id: view.rows[2].id, start: 2, end: 3, speaker: "Speaker", speakerID: nil, text: "Edited short row.")
         fixture.coordinator.update(view)
@@ -289,6 +294,7 @@ import Testing
         await fixture.coordinator.heights.waitUntilIdle()
         fixture.coordinator.requestVisibleMeasurements()
         let previous = fixture.coordinator.tableView(fixture.table, heightOfRow: 0)
+        view.generation += 1
         view.rows[0] = TranscriptDisplayRow(
             id: view.rows[0].id, start: 0, end: 1, speaker: "Speaker", speakerID: nil,
             text: String(repeating: "A longer revised synthetic paragraph. ", count: 15))

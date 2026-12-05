@@ -5,14 +5,25 @@ import SwiftUI
 struct DataPrivacyView: View {
     @EnvironmentObject private var store: MeetingStore
     @ObservedObject private var server = GdayServerService.shared
+    @ViewState private var pendingTranscriptions: [PrivacyContext.PendingTranscription] = []
 
     var body: some View {
         DataPrivacyForm(
             rows: DataPrivacy.rows(
                 PrivacyContext(
                     settings: store.settings, signedInWebsiteOrigin: server.connected ? server.origin : nil,
-                    pendingTranscriptions: store.pendingMeetingTranscriptions))
+                    pendingTranscriptions: pendingTranscriptions))
         ) { MeetingPanels.exportLogs(store) }
+        // The query scans every indexed meeting, so it runs off the main actor and
+        // repeats only when the index commits a change.
+        .task(id: store.meetingIndexRevision) {
+            let index = store.libraryIndex
+            let pending = await Task.detached(priority: .utility) {
+                (try? index?.pendingTranscriptions()) ?? []
+            }.value
+            guard !Task.isCancelled else { return }
+            if pending != pendingTranscriptions { pendingTranscriptions = pending }
+        }
     }
 }
 

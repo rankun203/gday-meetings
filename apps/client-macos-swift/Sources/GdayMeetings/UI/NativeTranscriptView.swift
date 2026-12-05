@@ -126,6 +126,8 @@ struct TranscriptDisplayRow: Identifiable, Equatable {
 struct NativeTranscriptView: NSViewRepresentable {
     var rows: [TranscriptDisplayRow]
     var layoutService: TranscriptLayoutService? = nil
+    /// Advance whenever `rows` (or live rows) change. Saved rows are compared only when it
+    /// changes, so updates from unrelated state skip the O(rows) pass.
     var generation: Int
     var showsSpeakers: Bool
     var showsSources = false
@@ -260,13 +262,13 @@ struct NativeTranscriptView: NSViewRepresentable {
             super.init()
         }
         private var expandedPassageIDs: Set<UUID> = []
+        private var appliedExpandedPassageIDs: Set<UUID> = []
+        /// Whole-row passes (expansion and comparison) performed by `update`; tests read it.
+        private(set) var rowPasses = 0
         func update(_ incoming: NativeTranscriptView) {
             var value = incoming
             if parent.meetingID != value.meetingID || parent.transcriptSourceID != value.transcriptSourceID {
                 expandedPassageIDs.removeAll()
-            }
-            value.rows = value.rows.flatMap { row in
-                row.constituents.contains(where: { expandedPassageIDs.contains($0.id) }) ? row.canonicalRows : [row]
             }
             if parent.meetingID != value.meetingID { speakerColors = [:] }
             let sourceChanged =
@@ -275,9 +277,38 @@ struct NativeTranscriptView: NSViewRepresentable {
             let presentationChanged =
                 parent.showsSpeakers != value.showsSpeakers || parent.showsSources != value.showsSources
                 || parent.editable != value.editable || parent.canPlay != value.canPlay
-            let changed =
-                sourceChanged || presentationChanged
-                || (value.liveRows != nil ? generation != value.generation : rows != value.rows)
+            let changed: Bool
+            if value.liveRows != nil {
+                changed = sourceChanged || presentationChanged || generation != value.generation
+            }
+            else {
+                // The owner advances `generation` whenever it replaces saved rows, so unrelated
+                // SwiftUI updates skip the O(rows) expansion and comparison. A new generation
+                // with equal rows still changes nothing, which keeps an edit in progress open.
+                let expansionChanged = expandedPassageIDs != appliedExpandedPassageIDs
+                let rowsMayDiffer =
+                    sourceChanged || presentationChanged || expansionChanged
+                    || generation != value.generation
+                if rowsMayDiffer && !expandedPassageIDs.isEmpty {
+                    rowPasses += 1
+                    value.rows = value.rows.flatMap { row in
+                        row.constituents.contains(where: { expandedPassageIDs.contains($0.id) })
+                            ? row.canonicalRows : [row]
+                    }
+                }
+                if sourceChanged || presentationChanged || expansionChanged {
+                    changed = true
+                }
+                else if generation != value.generation {
+                    rowPasses += 1
+                    changed = rows != value.rows
+                    // Equal rows under a new generation: remember it so later updates skip the comparison.
+                    if !changed, table != nil { generation = value.generation }
+                }
+                else {
+                    changed = false
+                }
+            }
             let followChanged = parent.followsLive != value.followsLive
             let navigationChanged = parent.initialRowID != value.initialRowID
             if navigationChanged {
@@ -406,6 +437,7 @@ struct NativeTranscriptView: NSViewRepresentable {
             }
             if sourceChanged || heights.isAvailable(to: pageID) { activateMeasurements() }
             generation = value.generation
+            appliedExpandedPassageIDs = expandedPassageIDs
             activeRow = nil
             activeRows.removeAll(keepingCapacity: true)
             withoutLayoutAnimation {

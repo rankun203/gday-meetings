@@ -62,12 +62,11 @@ struct LibraryView: View {
     @EnvironmentObject private var playback: MeetingPlayback
     @Environment(\.openSettings) private var openSettings
     @AppStorage("settingsTab") private var settingsTab = "defaults"
-    @AppStorage("displaySummaryTitleOnMeetings") private var displaySummaryTitleOnMeetings = true
     @ViewState private var destination: LibraryDestination? = .meetings
     @ViewState private var focusedTaskID: UUID?
     @ViewState private var focusedTaskRequest = UUID()
     @ViewState private var selectedMeeting: UUID?
-    @ViewState private var meetingCountResult: (request: MeetingCountRequest, count: Int)?
+    @ViewState private var meetingCountResult: MeetingCountResult?
     @ViewState private var selectedPeople: Set<UUID> = []
     @ViewState private var reviewingVoices = false
     @ViewState private var selectedTag: UUID?
@@ -118,35 +117,9 @@ struct LibraryView: View {
         destination = .tags
     }
 
-    private var filteredMeetings: [MeetingListEntry] { store.visibleMeetingEntries }
-
-    private struct MeetingCountRequest: Equatable, Sendable {
-        var revision: UUID
-        var query: String
-        var excludedTags: Set<UUID>
-        var entries: [UUID]
-        var reachedEnd: Bool
-    }
-
-    private var meetingCountRequest: MeetingCountRequest {
-        .init(
-            revision: store.meetingIndexRevision, query: store.meetingSearch, excludedTags: store.excludedTagIDs,
-            entries: store.visibleMeetingIDs,
-            reachedEnd: !store.hasMoreMeetings && !store.isLoadingMeetingPage && store.meetingPageError == nil)
-    }
-
-    private var meetingCount: Int? {
-        guard let result = meetingCountResult, result.request == meetingCountRequest else { return nil }
-        return result.count
-    }
-
-    private var emptyMeetings: some View {
-        LibraryIndexPlaceholder(status: store.libraryDataStatus) { meetingsPlaceholder }
-    }
-
-    private var meetingsPlaceholder: some View {
-        ContentUnavailableView("No Meetings", systemImage: "waveform")
-    }
+    /// Changes only when the loaded window becomes empty or nonempty, so page fetches
+    /// don't re-evaluate the window root.
+    private var hasNoMeetings: Bool { store.meetingList.isEmpty }
 
     private var createMeetingPlaceholder: some View {
         ContentUnavailableView {
@@ -167,80 +140,9 @@ struct LibraryView: View {
     }
 
     private var meetingList: some View {
-        ZStack {
-            NativeMeetingList(
-                entries: filteredMeetings, selection: $selectedMeeting, revealID: store.latestCreatedMeetingID,
-                recordingID: store.recordingID, isFinalizing: store.isFinalizingRecording,
-                playingID: playback.meetingID, isPlaying: playback.isPlaying, canPlay: !recordingActive,
-                archiveStatuses: store.archiveStatuses,
-                displaySummaryTitle: displaySummaryTitleOnMeetings,
-                viewportChanged: { store.prefetchMeetings($0) },
-                play: { id in
-                    playback.requestPlayback(
-                        load: {
-                            guard await store.ensureMeetingLoaded(id: id), !recordingActive,
-                                let meeting = store.meeting(id: id)
-                            else { return nil }
-                            return meeting
-                        },
-                        play: { meeting in
-                            let files = store.audioURLs(for: meeting)
-                            if !files.isEmpty { playback.play(meeting: meeting, files: files) }
-                        })
-                },
-                reveal: { id in NSWorkspace.shared.activateFileViewerSelecting([store.directory(for: id)]) },
-                export: { id in
-                    Task {
-                        guard await store.ensureMeetingLoaded(id: id), let meeting = store.meeting(id: id) else {
-                            return
-                        }
-                        MeetingPanels.export(meeting, store: store)
-                    }
-                },
-                delete: { id in
-                    Task {
-                        guard await store.ensureMeetingLoaded(id: id) else { return }
-                        deleting = store.meeting(id: id)
-                    }
-                },
-                retainedViewport: workspace.meetingViewport, totalCount: meetingCount
-            )
-            .scrollEdgeEffectStyle(.soft, for: .top)
-            .ignoresSafeArea(.container, edges: .top)
-        }
-        .modifier(AudioFileDrop())
-        .task(id: meetingCountRequest) {
-            let request = meetingCountRequest
-            guard request.reachedEnd, !request.entries.isEmpty, let index = store.libraryIndex else { return }
-            let count = await Task.detached(priority: .utility) {
-                try? index.count(excludingTagIDs: request.excludedTags, query: request.query)
-            }.value
-            guard !Task.isCancelled, request == meetingCountRequest, let count else { return }
-            meetingCountResult = (request, count)
-        }
-        .navigationTitle("Meetings")
-        .toolbar {
-            ToolbarItem(placement: .navigation) { addMeetingMenu }
-        }
-        .overlay {
-            if store.isSearchingMeetings || (filteredMeetings.isEmpty && store.isLoadingMeetingPage) {
-                ProgressView("Loading meetings…")
-            }
-            else if filteredMeetings.isEmpty && store.meetingPageError == nil {
-                emptyMeetings
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if let error = store.meetingPageError {
-                VStack(alignment: .leading, spacing: 6) {
-                    AppInlineMessage(text: error, systemImage: "exclamationmark.triangle", tint: .orange)
-                    Button("Try Again") { Task { await store.searchMeetingPages("") } }
-                }.padding(12).background(.regularMaterial)
-            }
-        }
-        .onChange(of: store.latestCreatedMeetingID) { _, id in
-            if let id, !store.visibleMeetingIDs.contains(id) { store.resetMeetingPages() }
-        }
+        LibraryMeetingListColumn(
+            selection: $selectedMeeting, deleting: $deleting, countResult: $meetingCountResult,
+            viewport: workspace.meetingViewport, addMenu: addMeetingMenu)
     }
 
     private var navigationWorkspace: some View {
@@ -278,7 +180,8 @@ struct LibraryView: View {
                 }
                 else if destination == .tasks {
                     TaskQueueView(
-                        showMeeting: showMeeting, focusedTaskID: focusedTaskID, focusedTaskRequest: focusedTaskRequest,
+                        voiceLibrary: store.voiceLibrary, showMeeting: showMeeting, focusedTaskID: focusedTaskID,
+                        focusedTaskRequest: focusedTaskRequest,
                         sidebarExpanded: sidebarExpanded,
                         session: workspace.tasks
                     )
@@ -388,7 +291,7 @@ struct LibraryView: View {
         else {
             LibraryIndexPlaceholder(
                 status: store.libraryDataStatus,
-                enabled: destination == .meetings && filteredMeetings.isEmpty,
+                enabled: destination == .meetings && hasNoMeetings,
                 showsProgress: false
             ) { emptySelection }
         }
@@ -532,16 +435,14 @@ struct LibraryView: View {
             // A single persistent transport replaces scattered status and action rows.
             // https://developer.apple.com/design/human-interface-guidelines/feedback
             // Allocate actual layout height so detail overlays cannot extend beneath playback.
-            LibraryBottomDock(showsStatus: store.showsTaskQueueStatus) {
-                TaskQueueStatusButton {
-                    workspace.tasks.scope = store.taskAttentionCount > 0 ? .attention : .active
-                    workspace.tasks.selection = nil
-                    workspace.tasks.selectedRow = nil
-                    focusedTaskID = nil
-                    showsSearchResults = false
-                    openedSearchResult = nil
-                    destination = .tasks
-                }
+            TaskQueueStatusDock(voiceLibrary: store.voiceLibrary) { needsAttention in
+                workspace.tasks.scope = needsAttention ? .attention : .active
+                workspace.tasks.selection = nil
+                workspace.tasks.selectedRow = nil
+                focusedTaskID = nil
+                showsSearchResults = false
+                openedSearchResult = nil
+                destination = .tasks
             } transport: {
                 if recordingActive
                     && (store.isStartingRecording || showsSearchResults || destination != .meetings
@@ -821,7 +722,7 @@ struct LibraryView: View {
             ContentUnavailableView(
                 "Select a Tag", systemImage: "tag", description: Text("Choose a tag to see its meetings."))
         }
-        else if filteredMeetings.isEmpty && !store.isLoadingMeetingPage && store.meetingPageError == nil {
+        else if hasNoMeetings && !store.isLoadingMeetingPage && store.meetingPageError == nil {
             createMeetingPlaceholder
         }
         else {
@@ -1003,6 +904,129 @@ private struct LibraryIndexPlaceholder<Content: View>: View {
         }
         else {
             content
+        }
+    }
+}
+
+struct MeetingCountRequest: Equatable, Sendable {
+    var revision: UUID
+    var query: String
+    var excludedTags: Set<UUID>
+    var entries: [UUID]
+    var reachedEnd: Bool
+}
+
+struct MeetingCountResult {
+    var request: MeetingCountRequest
+    var count: Int
+}
+
+/// The meetings column reads the list window itself, so page fetches and saved-entry
+/// refreshes re-evaluate this column instead of the window root.
+private struct LibraryMeetingListColumn<AddMenu: View>: View {
+    @EnvironmentObject private var store: MeetingStore
+    @EnvironmentObject private var playback: MeetingPlayback
+    @AppStorage("displaySummaryTitleOnMeetings") private var displaySummaryTitleOnMeetings = true
+    @Binding var selection: UUID?
+    @Binding var deleting: Meeting?
+    @Binding var countResult: MeetingCountResult?
+    let viewport: NativeListViewport
+    let addMenu: AddMenu
+
+    private var recordingActive: Bool {
+        store.recordingID != nil || store.isStartingRecording || store.isFinalizingRecording
+    }
+    private var entries: [MeetingListEntry] { store.visibleMeetingEntries }
+
+    private var countRequest: MeetingCountRequest {
+        // Short-circuiting keeps the loading flag out of observation while more pages exist.
+        .init(
+            revision: store.meetingIndexRevision, query: store.meetingSearch, excludedTags: store.excludedTagIDs,
+            entries: store.visibleMeetingIDs,
+            reachedEnd: !store.hasMoreMeetings && !store.isLoadingMeetingPage && store.meetingPageError == nil)
+    }
+
+    private var count: Int? {
+        guard let result = countResult, result.request == countRequest else { return nil }
+        return result.count
+    }
+
+    var body: some View {
+        ZStack {
+            NativeMeetingList(
+                entries: entries, selection: $selection, revealID: store.latestCreatedMeetingID,
+                recordingID: store.recordingID, isFinalizing: store.isFinalizingRecording,
+                playingID: playback.meetingID, isPlaying: playback.isPlaying, canPlay: !recordingActive,
+                archiveStatuses: store.archiveStatuses,
+                displaySummaryTitle: displaySummaryTitleOnMeetings,
+                viewportChanged: { store.prefetchMeetings($0) },
+                play: { id in
+                    playback.requestPlayback(
+                        load: {
+                            guard await store.ensureMeetingLoaded(id: id), !recordingActive,
+                                let meeting = store.meeting(id: id)
+                            else { return nil }
+                            return meeting
+                        },
+                        play: { meeting in
+                            let files = store.audioURLs(for: meeting)
+                            if !files.isEmpty { playback.play(meeting: meeting, files: files) }
+                        })
+                },
+                reveal: { id in NSWorkspace.shared.activateFileViewerSelecting([store.directory(for: id)]) },
+                export: { id in
+                    Task {
+                        guard await store.ensureMeetingLoaded(id: id), let meeting = store.meeting(id: id) else {
+                            return
+                        }
+                        MeetingPanels.export(meeting, store: store)
+                    }
+                },
+                delete: { id in
+                    Task {
+                        guard await store.ensureMeetingLoaded(id: id) else { return }
+                        deleting = store.meeting(id: id)
+                    }
+                },
+                retainedViewport: viewport, totalCount: count
+            )
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .ignoresSafeArea(.container, edges: .top)
+        }
+        .modifier(AudioFileDrop())
+        .task(id: countRequest) {
+            let request = countRequest
+            guard request.reachedEnd, !request.entries.isEmpty, let index = store.libraryIndex else { return }
+            let count = await Task.detached(priority: .utility) {
+                try? index.count(excludingTagIDs: request.excludedTags, query: request.query)
+            }.value
+            guard !Task.isCancelled, request == countRequest, let count else { return }
+            countResult = .init(request: request, count: count)
+        }
+        .navigationTitle("Meetings")
+        .toolbar {
+            ToolbarItem(placement: .navigation) { addMenu }
+        }
+        .overlay {
+            if store.isSearchingMeetings || (entries.isEmpty && store.isLoadingMeetingPage) {
+                ProgressView("Loading meetings…")
+            }
+            else if entries.isEmpty && store.meetingPageError == nil {
+                LibraryIndexPlaceholder(status: store.libraryDataStatus) {
+                    ContentUnavailableView("No Meetings", systemImage: "waveform")
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let error = store.meetingPageError {
+                VStack(alignment: .leading, spacing: 6) {
+                    AppInlineMessage(text: error, systemImage: "exclamationmark.triangle", tint: .orange)
+                    Button("Try Again") { Task { await store.searchMeetingPages("") } }
+                }.padding(12).background(.regularMaterial)
+            }
+        }
+        .onChange(of: store.latestCreatedMeetingID) { _, id in
+            if let id, !store.visibleMeetingIDs.contains(id) { store.resetMeetingPages() }
         }
     }
 }
