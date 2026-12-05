@@ -4,7 +4,7 @@ import Foundation
 /// Inline formatting uses Foundation's Markdown parser in the view.
 struct NotesReadingDocument {
     enum Alignment { case leading, center, trailing }
-    enum Content {
+    enum Content: Equatable {
         case text(String)
         case literal(String)
         case heading(String, Int)
@@ -21,9 +21,25 @@ struct NotesReadingDocument {
         var content: Content
     }
     var blocks: [Block] = []
+    /// Visible text of each source line, without timeline comments.
+    let lineTexts: [String]
+    private static let indentedMarker = try! NSRegularExpression(pattern: #"^(?:[-+*]|\d+\.|>)\s"#)
+    private static let heading = try! NSRegularExpression(pattern: #"^#{1,6}\s+"#)
+    private static let listMarker = try! NSRegularExpression(pattern: #"^(?:[-+*]|\d+\.)\s+(?:\[[ xX]\]\s+)?"#)
+    private static let codeSpan = try! NSRegularExpression(pattern: #"(`+)([\s\S]*?)\1(?!`)"#)
+    private static let htmlTag = try! NSRegularExpression(pattern: #"<[!/A-Za-z][^>]*>"#)
+    private static let alignmentCell = try! NSRegularExpression(pattern: #"^:?-{3,}:?$"#)
+
+    private static func firstMatch(_ expression: NSRegularExpression, in text: String) -> Range<String.Index>? {
+        expression.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)).flatMap {
+            Range($0.range, in: text)
+        }
+    }
+
     init(_ markdown: String) {
         let document = NotesDocument(markdown)
         let lines = document.lines
+        lineTexts = lines.map(\.text)
         let times = document.lineTimes
         var index = 0
         while index < lines.count {
@@ -36,7 +52,7 @@ struct NotesReadingDocument {
             if trimmed.isEmpty { continue }
             if text.hasPrefix("    ") || text.hasPrefix("\t")
                 || (text.hasPrefix("  ")
-                    && trimmed.range(of: #"^(?:[-+*]|\d+\.|>)\s"#, options: .regularExpression) != nil)
+                    && Self.firstMatch(Self.indentedMarker, in: trimmed) != nil)
             {
                 append(.literal(text))
             }
@@ -83,7 +99,7 @@ struct NotesReadingDocument {
                 // structure. Keep its source visible rather than flatten it.
                 append(.literal(text))
             }
-            else if let match = trimmed.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+            else if let match = Self.firstMatch(Self.heading, in: trimmed) {
                 append(.heading(String(trimmed[match.upperBound...]), trimmed[match].filter { $0 == "#" }.count))
             }
             else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
@@ -92,8 +108,7 @@ struct NotesReadingDocument {
             else if trimmed.hasPrefix("> ") {
                 append(.quote(String(trimmed.dropFirst(2))))
             }
-            else if let match = trimmed.range(of: #"^(?:[-+*]|\d+\.)\s+(?:\[[ xX]\]\s+)?"#, options: .regularExpression)
-            {
+            else if let match = Self.firstMatch(Self.listMarker, in: trimmed) {
                 let prefix = String(trimmed[match])
                 let bullet =
                     prefix.contains("[ ]")
@@ -109,11 +124,10 @@ struct NotesReadingDocument {
     }
     private static func containsHTMLOutsideCode(_ source: String) -> Bool {
         // Angle-bracket placeholders inside code spans are literal code, not HTML.
-        let pattern = #"(`+)([\s\S]*?)\1(?!`)"#
-        let code = try? NSRegularExpression(pattern: pattern)
+        guard source.contains("<") else { return false }
         let range = NSRange(source.startIndex..., in: source)
-        let withoutCode = code?.stringByReplacingMatches(in: source, range: range, withTemplate: "") ?? source
-        return withoutCode.range(of: #"<[!/A-Za-z][^>]*>"#, options: .regularExpression) != nil
+        let withoutCode = codeSpan.stringByReplacingMatches(in: source, range: range, withTemplate: "")
+        return firstMatch(htmlTag, in: withoutCode) != nil
     }
 
     static func cells(_ line: String) -> [String] {
@@ -150,7 +164,7 @@ struct NotesReadingDocument {
     static func tableAlignment(_ line: String) -> [Alignment]? {
         let columns = cells(line)
         guard line.contains("|"), !columns.isEmpty,
-            columns.allSatisfy({ $0.range(of: #"^:?-{3,}:?$"#, options: .regularExpression) != nil })
+            columns.allSatisfy({ firstMatch(alignmentCell, in: $0) != nil })
         else { return nil }
         return columns.map { $0.hasSuffix(":") ? ($0.hasPrefix(":") ? .center : .trailing) : .leading }
     }

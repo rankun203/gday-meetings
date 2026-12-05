@@ -5,12 +5,13 @@ import QuickLookUI
 @MainActor final class NotesImagePresentation: NSObject {
     weak var text: NotesTextView?
     var views: [NotesImageView] = []
-    private var signature = ""
+    /// The references and width the current decorations were built for.
+    private var signature: (references: [NotesImageReference], width: CGFloat)?
     private var references: [NotesImageReference] = []
     private var referencesDirty = true
     private let parseReferences: (String) -> [NotesImageReference]
     private var pendingEdits: [(NSRange, Int)] = []
-    private var proposedEdit: (range: NSRange, replacement: String)?
+    private var proposedEdit: (range: NSRange, replacement: String, affectsReferences: Bool)?
     private static let spacingKey = NSAttributedString.Key("GdayNotesImageSpacing")
     private var prepared: [String: NotesPreparedImage] = [:]
     private var preparationTask: Task<Void, Never>?
@@ -43,37 +44,89 @@ import QuickLookUI
         guard let storage = notification.object as? NSTextStorage,
             storage.editedMask.contains(.editedCharacters)
         else { return }
-        referencesDirty = true
         // A processed range can be the union of several character and attribute
         // edits. Rebase only a matching native edit; otherwise reconcile parsed
         // references without treating that union as deleted text.
         defer { proposedEdit = nil }
-        guard let proposedEdit else { return }
-        let replacement = storage.editedRange
-        guard replacement.location == proposedEdit.range.location,
-            replacement.length == proposedEdit.replacement.utf16.count,
+        guard let proposedEdit else {
+            referencesDirty = true
+            return
+        }
+        // Attribute fixing widens the processed range to whole paragraphs, so
+        // accept a wider range only when it stays within the edited paragraph.
+        let processed = storage.editedRange
+        let replacement = NSRange(location: proposedEdit.range.location, length: proposedEdit.replacement.utf16.count)
+        let string = storage.string as NSString
+        guard NSMaxRange(replacement) <= string.length,
             storage.changeInLength == replacement.length - proposedEdit.range.length,
-            (storage.string as NSString).substring(with: replacement) == proposedEdit.replacement
-        else { return }
+            processed.location <= replacement.location, NSMaxRange(processed) >= NSMaxRange(replacement),
+            NSIntersectionRange(processed, string.paragraphRange(for: replacement)) == processed,
+            string.substring(with: replacement) == proposedEdit.replacement
+        else {
+            referencesDirty = true
+            return
+        }
         let replacesDocument =
             proposedEdit.range.location == 0
             && proposedEdit.range.length == storage.length - storage.changeInLength
         let unchangedImage = views.contains {
             $0.reference.range == proposedEdit.range && $0.reference.markdown == proposedEdit.replacement
         }
+        if !proposedEdit.affectsReferences && !replacesDocument && !unchangedImage {
+            // Text away from image and code-fence lines only moves the references.
+            rebase(after: proposedEdit.range, replacementLength: replacement.length)
+            return
+        }
+        referencesDirty = true
         if !replacesDocument && !unchangedImage {
             pendingEdits.append((proposedEdit.range, replacement.length))
         }
+    }
+
+    private func rebase(after range: NSRange, replacementLength: Int) {
+        let delta = replacementLength - range.length
+        guard delta != 0 else { return }
+        let decorated = signature?.references == references
+        for index in references.indices where references[index].range.location >= NSMaxRange(range) {
+            references[index].range.location += delta
+        }
+        for view in views where view.reference.range.location >= NSMaxRange(range) {
+            view.reference.range.location += delta
+        }
+        // Paragraph spacing moves with its characters, so shifted decorations stay current.
+        if decorated { signature?.references = references }
+    }
+
+    /// Whether an edit can create, remove, or change an image reference or the
+    /// code fences that exclude one. Image references occupy a whole line.
+    private static func mayAffectReferences(in source: NSString, range: NSRange, replacement: String) -> Bool {
+        guard NSMaxRange(range) <= source.length else { return true }
+        // Line breaks and fence characters change block structure.
+        let structural = CharacterSet(charactersIn: "\n\r\u{0B}\u{0C}\u{85}\u{2028}\u{2029}`~")
+        if replacement.rangeOfCharacter(from: structural) != nil
+            || source.rangeOfCharacter(from: structural, options: [], range: range).location != NSNotFound
+        {
+            return true
+        }
+        let line = source.lineRange(for: range)
+        let before = source.substring(with: line) as NSString
+        let relative = NSRange(location: range.location - line.location, length: range.length)
+        let after = before.replacingCharacters(in: relative, with: replacement)
+        func referenceLike(_ text: String) -> Bool {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            return text.contains("![") || text.contains("<a") || trimmed.first == "`" || trimmed.first == "~"
+        }
+        return referenceLike(before as String) || referenceLike(after)
     }
 
     func prepare(refreshAssets: Bool = true) {
         guard let text, let directory = text.editor?.directory, let storage = text.textStorage else { return }
         let width = max(40, text.bounds.width - text.textContainerInset.width * 2 - 10)
         reconcileRanges()
-        let key = references.map { "\($0.range):\($0.markdown)" }.joined(separator: "\n") + "\n@\(width)"
         let requested = references
         let assetKey = references.map(\.markdown).joined(separator: "\n") + "@\(width)"
         if preparationKey != assetKey || (refreshAssets && !preparationInFlight) {
+            NotesWorkCounters.record(.imagePreparationRequests)
             preparationGeneration &+= 1
             preparationInFlight = true
             preparationKey = assetKey
@@ -86,13 +139,13 @@ import QuickLookUI
                 self.prepared = result
                 self.preparationInFlight = false
                 self.preparationReady = true
-                if changed { self.signature = "" }
+                if changed { self.signature = nil }
                 self.prepare(refreshAssets: false)
             }
             return
         }
-        guard preparationReady, key != signature else { return }
-        signature = key
+        guard preparationReady, signature?.references != references || signature?.width != width else { return }
+        signature = (references, width)
         if let content = text.textLayoutManager?.textContentManager {
             content.performEditingTransaction {
                 updateDecorations(text: text, storage: storage, directory: directory, width: width)
@@ -168,7 +221,10 @@ import QuickLookUI
     // Rebase surviving decorations immediately after edits, without touching
     // text storage or invalidating layout. Unrelated typing keeps them visible.
     func willChange(_ range: NSRange, replacement: String) {
-        proposedEdit = (range, replacement)
+        let affects = text?.textStorage.map {
+            Self.mayAffectReferences(in: $0.string as NSString, range: range, replacement: replacement)
+        }
+        proposedEdit = (range, replacement, affects ?? true)
     }
     private func applyPendingEdits() {
         for (range, replacementLength) in pendingEdits {
@@ -244,7 +300,7 @@ import QuickLookUI
         return false
     }
     func invalidate() {
-        signature = ""
+        signature = nil
         preparationKey = nil
         preparationInFlight = false
         preparationTask?.cancel()

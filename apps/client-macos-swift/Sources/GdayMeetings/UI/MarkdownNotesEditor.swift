@@ -128,7 +128,9 @@ struct MarkdownNotesEditor: NSViewRepresentable {
         if !editable, text.window?.firstResponder === text {
             text.window?.makeFirstResponder(nil)
         }
-        if text.document.markdown != markdown, !text.hasMarkedText() { text.load(markdown) }
+        // The draft normally holds the string this editor published, so the
+        // comparison is an identity check rather than a document serialization.
+        if markdown != text.publishedMarkdown, !text.hasMarkedText() { text.load(markdown) }
         text.refreshPlaybackAvailability()
     }
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: ()) {
@@ -151,10 +153,14 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
         cachedLineIndex = index
         return index
     }
+    /// The Markdown last loaded or published; the draft echoes it back unchanged.
+    private(set) var publishedMarkdown = ""
     var notesPasteboard = NSPasteboard.general
     private var needsFullStyle = true
     private var pendingStyleRange: NSRange?
     private var imageLayoutScheduled = false
+    /// Asset files are rechecked when a document loads; layout passes reuse prepared images.
+    private var imageAssetsNeedRefresh = true
     lazy var images = NotesImagePresentation(text: self)
     var lastInsertionDate: Date?
     private var imageSaveTask: Task<Void, Never>?
@@ -191,6 +197,8 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
         imageUserOperation = false
         imagePreparationRevision = UUID()
         document = NotesDocument(markdown)
+        publishedMarkdown = markdown
+        imageAssetsNeedRefresh = true
         images.invalidate()
         textStorage?.delegate = self
         needsFullStyle = true
@@ -204,34 +212,44 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
     {
         guard let replacementString else { return true }
         images.willChange(affectedCharRange, replacement: replacementString)
-        let previous = document
+        // Undo and Redo restore the document through its recorded changes, in
+        // the same group as the native text change, so the order of the two
+        // within a group does not matter.
+        guard !isUndoingOrRedoing else { return true }
         let now = Date()
         let phraseClock =
             affectedCharRange.length == 0 && !replacementString.isEmpty
                 && lastInsertionDate.map { now.timeIntervalSince($0) >= 15 } == true ? editor?.clock() : nil
-        document.replace(affectedCharRange, with: replacementString, clock: editor?.clock(), phraseClock: phraseClock)
-        if !replacementString.isEmpty, undoManager?.isUndoing != true, undoManager?.isRedoing != true {
-            lastInsertionDate = now
-        }
-        if undoManager?.isUndoing != true, undoManager?.isRedoing != true {
-            registerDocumentUndo(previous)
-        }
+        let change = document.replace(
+            affectedCharRange, with: replacementString, clock: editor?.clock(), phraseClock: phraseClock)
+        if !replacementString.isEmpty { lastInsertionDate = now }
+        if let change { registerDocumentUndo(change) }
         return true
     }
-    private func registerDocumentUndo(_ value: NotesDocument) {
-        undoManager?.registerUndo(withTarget: self) { target in
-            let current = target.document
-            target.document = value
-            target.registerDocumentUndo(current)
-            target.editor?.changed(value.markdown)
+    private var isUndoingOrRedoing: Bool { undoManager?.isUndoing == true || undoManager?.isRedoing == true }
+    /// Each edit registers only the lines it changed. NSUndoManager runs the
+    /// actions of a group in reverse, so each change applies to the exact state
+    /// it recorded.
+    private func registerDocumentUndo(_ change: NotesDocument.Change) {
+        guard let undoManager else { return }
+        NotesWorkCounters.record(.undoRetainedBytes, change.retainedBytes)
+        undoManager.registerUndo(withTarget: self) { target in
+            guard let inverse = target.document.revert(change) else { return }
+            target.registerDocumentUndo(inverse)
+            target.publishDocument()
             target.needsLayout = true
         }
     }
+    private func publishDocument() {
+        let markdown = document.markdown
+        publishedMarkdown = markdown
+        editor?.changed(markdown)
+    }
     func textDidChange(_ notification: Notification) {
         // Native undo owns text mutations. The companion undo action restores
-        // timeline metadata in the same undo group.
+        // timeline metadata in the same undo group and publishes the result.
         images.didChangeText()
-        editor?.changed(document.markdown)
+        if !isUndoingOrRedoing { publishDocument() }
         needsLayout = true
         imageSaveTask?.cancel()
         if !normalizingImages, undoManager?.isUndoing != true, undoManager?.isRedoing != true {
@@ -332,7 +350,8 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
                 }
             }
         }
-        images.prepare()
+        images.prepare(refreshAssets: imageAssetsNeedRefresh)
+        imageAssetsNeedRefresh = false
     }
     private func scheduleImageLayout() {
         guard !imageLayoutScheduled else { return }
@@ -416,12 +435,11 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
     }
     @objc func setTimeToPlayback(_ sender: Any?) {
         guard let time = editor?.playbackTime(), isEditable else { return }
-        registerDocumentUndo(document)
         let selected = selectedRange()
         for line in document.lineIndex(at: selected.location)...document.lineIndex(at: NSMaxRange(selected)) {
-            document.setTime(time, line: line)
+            if let change = document.setTime(time, line: line) { registerDocumentUndo(change) }
         }
-        editor?.changed(document.markdown)
+        publishDocument()
         needsLayout = true
     }
     override func accessibilityChildren() -> [Any]? {
@@ -522,8 +540,9 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
         let time =
             event.modifierFlags.contains(.command) && editor?.canPlay() == true
             ? document.time(at: index) : nil
+        let timedLine = time != nil ? document.timedLine(for: document.lineIndex(at: index)) : nil
         for button in gutterButtons {
-            button.highlight(time != nil && button.tag == document.timedLine(for: document.lineIndex(at: index)))
+            button.highlight(timedLine != nil && button.tag == timedLine)
         }
         let overButton = gutterButtons.contains { !$0.isHidden && $0.isEnabled && $0.frame.contains(position) }
         if time != nil || overButton || taskMarker(at: index) != nil {
@@ -597,10 +616,12 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
             self.insertText("[\(label)](\(field.stringValue))", replacementRange: selected)
         }
     }
+    private static let listContinuationExpression = try? NSRegularExpression(
+        pattern: #"^(\s*)([-+*]|\d+\.)( \[[ xX]\])? "#)
     override func insertNewline(_ sender: Any?) {
         let selected = selectedRange()
         let line = document.lines[document.lineIndex(at: selected.location)].text
-        if let regex = try? NSRegularExpression(pattern: #"^(\s*)([-+*]|\d+\.)( \[[ xX]\])? "#),
+        if let regex = Self.listContinuationExpression,
             let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line))
         {
             let prefix = (line as NSString).substring(with: match.range)
@@ -678,8 +699,8 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
             let insertion = selectedRange().location
             insertText(pasted.text, replacementRange: selectedRange())
             if payload.meetingID == editor?.meetingID {
-                document.applyCopiedTimes(pasted, at: insertion)
-                editor?.changed(document.markdown)
+                if let change = document.applyCopiedTimes(pasted, at: insertion) { registerDocumentUndo(change) }
+                publishDocument()
                 needsLayout = true
             }
         }

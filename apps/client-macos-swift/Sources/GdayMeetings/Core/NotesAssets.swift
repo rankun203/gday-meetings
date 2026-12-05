@@ -120,15 +120,19 @@ enum NotesAssets {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let char = trimmed.first
             let count = char.map { first in trimmed.prefix { $0 == first }.count } ?? 0
+            // Only this line's own fence range can intersect it; earlier ranges end at its start.
+            var fenced = false
             if let current = fence {
                 excluded.append(range)
+                fenced = true
                 if char == current.0, count >= current.1 { fence = nil }
             }
             else if char == "`" || char == "~", count >= 3, let char {
                 fence = (char, count)
                 excluded.append(range)
+                fenced = true
             }
-            if !excluded.contains(where: { NSIntersectionRange($0, range).length > 0 }) {
+            if !fenced || range.length == 0 {
                 let lineSource = line as NSString
                 var cursor = 0
                 while cursor < length {
@@ -177,16 +181,20 @@ struct NotesImageReference: Equatable, Sendable {
             .replacingOccurrences(of: "[", with: "\\[").replacingOccurrences(of: "]", with: "\\]")
         return "![\(label)](\(NotesAssets.encodedPath(originalPath)))"
     }
+    private static let expressions = [
+        #"(?m)^\s*(!\[((?:\\.|[^\]\\\n])*)\]\(<?([^\s<>\)]+)>?\))[^\S\n]*$"#,
+        #"(?m)^\s*(<a\s+href=\"([^\"]+)\"><img\s+src=\"([^\"]+)\"\s+width=\"([0-9.]+)\"\s+alt=\"([^\"]*)\"\s*/?></a>)[^\S\n]*$"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+    private static let escapedAltCharacter = try! NSRegularExpression(pattern: #"\\([\[\]\\])"#)
+
     static func parse(in markdown: String) -> [Self] {
+        // Every reference contains one of these markers; most lines and documents have none.
+        guard markdown.contains("![") || markdown.contains("<a") else { return [] }
+        NotesWorkCounters.record(.imageReferenceParses)
         let source = markdown as NSString
         let excluded = NotesAssets.codeRanges(in: markdown)
         var result: [Self] = []
-        let patterns = [
-            #"(?m)^\s*(!\[((?:\\.|[^\]\\\n])*)\]\(<?([^\s<>\)]+)>?\))[^\S\n]*$"#,
-            #"(?m)^\s*(<a\s+href=\"([^\"]+)\"><img\s+src=\"([^\"]+)\"\s+width=\"([0-9.]+)\"\s+alt=\"([^\"]*)\"\s*/?></a>)[^\S\n]*$"#,
-        ]
-        for (kind, pattern) in patterns.enumerated() {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for (kind, regex) in expressions.enumerated() {
             for match in regex.matches(in: markdown, range: NSRange(location: 0, length: source.length)) {
                 let range = match.range(at: 1)
                 guard !excluded.contains(where: { NSIntersectionRange($0, range).length > 0 }) else { continue }
@@ -198,7 +206,9 @@ struct NotesImageReference: Equatable, Sendable {
                 if kind == 1, !(width.map { $0.isFinite && $0 >= 1 && $0 <= 100_000 } ?? false) { continue }
                 let alt =
                     kind == 0
-                    ? value(2).replacingOccurrences(of: #"\\([\[\]\\])"#, with: "$1", options: .regularExpression)
+                    ? escapedAltCharacter.stringByReplacingMatches(
+                        in: value(2), range: NSRange(location: 0, length: (value(2) as NSString).length),
+                        withTemplate: "$1")
                     : NotesAssets.decodeHTML(value(5))
                 result.append(.init(range: range, originalPath: original, displayPath: display, width: width, alt: alt))
             }

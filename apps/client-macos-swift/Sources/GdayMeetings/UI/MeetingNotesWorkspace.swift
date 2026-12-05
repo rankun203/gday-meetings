@@ -6,9 +6,14 @@ struct MeetingNotesWorkspace: View {
     let meetingID: UUID
     @ViewState private var mode: NotesViewMode
     @ViewState private var editingSession: NotesEditingSession?
+    /// Reading needs no editor. Once Edit has been shown, the editor stays
+    /// mounted beneath Read so its selection and Undo history survive switches.
+    @ViewState private var editorMounted: Bool
     init(meetingID: UUID, initiallyRecording: Bool) {
         self.meetingID = meetingID
-        _mode = ViewState(initialValue: NotesViewMode(isRecordingOnEntry: initiallyRecording))
+        let mode = NotesViewMode(isRecordingOnEntry: initiallyRecording)
+        _mode = ViewState(initialValue: mode)
+        _editorMounted = ViewState(initialValue: !mode.reading)
     }
     private var requestedReading: Bool { mode.reading }
     // Keep the editor visible until its draft has been saved successfully.
@@ -46,10 +51,12 @@ struct MeetingNotesWorkspace: View {
                 .modifier(MarkdownControlCursor())
             }
             ZStack {
-                MeetingNotesEditor(meetingID: meetingID, showsPanelBorder: false, editingEnabled: !reading)
-                    .opacity(reading ? 0 : 1)
-                    .allowsHitTesting(!reading)
-                    .accessibilityHidden(reading)
+                if editorMounted || !reading {
+                    MeetingNotesEditor(meetingID: meetingID, showsPanelBorder: false, editingEnabled: !reading)
+                        .opacity(reading ? 0 : 1)
+                        .allowsHitTesting(!reading)
+                        .accessibilityHidden(reading)
+                }
                 if reading {
                     MeetingNotesReadingView(
                         meetingID: meetingID,
@@ -59,6 +66,9 @@ struct MeetingNotesWorkspace: View {
             }
             .modifier(AppContentSurface())
             .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadius))
+            .onChange(of: reading) { _, reading in
+                if !reading { editorMounted = true }
+            }
         }
         .task(id: meetingID) { await store.openNotes(id: meetingID, editing: false) }
         .task(id: modeContext) {
