@@ -373,6 +373,9 @@ import Testing
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        // Legacy scrollers (a mouse with "Show scroll bars: Automatic") take 17 pt as rows
+        // change; geometry assertions need the column width to depend on the test alone.
+        scroll.scrollerStyle = .overlay
         table = TranscriptNativeTable(frame: scroll.bounds)
         table.autoresizingMask = [.width]
         table.headerView = nil
