@@ -86,8 +86,10 @@ struct SemanticSearchTests {
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
+        // The query shares no term with the passages, so BM25 adds nothing and the dense
+        // ranking alone decides the boundary.
         let request = ProviderSearchRequest(
-            query: "Zora discussion", mode: .semantic, limit: 100, identifiedPeople: [person])
+            query: "Zora", mode: .semantic, limit: 100, identifiedPeople: [person])
         for try await result in SearchCoordinator(providers: [provider]).search(request) where result.isFinal {
             #expect(result.results.count == 100)
             #expect(result.results.first?.evidence.first?.excerpt == "speaker passage")
@@ -154,7 +156,8 @@ struct SemanticSearchTests {
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
-        let query = "What did Zora mention about the discussion?"
+        // No query term occurs in the passages, so the speaker boost alone decides the order.
+        let query = "What did Zora mention?"
         let request = ProviderSearchRequest(query: query, mode: .semantic, limit: 1, identifiedPeople: [person])
         for try await result in provider.search(request) {
             #expect(result.value.results.first?.excerpt == "speaker passage")

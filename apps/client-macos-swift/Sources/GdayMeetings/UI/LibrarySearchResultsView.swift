@@ -24,12 +24,17 @@ struct LibrarySearchResultsView: View {
         session.peopleResolution.candidates.filter { !session.peopleResolution.unambiguousPeople.contains($0.personID) }
     }
 
+    /// Partial counts while providers finish; the timed summary once results are final.
+    private var status: String {
+        if !session.isLoading, let completion = session.completion { return completion.text() }
+        return session.total.map { "\($0.formatted()) \($0 == 1 ? "match" : "matches")" } ?? "Searching…"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(session.total.map { "\($0.formatted()) \($0 == 1 ? "match" : "matches")" } ?? "Searching…")
-                        .font(.headline)
+                    Text(status).font(.headline)
                     if session.isLoading { ProgressView().controlSize(.small) }
                     Spacer()
                     Toggle("Show Ranking Details", isOn: $showRankingDetails).toggleStyle(.checkbox)

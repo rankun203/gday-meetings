@@ -278,3 +278,37 @@ extension SearchProviderTests {
         catch { #expect(error is SearchProviderError) }
     }
 }
+
+extension SearchProviderTests {
+    private func snapshot(_ provider: UUID, _ ids: [String], fused: [Double?]) -> ProviderSearchSnapshot {
+        .init(
+            requestID: UUID(), providerID: provider, sequence: 0,
+            results: zip(ids, fused).map { id, score in
+                ProviderSearchResult(
+                    id: id, meetingID: UUID(), title: "Fixture", excerpt: id, sourceRevision: nil, passage: nil,
+                    fusedScore: score)
+            }, total: ids.count, nextCursor: nil, isFinal: true)
+    }
+
+    /// A hybrid provider's order includes tie-breaks the coordinator cannot reconstruct from scores.
+    @Test func semanticSearchKeepsASingleProvidersOrder() {
+        let provider = UUID()
+        let tie = 1 / 61.0 + 1 / 62.0
+        let results = SearchCoordinator.semanticResults(
+            [provider: snapshot(provider, ["z-dense-first", "a-dense-second"], fused: [tie, tie])], limit: 10)
+        #expect(results.map { $0.evidence[0].id } == ["z-dense-first", "a-dense-second"])
+    }
+
+    /// Hybrid RRF scores (about 0.03) and cosine scores (up to 1) are not comparable; merge by rank.
+    @Test func semanticSearchMergesSeveralProvidersByRank() {
+        let hybrid = UUID()
+        let dense = UUID()
+        let results = SearchCoordinator.semanticResults(
+            [
+                hybrid: snapshot(hybrid, ["shared", "hybrid-only"], fused: [0.033, 0.032]),
+                dense: snapshot(dense, ["dense-only", "shared"], fused: [nil, nil]),
+            ], limit: 10)
+        #expect(results.first?.evidence[0].id == "shared")
+        #expect(Set(results.map { $0.evidence[0].id }) == ["shared", "hybrid-only", "dense-only"])
+    }
+}

@@ -115,7 +115,7 @@ final class LocalSearchController: ObservableObject {
         guard generation == request else { throw CancellationError() }
         let result = SemanticSearchProvider(
             id: provider.id, configuration: configuration, directory: directory,
-            index: index, encoder: makeEncoder(configuration.selectedModel, .query))
+            index: index, encoder: QueryEmbeddingCache(base: makeEncoder(configuration.selectedModel, .query)))
         current = result
         return result
     }
@@ -196,7 +196,9 @@ final class LocalSearchController: ObservableObject {
             throw error
         }
     }
-    func typingBegan(_ provider: ServiceProvider) {
+    /// Focusing or typing in the search field loads the model, index and graph ahead of Enter.
+    /// A provider that is ready or already loading is left alone.
+    func prewarm(_ provider: ServiceProvider) {
         guard !(configured == provider && isReady), !(preparingProvider == provider && preparation != nil) else {
             return
         }
@@ -634,6 +636,123 @@ extension AppSettings {
         let eligible = serviceProviders.filter { $0.supports(.search) }
         if eligible.count == 1 { searchProviderID = eligible[0].id }
     }
+}
+
+extension SemanticSearchProvider {
+    func prepareQuery(_ query: String) async { _ = try? await encoder.embed(query, isQuery: true) }
+}
+
+/// Keeps the last few query vectors, sharing one embedding between a speculative request made
+/// while People names resolve and the search that follows. Passage embedding passes through.
+struct QueryEmbeddingCache: SemanticEmbedding {
+    static let storedVectors = 8
+    static let maximumInFlight = 4
+
+    private actor Vectors {
+        private struct Flight {
+            let id: UUID
+            let task: Task<[Double], Error>
+            var consumers: Int
+        }
+        private var vectors: [String: [Double]] = [:]
+        private var order: [String] = []
+        private var flights: [String: Flight] = [:]
+        private var flightOrder: [String] = []
+        private var closed = false
+
+        func vector(_ text: String, make: @escaping @Sendable () async throws -> [Double]) async throws -> [Double] {
+            guard !closed else { throw CancellationError() }
+            if let vector = vectors[text] { return vector }
+            try Task.checkCancellation()
+            let flight: Flight
+            if var existing = flights[text] {
+                existing.consumers += 1
+                flight = existing
+            }
+            else {
+                // Only the newest queries stay in flight; an older one belongs to a superseded search.
+                if flightOrder.count >= QueryEmbeddingCache.maximumInFlight {
+                    let oldest = flightOrder.removeFirst()
+                    flights.removeValue(forKey: oldest)?.task.cancel()
+                }
+                flight = Flight(id: UUID(), task: Task { try await make() }, consumers: 1)
+                flightOrder.append(text)
+            }
+            flights[text] = flight
+            let id = flight.id
+            do {
+                let vector = try await withTaskCancellationHandler {
+                    try await flight.task.value
+                } onCancel: {
+                    Task { await self.release(text, id: id) }
+                }
+                finish(text, id: id, vector: vector)
+                return vector
+            }
+            catch {
+                // A failed or cancelled embedding must not answer later searches.
+                finish(text, id: id, vector: nil)
+                throw error
+            }
+        }
+        /// The last consumer to cancel cancels the shared embedding.
+        private func release(_ text: String, id: UUID) {
+            guard var flight = flights[text], flight.id == id else { return }
+            flight.consumers -= 1
+            if flight.consumers > 0 {
+                flights[text] = flight
+                return
+            }
+            flights.removeValue(forKey: text)
+            flightOrder.removeAll { $0 == text }
+            flight.task.cancel()
+        }
+        private func finish(_ text: String, id: UUID, vector: [Double]?) {
+            guard flights[text]?.id == id else { return }
+            flights.removeValue(forKey: text)
+            flightOrder.removeAll { $0 == text }
+            guard let vector, !closed else { return }
+            vectors[text] = vector
+            order.append(text)
+            if order.count > QueryEmbeddingCache.storedVectors { vectors.removeValue(forKey: order.removeFirst()) }
+        }
+        /// Closes admission, then cancels and drains in-flight work so none reaches the encoder after unload.
+        func close() async {
+            closed = true
+            let pending = flights.values.map(\.task)
+            flights = [:]
+            flightOrder = []
+            vectors = [:]
+            order = []
+            for task in pending { task.cancel() }
+            for task in pending { _ = try? await task.value }
+        }
+        func open() { closed = false }
+        var inFlight: Int { flights.count }
+    }
+    let base: any SemanticEmbedding
+    private let vectors = Vectors()
+    init(base: any SemanticEmbedding) { self.base = base }
+    var modelID: SemanticModelID { base.modelID }
+    func prepare() async throws {
+        await vectors.open()
+        try await base.prepare()
+    }
+    func embed(_ text: String, isQuery: Bool) async throws -> [Double] {
+        guard isQuery else { return try await base.embed(text, isQuery: false) }
+        let base = base
+        return try await vectors.vector(text) { try await base.embed(text, isQuery: true) }
+    }
+    func embedMeasured(_ text: String, isQuery: Bool) async throws -> SemanticEmbeddingMeasurement {
+        try await base.embedMeasured(text, isQuery: isQuery)
+    }
+    func passageParts(_ text: String) async throws -> [String] { try await base.passageParts(text) }
+    func unload() async {
+        await vectors.close()
+        await base.unload()
+    }
+    /// Shared embeddings still running; for tests.
+    var inFlight: Int { get async { await vectors.inFlight } }
 }
 
 /// Provider callbacks cross onto the main actor; a delayed callback cannot rewind a later one.

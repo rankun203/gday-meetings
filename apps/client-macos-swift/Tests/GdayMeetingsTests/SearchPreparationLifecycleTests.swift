@@ -57,8 +57,8 @@ struct SearchPreparationLifecycleTests {
         #expect(queryCreations == 0)
         controller.configurationChanged(provider)
         #expect(queryCreations == 0)
-        controller.typingBegan(provider)
-        controller.typingBegan(provider)
+        controller.prewarm(provider)
+        controller.prewarm(provider)
         _ = try await controller.prepare(provider)
         #expect(queryCreations == 1)
         #expect(await query.preparations == 1)
@@ -72,6 +72,35 @@ struct SearchPreparationLifecycleTests {
         #expect(await query.releases == 1)
         #expect(await passage.releases == 1)
         #expect(!controller.isReady)
+    }
+
+    @Test func repeatedFocusPreparesOnceAndKeepsTheProviderLoaded() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let query = LifecycleEmbedding()
+        var creations = 0
+        let controller = LocalSearchController(
+            directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
+            makeEncoder: { _, _ in
+                creations += 1
+                return query
+            })
+        let provider = ServiceProvider(kind: .localSearch)
+        controller.configurationChanged(provider)
+        for _ in 0..<3 { controller.prewarm(provider) }
+        while !controller.isReady {
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        controller.prewarm(provider)
+        for _ in 0..<20 { await Task.yield() }
+        let prepared = try await controller.prepare(provider)
+        #expect(creations == 1)
+        #expect(await query.preparations == 1)
+        #expect(await query.releases == 0)
+        #expect(prepared.id == provider.id)
+        #expect(!controller.isLoading)
+        await controller.shutdown()
     }
 
     @Test func shutdownDuringPreparationAllowsTheSameProviderToPrepareAgain() async throws {

@@ -11,15 +11,46 @@ struct PeopleNameIndexTests {
         PeopleNameIndex(people: people).resolve(text)
     }
 
-    @Test func fullNamesReversedOrderAndDuplicateRecordsRemainDistinct() {
+    @Test func recordsSharingTheExactNameFormOneIdentifiedSet() {
         let first = person("Zora Vale")
-        let duplicate = person("Zora Vale")
-        for query in ["Zora Vale budget", "Vale Zora budget"] {
+        let duplicate = person("zora  vale")
+        for query in ["Zora Vale budget", "Vale Zora budget", "zora vale's budget"] {
             let result = resolve(query, [first, duplicate])
             #expect(Set(result.confident.map(\.personID)) == [first.id, duplicate.id])
             #expect(result.confident.allSatisfy { $0.score == 1 })
+            #expect(result.residualQuery == "budget")
+            #expect(result.unambiguousPeople == [first.id, duplicate.id])
+        }
+        // A different name competing for the same word keeps every record a suggestion.
+        let other = person("Zora Reed")
+        let shared = resolve("Zora talked about the budget", [first, duplicate, other])
+        #expect(shared.unambiguousPeople.isEmpty)
+        #expect(shared.residualQuery == "Zora talked about the budget")
+    }
+    @Test func multiWordAndUncasedNamesLeaveTheContentQuery() {
+        let zora = person("Zora Vale")
+        let mira = person("Mira Lane")
+        #expect(
+            resolve("Zora Vale and Mira Lane talk about search", [zora, mira]).residualQuery == "talk about search")
+        #expect(resolve("budget with Zora Vale.", [zora]).residualQuery == "budget")
+        #expect(resolve(".NET support with Zora Vale", [zora]).residualQuery == ".NET support")
+        #expect(resolve("明哲预算", [person("Mingzhe Lin")]).residualQuery == "预算")
+    }
+    @Test func singleWordNamesBoostButStayInTheContentQuery() {
+        let may = person("May")
+        let grace = person("Grace")
+        for (query, owner) in [
+            ("May release date", may), ("Grace period", grace), ("Grace reviewed the launch", grace),
+        ] {
+            let result = resolve(query, [may, grace])
+            #expect(result.unambiguousPeople == [owner.id])
             #expect(result.residualQuery == query)
-            #expect(result.unambiguousPeople.isEmpty)
+        }
+    }
+    @Test func queriesWithoutRemovedNamesKeepTheirExactText() {
+        let people = [person("Zora Vale"), person("Mira Lane")]
+        for query in ["C++", ".NET support", "and roadmap", "budget, with notes;", "Zora's C++ notes"] {
+            #expect(resolve(query, people).residualQuery == query)
         }
     }
     @Test func wholeNameSuppressesConflictingShorterNameButNotAnotherMention() {
@@ -37,7 +68,7 @@ struct PeopleNameIndexTests {
         for query in ["alex wang", "budget wang", "wang budget", "Bo Wang budget"] {
             let result = resolve(query, [person])
             #expect(result.unambiguousPeople == [person.id])
-            #expect(result.residualQuery == query)
+            #expect(result.residualQuery == (query == "Bo Wang budget" ? "budget" : query))
         }
     }
     @Test func prefixAndShortSpellingStaySuggestions() {
@@ -89,8 +120,7 @@ struct PeopleNameIndexTests {
         let found = try #require(result.confident.first)
         #expect((query as NSString).substring(with: found.span) == "Zora Vale")
         #expect(found.matchedPhrase == "Zora Vale")
-        #expect(result.residualQuery.contains("alex budget"))
-        #expect(result.residualQuery == query)
+        #expect(result.residualQuery == "😀 alex budget")
         #expect(resolve("Zora Vale", [name]).residualQuery == "Zora Vale")
     }
     @Test func indexRebuildsOnlyWhenNamesChangeAndRemovesDeletedPeople() async throws {

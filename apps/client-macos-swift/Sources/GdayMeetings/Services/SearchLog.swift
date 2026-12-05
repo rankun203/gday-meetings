@@ -52,6 +52,12 @@ struct SearchRetrievalTrace: Codable, Sendable {
         let speakerUnion: Bool
         let accepted: Bool
         let score: SpeakerMatchScore?
+        /// Rank among all candidates by cosine plus speaker bonus. Absent in logs before fusion.
+        var denseRank: Int? = nil
+        /// BM25 rank, when the window matched a query term.
+        var lexicalRank: Int? = nil
+        /// Reciprocal rank fusion score that ordered the results.
+        var fusedScore: Double? = nil
     }
     struct Round: Codable, Sendable {
         let candidates: [Candidate]
@@ -63,6 +69,11 @@ struct SearchRetrievalTrace: Codable, Sendable {
     var timingsMS: [String: Double] = [:]
     /// Meetings whose folders were gone at display time; their orphaned rows were removed.
     var removedMeetings: Int?
+    /// Distinct query terms and BM25 matches used for fusion; absent when lexical search did not run.
+    var lexicalTerms: Int?
+    var lexicalMatches: Int?
+    /// Query terms left out of BM25 because they occur in most windows.
+    var lexicalCommonTerms: Int?
 }
 
 /// A serial queue preserves event order without doing file I/O on the UI thread.

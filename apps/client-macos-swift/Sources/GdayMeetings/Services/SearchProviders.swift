@@ -39,6 +39,8 @@ struct ProviderSearchResult: Identifiable, Equatable, Codable, Sendable {
     var audio: ProviderSearchAudioRange? = nil
     var createdAt: Date? = nil
     var scoreBreakdown: SpeakerMatchScore? = nil
+    /// Rank fusion score that orders semantic results; nil when only one ranking was used.
+    var fusedScore: Double? = nil
 }
 
 struct ProviderSearchSnapshot: Codable, Sendable {
@@ -56,10 +58,14 @@ protocol SearchProvider: Sendable {
     var descriptor: SearchProviderDescriptor { get }
     var searchLog: SearchLog? { get }
     func search(_ request: ProviderSearchRequest) -> AsyncThrowingStream<ProviderResult<ProviderSearchSnapshot>, Error>
+    /// Starts query work that does not depend on People resolution, such as embedding, so a
+    /// search for the same text right after can reuse it. Failures surface in that search.
+    func prepareQuery(_ query: String) async
 }
 
 extension SearchProvider {
     var searchLog: SearchLog? { nil }
+    func prepareQuery(_ query: String) async {}
 }
 
 protocol SearchIndexProvider: SearchProvider {

@@ -24,6 +24,31 @@ struct LibrarySearchResult: Identifiable, Equatable, Codable, Sendable {
     var end: Double? = nil
 }
 
+/// The results header after a search finishes, timed from Enter to the final results.
+/// Smart search adds the model turns and searches it used.
+struct SearchCompletionSummary: Equatable, Sendable {
+    var matches: Int
+    var seconds: Double
+    var turns: Int? = nil
+    var searches: Int? = nil
+
+    func text(locale: Locale = .current) -> String {
+        let time = seconds.formatted(.number.precision(.fractionLength(3)).locale(locale)) + " seconds"
+        let found =
+            matches == 0
+            ? "No matches found in \(time)"
+            : "Found \(matches.formatted(.number.locale(locale))) \(matches == 1 ? "match" : "matches") in \(time)"
+        guard let turns, let searches else { return found + "." }
+        return found
+            + ", using \(turns) \(turns == 1 ? "turn" : "turns") and \(searches) \(searches == 1 ? "search" : "searches")."
+    }
+}
+
+enum SearchPreparationError: LocalizedError {
+    case noProvider
+    var errorDescription: String? { "Choose a Search provider in General settings." }
+}
+
 struct LibrarySearchPage: Sendable {
     let results: [LibrarySearchResult]
     let total: Int
@@ -100,16 +125,26 @@ final class LibrarySearchSession: ObservableObject {
     @Published private(set) var peopleResolution = PeopleNameResolution.empty("")
     @Published private(set) var contentQuery = ""
     @Published private(set) var peopleError: String?
+    @Published private(set) var completion: SearchCompletionSummary?
     private let peopleResolver: PeopleNameResolver
     private let resolveNames: @Sendable (String, [PeopleNameRecord]) async throws -> PeopleNameResolution
     private var nameTask: Task<Void, Never>?
     private var nameRequest = UUID()
     private var completedNameRequest: UUID?
+    /// The People records behind `peopleResolution`, so a search can reuse a finished resolution.
+    private var resolvedPeople: [PeopleNameRecord]?
     private var people: [PeopleNameRecord] = []
     private var preparingProviders = false
+    /// Submission-owned work: provider preparation, speculative query work, and the hand-off to search.
+    /// The controller's shared model preparation outlives a cancelled waiter.
+    private var preparation: Task<Void, Never>?
+    private var providerPreparation: Task<[any SearchProvider], Error>?
+    private var speculation: Task<Void, Never>?
     private var searchLogs: [SearchLog] = []
     private var submissionID = UUID()
     private var submissionStarted = ContinuousClock.now
+    /// Enter, or the latest retry or People refresh, for the status line.
+    private var searchStarted = ContinuousClock.now
     private var displaySnapshotID: UUID?
     private var displayedAt = ContinuousClock.now
 
@@ -144,6 +179,15 @@ final class LibrarySearchSession: ObservableObject {
                     resultRank: rank + 1, groupRank: group + 1, matchRank: match + 1,
                     elapsedSinceDisplayMS: SearchLog.milliseconds(since: displayedAt))))
     }
+    private func cancelPreparation() {
+        preparation?.cancel()
+        providerPreparation?.cancel()
+        speculation?.cancel()
+        preparation = nil
+        providerPreparation = nil
+        speculation = nil
+    }
+    isolated deinit { cancelPreparation() }
     private func startSubmission() {
         if preparingProviders, error == nil {
             record(
@@ -154,6 +198,11 @@ final class LibrarySearchSession: ObservableObject {
         submissionID = UUID()
         submissionStarted = .now
         displaySnapshotID = nil
+        searchStarted = submissionStarted
+        completion = nil
+    }
+    private func complete(matches: Int) {
+        completion = .init(matches: matches, seconds: SearchLog.milliseconds(since: searchStarted) / 1000)
     }
     @Published private(set) var mode: SearchMode = .text
     @Published private(set) var rankedResults: [FusedSearchResult] = []
@@ -188,6 +237,7 @@ final class LibrarySearchSession: ObservableObject {
         people = records
         Task { await peopleResolver.update(records) }
         if refreshSearch && !query.isEmpty {
+            searchStarted = .now
             task?.cancel()
             generation = UUID()
             results = []
@@ -198,25 +248,28 @@ final class LibrarySearchSession: ObservableObject {
         }
     }
     private func resolvePeopleAndLoad() {
+        isLoading = true
+        completion = nil
+        // Preparation already resolved this query against these People; the search reuses it.
+        if completedNameRequest == nameRequest, resolvedPeople == people, peopleResolution.query == query,
+            peopleError == nil
+        {
+            contentQuery = peopleResolution.residualQuery
+            startContentSearch()
+            return
+        }
         nameTask?.cancel()
         nameRequest = UUID()
         completedNameRequest = nil
-        isLoading = true
+        resolvedPeople = nil
         peopleError = nil
         peopleResolution = .empty(query)
         contentQuery = query
         if people.isEmpty {
             completedNameRequest = nameRequest
+            resolvedPeople = []
             nameTask = nil
-            contentQuery = query
-            if !preparingProviders {
-                if coordinator != nil {
-                    loadRanked()
-                }
-                else {
-                    load()
-                }
-            }
+            startContentSearch()
             return
         }
         let current = generation
@@ -236,29 +289,37 @@ final class LibrarySearchSession: ObservableObject {
             guard !Task.isCancelled, current == generation else { return }
             guard request == nameRequest else { return }
             completedNameRequest = request
+            resolvedPeople = people
             peopleResolution = resolution
             record(
                 .init(
                     kind: "people_resolved", requestID: submissionID, submissionID: submissionID,
-                    timingsMS: ["peopleResolution": SearchLog.milliseconds(since: peopleStarted)],
+                    timingsMS: [
+                        "peopleResolution": SearchLog.milliseconds(since: peopleStarted),
+                        "sinceSubmission": SearchLog.milliseconds(since: submissionStarted),
+                    ],
                     people: resolution, error: peopleError))
-            contentQuery = query
+            contentQuery = resolution.residualQuery
             guard !preparingProviders else {
                 if error != nil { isLoading = false }
                 return
             }
-            guard !contentQuery.isEmpty else {
-                isLoading = false
-                exhausted = true
-                total = 0
-                return
-            }
-            if coordinator != nil {
-                loadRanked()
-            }
-            else {
-                load()
-            }
+            startContentSearch()
+        }
+    }
+    private func startContentSearch() {
+        guard !preparingProviders else { return }
+        guard !contentQuery.isEmpty else {
+            isLoading = false
+            exhausted = true
+            total = 0
+            return
+        }
+        if coordinator != nil {
+            loadRanked()
+        }
+        else {
+            load()
         }
     }
     func waitForPeopleResolution() async {
@@ -277,6 +338,7 @@ final class LibrarySearchSession: ObservableObject {
     }
     var canLoadMore: Bool { !isLoading && error == nil && !exhausted }
     func beginPreparation(_ draft: String, mode: SearchMode, log: SearchLog? = nil) {
+        cancelPreparation()
         startSubmission()
         searchLogs = log.map { [$0] } ?? []
         record(
@@ -300,6 +362,54 @@ final class LibrarySearchSession: ObservableObject {
         isLoading = true
         resolvePeopleAndLoad()
     }
+    /// Resolves People and prepares providers at the same time, then searches the residual query.
+    /// Each provider embeds the full query as soon as it is ready, overlapping name matching; the
+    /// search reuses that vector when no name was removed. A newer submission discards this one.
+    @discardableResult
+    func submit(
+        _ draft: String, mode: SearchMode, log: SearchLog? = nil, excludingTagIDs: Set<UUID> = [],
+        prepare: @escaping @MainActor () async throws -> [any SearchProvider]
+    ) -> Bool {
+        let query = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return false }
+        beginPreparation(query, mode: mode, log: log)
+        let submission = submissionID
+        let started = ContinuousClock.now
+        let providers = Task { try await prepare() }
+        providerPreparation = providers
+        speculation = Task { [weak self] in
+            guard let ready = try? await providers.value else { return }
+            for provider in ready {
+                guard !Task.isCancelled, let self, submission == self.submissionID else { return }
+                await provider.prepareQuery(query)
+            }
+        }
+        // Await providers without holding the session, so a torn-down session is released and cancels this.
+        preparation = Task { [weak self] in
+            let ready: Result<[any SearchProvider], Error>
+            do { ready = .success(try await providers.value) }
+            catch { ready = .failure(error) }
+            let preparedMS = SearchLog.milliseconds(since: started)
+            guard let self, !Task.isCancelled, submission == submissionID else { return }
+            await waitForPeopleResolution()
+            guard !Task.isCancelled, submission == submissionID else { return }
+            switch ready {
+            case .success(let ready):
+                record(
+                    .init(
+                        kind: "providers_prepared", requestID: submission, submissionID: submission,
+                        timingsMS: [
+                            "providerPreparation": preparedMS,
+                            "sinceSubmission": SearchLog.milliseconds(since: submissionStarted),
+                        ]))
+                submit(query, mode: mode, providers: ready, excludingTagIDs: excludingTagIDs)
+            case .failure(let error):
+                preparationFailed(error.localizedDescription)
+            }
+        }
+        return true
+    }
+
     func preparationFailed(_ message: String) {
         record(
             .init(
@@ -332,6 +442,7 @@ final class LibrarySearchSession: ObservableObject {
     func submit(_ draft: String, index: LibraryIndex?, excludingTagIDs: Set<UUID> = []) -> Bool {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+        cancelPreparation()
         task?.cancel()
         generation = UUID()
         startSubmission()
@@ -363,7 +474,10 @@ final class LibrarySearchSession: ObservableObject {
         guard !trimmed.isEmpty else { return false }
         task?.cancel()
         generation = UUID()
-        if !preparingProviders { startSubmission() }
+        if !preparingProviders {
+            cancelPreparation()
+            startSubmission()
+        }
         searchLogs = providers.compactMap(\.searchLog)
         query = trimmed
         self.mode = mode
@@ -383,6 +497,8 @@ final class LibrarySearchSession: ObservableObject {
     }
 
     func retry() {
+        searchStarted = .now
+        completion = nil
         if coordinator != nil {
             loadRanked()
         }
@@ -416,6 +532,9 @@ final class LibrarySearchSession: ObservableObject {
                     recordDisplay(isFinal: progress.isFinal)
                     if progress.isFinal, progress.results.isEmpty, !progress.failures.isEmpty {
                         error = progress.failures.values.sorted().joined(separator: " ")
+                    }
+                    else if progress.isFinal {
+                        complete(matches: progress.results.count)
                     }
                 }
             }
@@ -456,6 +575,7 @@ final class LibrarySearchSession: ObservableObject {
                 exhausted = page.results.count < 50
                 isLoading = false
                 recordDisplay(isFinal: true)
+                if cursor == 0 { complete(matches: page.total) }
             }
             catch {
                 guard !Task.isCancelled, generation == self.generation else { return }

@@ -17,8 +17,12 @@ struct PeopleNameCandidate: Identifiable, Equatable, Codable, Sendable {
     /// UTF-16 offsets refer to the original, unnormalized query.
     let span: NSRange
     let matchedPhrase: String
-    let residualQuery: String
     var isConfident: Bool { score > 0.906 }
+    /// Records with the same exact name are indistinguishable in a query.
+    func sharesExactName(with other: PeopleNameCandidate) -> Bool {
+        kind == .exact && other.kind == .exact && score == 1 && other.score == 1
+            && PeopleNameIndex.normalize(name) == PeopleNameIndex.normalize(other.name)
+    }
 }
 
 struct PeopleNameResolution: Equatable, Codable, Sendable {
@@ -26,12 +30,15 @@ struct PeopleNameResolution: Equatable, Codable, Sendable {
     let candidates: [PeopleNameCandidate]
     let residualQuery: String
     var confident: [PeopleNameCandidate] { candidates.filter(\.isConfident) }
+    /// Records sharing the matched exact name form one identified set; each may hold part of
+    /// that person's speech. A different name competing for the same words stays a suggestion.
     var unambiguousPeople: Set<UUID> {
         Set(
             confident.filter { match in
                 !candidates.contains { other in
                     other.personID != match.personID && other.score >= match.score - 0.02
                         && NSIntersectionRange(other.span, match.span).length > 0
+                        && !match.sharesExactName(with: other)
                 }
             }.map(\.personID))
     }
@@ -208,12 +215,71 @@ struct PeopleNameIndex: Sendable {
             PeopleNameCandidate(
                 personID: match.entry.person.id, name: match.entry.person.name,
                 score: match.score, kind: match.kind, span: match.span,
-                matchedPhrase: (query as NSString).substring(with: match.span),
-                residualQuery: query)
+                matchedPhrase: (query as NSString).substring(with: match.span))
         }
-        return .init(
-            query: query, candidates: candidates,
-            residualQuery: query)
+        let identified = PeopleNameResolution(query: query, candidates: candidates, residualQuery: query)
+            .unambiguousPeople
+        let names = candidates.filter { identified.contains($0.personID) && Self.readsAsName($0.matchedPhrase) }
+        let residual = Self.removing(names.map(\.span), from: query)
+        // A name-only query still searches content; the identified person ranks their own speech first.
+        return .init(query: query, candidates: candidates, residualQuery: residual.isEmpty ? query : residual)
+    }
+
+    /// A single word such as "May" or "Grace" may also be the topic, so it stays in the content query
+    /// and only adds the speaker boost. Several words, or an uncased script such as Chinese, read as a name.
+    private static func readsAsName(_ phrase: String) -> Bool {
+        if phrase.split(whereSeparator: \.isWhitespace).count > 1 { return true }
+        return phrase.contains { $0.isLetter } && !phrase.contains { $0.isLetter && $0.isCased }
+    }
+
+    /// Cuts the name spans out and trims only separators and connectors next to each cut;
+    /// the rest of the query keeps its exact text, including symbols such as "C++" or ".NET".
+    private static func removing(_ ranges: [NSRange], from query: String) -> String {
+        guard !ranges.isEmpty else { return query }
+        var merged: [NSRange] = []
+        for range in Set(ranges).sorted(by: { $0.location < $1.location }) {
+            if let last = merged.last, NSMaxRange(last) >= range.location {
+                merged[merged.count - 1] = NSUnionRange(last, range)
+            }
+            else {
+                merged.append(range)
+            }
+        }
+        let source = query as NSString
+        var segments: [(text: String, afterCut: Bool, beforeCut: Bool)] = []
+        var cursor = 0
+        for range in merged {
+            segments.append(
+                (source.substring(with: NSRange(location: cursor, length: range.location - cursor)), cursor > 0, true))
+            cursor = NSMaxRange(range)
+        }
+        segments.append((source.substring(from: cursor), true, false))
+        return segments.map { trimmingCut($0.text, leading: $0.afterCut, trailing: $0.beforeCut) }
+            .filter { $0.contains { !$0.isPunctuation && !$0.isWhitespace } }
+            .joined(separator: " ")
+    }
+
+    private static let cutSeparators = CharacterSet.whitespacesAndNewlines.union(.init(charactersIn: ",;:、，；：-–—/&"))
+    /// Whole words only: an attached character such as 和 in 和平 belongs to the topic.
+    private static let connectors: Set<String> = ["and", "with", "和", "与", "跟", "及"]
+
+    private static func trimmingCut(_ text: String, leading: Bool, trailing: Bool) -> String {
+        var text = Substring(text)
+        func separator(_ character: Character) -> Bool { character.unicodeScalars.allSatisfy(cutSeparators.contains) }
+        while true {
+            let before = text
+            if leading {
+                text = text.drop(while: separator)
+                let word = text.prefix { !$0.isWhitespace }
+                if connectors.contains(word.lowercased()) { text = text.dropFirst(word.count) }
+            }
+            if trailing {
+                while let last = text.last, separator(last) { text.removeLast() }
+                let word = text.reversed().prefix { !$0.isWhitespace }
+                if connectors.contains(String(word.reversed()).lowercased()) { text = text.dropLast(word.count) }
+            }
+            if text == before { return String(text) }
+        }
     }
 
     private func baseMatches(

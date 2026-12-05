@@ -122,13 +122,7 @@ private actor SearchProgressCollector {
     private func publish() {
         let results: [FusedSearchResult]
         if request.mode == .semantic {
-            results = fusion.snapshots.values.flatMap(\.results).sorted {
-                let left = $0.scoreBreakdown?.total ?? -.infinity
-                let right = $1.scoreBreakdown?.total ?? -.infinity
-                return left == right ? $0.id < $1.id : left > right
-            }.prefix(request.limit).map {
-                .init(meetingID: $0.meetingID, score: $0.scoreBreakdown?.total ?? 0, evidence: [$0])
-            }
+            results = SearchCoordinator.semanticResults(fusion.snapshots, limit: request.limit)
         }
         else if request.mode == .text, ids.count == 1, let snapshot = fusion.snapshots.values.first {
             // Preserve the text provider's passage order and separate hits from the same meeting.
@@ -143,5 +137,30 @@ private actor SearchProgressCollector {
             .init(
                 requestID: request.id, results: results,
                 failures: failures, isFinal: completed == ids))
+    }
+}
+
+extension SearchCoordinator {
+    /// One provider already returns its final passage order (fused for hybrid search), so keep
+    /// it, including its tie-breaks. Several providers merge by rank, because hybrid RRF scores
+    /// and dense cosine scores are on different scales.
+    static func semanticResults(_ snapshots: [UUID: ProviderSearchSnapshot], limit: Int) -> [FusedSearchResult] {
+        if snapshots.count == 1, let snapshot = snapshots.values.first {
+            return snapshot.results.prefix(limit).map {
+                .init(meetingID: $0.meetingID, score: $0.fusedScore ?? $0.scoreBreakdown?.total ?? 0, evidence: [$0])
+            }
+        }
+        var scores: [String: Double] = [:]
+        var passages: [String: ProviderSearchResult] = [:]
+        for provider in snapshots.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            for (position, result) in (snapshots[provider]?.results ?? []).enumerated() {
+                scores[result.id, default: 0] += 1 / Double(60 + position + 1)
+                if passages[result.id] == nil { passages[result.id] = result }
+            }
+        }
+        return scores.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.prefix(limit).compactMap {
+            guard let passage = passages[$0.key] else { return nil }
+            return .init(meetingID: passage.meetingID, score: $0.value, evidence: [passage])
+        }
     }
 }

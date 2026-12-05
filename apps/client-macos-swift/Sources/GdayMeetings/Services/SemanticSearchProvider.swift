@@ -11,9 +11,11 @@ struct SemanticSearchProvider: SearchIndexProvider {
     var descriptor: SearchProviderDescriptor { .init(id: id, name: "Local Search", modes: [.semantic]) }
     func prepare() async throws {
         try await index.prepare(model: configuration.selectedModel)
+        index.terms.backfill.start()
         try await encoder.prepare()
     }
     func unload() async {
+        index.terms.backfill.stop()
         await encoder.unload()
         await index.unload()
     }
@@ -138,18 +140,66 @@ struct SemanticSearchProvider: SearchIndexProvider {
                     "speakerMatchBoost": String(configuration.boost), "retriever": "usearch-2.26.4-int8-hnsw",
                     "candidateLimit": "1000", "connectivity": "32", "expansionSearch": "2000",
                     "peopleResolver": "PeopleNameIndex-v1",
+                    "lexicalRetriever": "fts5-bm25-unicode61", "lexicalLimit": String(SemanticTermIndex.limit),
+                    "lexicalTokenizer": "SearchTermTokenizer-v\(SearchTermTokenizer.version)",
+                    "fusion": SemanticSearchIndex.fusionVersion,
                 ]
                 searchLog?.record(
                     .init(
                         kind: "search_started", requestID: request.id, submissionID: request.submissionID,
                         request: request, configuration: settings))
+                var failures: [String: String] = [:]
                 do {
                     guard request.mode == .semantic else { throw SearchProviderError.unsupportedMode }
                     let started = Date()
-                    let query = try await encoder.embed(request.query, isQuery: true)
+                    // BM25 needs only the text, so it runs on its own connection while the
+                    // query is embedded. A lexical failure leaves the dense ranking.
+                    let terms = index.terms
+                    let space = model.space
+                    let query = request.query
+                    let excluded = request.excludingTagIDs
+                    terms.backfill.start()
+                    @Sendable func lookup() async -> Result<SemanticTermIndex.Ranking, Error> {
+                        do {
+                            return .success(
+                                try await terms.search(query: query, space: space, excludingTagIDs: excluded))
+                        }
+                        catch { return .failure(error) }
+                    }
+                    async let lexicalLookup = lookup()
+                    let vector = try await encoder.embed(request.query, isQuery: true)
                     let embeddingMS = SearchLog.milliseconds(since: clock)
-                    let outcome = try await index.searchWithTrace(
-                        vector: query, model: configuration.selectedModel, request: request, boost: configuration.boost)
+                    let lexicalWaitStarted = ContinuousClock.now
+                    var lexical = await lexicalLookup
+                    let lexicalWaitMS = SearchLog.milliseconds(since: lexicalWaitStarted)
+                    var outcome: (results: [ProviderSearchResult], trace: SearchRetrievalTrace)
+                    var removed = 0
+                    while true {
+                        try Task.checkCancellation()
+                        if case .failure(let error) = lexical, error is CancellationError { throw error }
+                        outcome = try await index.searchWithTrace(
+                            vector: vector, model: configuration.selectedModel, request: request,
+                            boost: configuration.boost, lexical: try? lexical.get().keys)
+                        // Removing orphaned meetings can leave the lexical top 200 short of
+                        // survivors; rerun BM25 so it ranks the remaining windows. Each pass
+                        // removes at least one meeting, so the loop ends.
+                        guard case .success = lexical, let count = outcome.trace.removedMeetings,
+                            outcome.results.count < max(0, min(request.limit, 100))
+                        else { break }
+                        removed += count
+                        lexical = await lookup()
+                    }
+                    if removed > 0 { outcome.trace.removedMeetings = removed + (outcome.trace.removedMeetings ?? 0) }
+                    switch lexical {
+                    case .success(let ranking):
+                        outcome.trace.lexicalTerms = ranking.terms
+                        outcome.trace.lexicalMatches = ranking.keys.count
+                        outcome.trace.lexicalCommonTerms = ranking.commonTerms
+                        outcome.trace.timingsMS["lexical"] = ranking.milliseconds
+                        outcome.trace.timingsMS["lexicalWait"] = lexicalWaitMS
+                    case .failure(let error):
+                        failures["lexical"] = error.localizedDescription
+                    }
                     let results = outcome.results
                     let snapshot = ProviderSearchSnapshot(
                         requestID: request.id, providerID: id, sequence: 0,
@@ -159,7 +209,7 @@ struct SemanticSearchProvider: SearchIndexProvider {
                         .init(
                             kind: "search_completed", requestID: request.id, submissionID: request.submissionID,
                             timingsMS: ["embedding": embeddingMS, "total": SearchLog.milliseconds(since: clock)],
-                            snapshot: snapshot, retrieval: outcome.trace))
+                            snapshot: snapshot, retrieval: outcome.trace, failures: failures.isEmpty ? nil : failures))
                     continuation.yield(
                         .init(
                             value: snapshot,

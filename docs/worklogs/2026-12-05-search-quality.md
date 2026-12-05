@@ -40,6 +40,27 @@ The text index (`search_passages`, FTS5) already supports BM25 ranking, but uses
   - Fast: "Found 100 matches in 0.412 seconds."
   - Smart: "Found 36 matches in 3 turns and 8 searches, in 4.120 seconds." (wording to be checked against `docs/writing.md`)
 
+## Implemented solution
+
+### Latency (`a7dbd59`)
+
+Ranking reads only the index; displayed rows are checked and orphaned rows removed. See `2026-12-06-search-latency.md`.
+
+### Fast search: hybrid BM25 and embedding retrieval
+
+- **Keyword index.** A separate FTS5 module (`provider_semantic_terms`) has one row per semantic window, keyed by the window's vector key. Its version is the tokenizer version, so a tokenizer change refills only this table and never forces re-embedding. Term rows are written in the same transactions as window saves, removals and resets. Existing indexes fill in through a resumable background backfill (`SemanticTermBackfill`) on its own actor and connection.
+- **Tokenizer** (`SearchTermTokenizer`). NFKC with case, diacritic and width folding; `NLTokenizer` words, with a Chinese-hinted tokenizer for Han runs; overlapping two-character Han pairs plus single-character Han words. Identifiers keep their identity as protected terms (`C++`, `C#`, `.NET`, version numbers, email addresses): passages index the split words and the protected form, and queries use only the protected form.
+- **Lookup.** BM25 top 200 runs on a separate read connection, concurrently with query embedding, with tag exclusions in SQL. A progress handler stops it when the search is cancelled. Terms present in more than half of the model space's windows (and over 1,000) are dropped, except that a query is never left empty; this is a relevance policy for the benchmark to validate.
+- **Fusion.** Reciprocal rank fusion, k = 60, equal weights, of the dense ranking (cosine plus speaker bonus) and BM25 at window level; ties keep the dense order. After orphan removal the BM25 lookup reruns. The trace records dense rank, lexical rank and fused score; `search_started` records `fusion=rrf-k60-equal-v1`.
+- **Coordinator.** A single provider's order is kept as returned, including its tie-breaks. Several providers merge by rank, because RRF and cosine scores are on different scales.
+
+### Pipeline and people
+
+- **Prewarm.** Search preparation starts when the search field gains focus and when Search Results opens; repeated focus prepares once.
+- **Parallel submission.** People resolution and provider preparation run concurrently; the full query is embedded speculatively once providers are ready, and names are resolved once. The session owns these tasks and cancels them when a newer submission replaces them. `QueryEmbeddingCache` shares an in-flight query embedding between consumers, keeps 8 finished vectors, runs at most 4 embeddings, and drains in-flight work before unloading.
+- **People.** Records with the same exact name form one identified set. Multi-word names and names in uncased scripts (Chinese) are removed from the content query; a single-word name stays in the query and still gives the speaker boost. A query with no removed name is left exactly as typed.
+- **Status line.** "Found 100 matches in 0.412 seconds." / "Found 1 match in …" / "No matches found in …", from Enter to final results. Smart search will add "…, using 3 turns and 8 searches."
+
 ## Plan
 
 ### 1. Benchmark (before any ranking change)
@@ -59,16 +80,16 @@ Metrics: hit @1, MRR @10, recall @10 and pooled nDCG @10, reported separately fo
 
 1. **Done (2026-12-06):** rank from the index alone and check only displayed rows. A synthetic 400-meeting search went from 3.0 s (14.9 s first search) to 0.14 s. See `2026-12-06-search-latency.md`.
 2. **Done:** candidate vectors use one reused prepared statement.
-3. Prepare the model, HNSW graph and FTS index when the search field gains focus, and keep them loaded while search is in use.
+3. **Done:** prepare the model and index when the search field gains focus, and run people resolution, preparation and query embedding concurrently.
 4. Target: under 1 s from Enter to first results on the full library, measured from the search log.
 
 ### 3. Fast mode
 
 Change one factor at a time and measure each against the benchmark:
 
-1. **People:** search all people with the same exact name, and remove confident name spans from the content query.
-2. **Speaker constraint:** use a confident person match as a filter, or as a calibrated rank boost, instead of +0.1 on cosine.
-3. **Fusion:** reciprocal rank fusion of BM25 and embedding rankings, with a CJK-aware FTS5 tokenizer.
+1. **People (done):** search all people with the same exact name, and remove confident multi-word name spans from the content query.
+2. **Speaker constraint (open):** use a confident person match as a filter, or as a calibrated rank boost, instead of +0.1 on cosine.
+3. **Fusion (done, weights unvalidated):** reciprocal rank fusion of BM25 and embedding rankings, with a CJK-aware tokenizer.
 4. **Index units:** cap the title's influence, and split notes and summaries into passages before embedding them.
 5. **Model:** compare Granite 311M and Qwen3 0.6B with the current Granite 97M, including latency and memory.
 6. **Cutoff:** stop at a score or rank threshold instead of always showing 100 results.
@@ -87,9 +108,52 @@ Request order: send the LLM request on Enter, with the query, up to about 300 Pe
 
 ## Technical debt
 
-To be assessed per change.
+- **Fusion weights and common-term pruning are unvalidated.** Equal RRF weights and the pruning rule were chosen without the benchmark. Consequence: a title or exact-word match can outrank a speaker-boosted passage. Remediation: tune both on the benchmark (plan step 1).
+- **Pruning reads FTS5's internal `_docsize` table.** Consequence: an SQLite change to FTS5 internals would break the common-term count. Remediation: maintain document frequencies in an owned table if this becomes a problem.
+- **FTS5 stores a copy of the term text** (+33 MB, +15.6% on a synthetic 48,400-window index). A contentless table needs SQLite 3.43 or later for deletes.
+- **Identifier forms.** "v2.26.4" yields a different protected term from "2.26.4", so those don't match each other.
+- **Prewarm loads the model during recordings**, as typing already did. Memory during recording is unmeasured.
+- **The header still shows "Searching…" after a preparation failure** (pre-existing).
 
 ## Notes
+
+### Measurements (debug build, synthetic 400 meetings, 48,400 windows, query embedding simulated at 15 ms)
+
+| Search, warm | Time |
+| --- | --- |
+| Hybrid, query term in every window | 0.235 s |
+| Hybrid, ordinary query | 0.185 s |
+| Dense only | 0.163 s |
+| BM25 lookup alone | under 1–80 ms |
+
+- First search after Enter with simulated 300 ms model load: 1.25 s in the old order, 0.68 s with parallel submission, 0.40 s with focus prewarm.
+- Backfill of 48,400 English windows: 17.4 s in the background (debug). BM25 lookups during backfill: about 5 ms.
+
+### Validation
+
+Full `make lint-macos`, `make test-macos` (1,926 tests in 302 suites, all passing) and `make build-macos` (release) pass. macOS CI is disabled on GitHub at the user's request.
+
+### Reviews
+
+Codex (gpt-6-astra, high) reviewed both agent batches: "ship after fixes" each. Fixed:
+- Embedding cache work outliving unload.
+- Superseded submissions still embedding.
+- Single-word names erasing topics ("May release date").
+- Trimming altering queries without a name ("C++").
+- Common-term pruning emptying queries.
+- Coordinator mixing score scales and losing tie-breaks.
+- Identifiers collapsing ("C++" to "c").
+- Orphan retry reusing a stale BM25 pool.
+- Uncancellable SQLite work and backfill blocking search.
+
+The follow-up review ("ship after fixes") found six remaining edge cases, fixed in the next batch:
+- Cancelled embeddings escaping the unload drain.
+- BM25 not rerun after orphan removal when the result page is full.
+- The kept term of a pruned query matching only excluded meetings.
+- Identifier boundary and encoding collisions (`.NET-based`, `a+b@…`), and identifiers lost at the term cap.
+- The single-space no-join lookup racing a concurrent second space.
+- Session teardown not cancelling work that retains the session.
+
 
 - Private queries, transcripts, judgments and per-query results stay in ignored `tmp/` or `experiments/*/private/`. Committed fixtures use synthetic or public data only.
 - Two People records sharing one name may be duplicates; merging them would fix the logged example in the current app.

@@ -72,8 +72,6 @@ struct LibraryView: View {
     @ViewState private var selectedTag: UUID?
     @ViewState private var search = ""
     @StateObject private var searchSession = LibrarySearchSession()
-    @ViewState private var searchPreparationTask: Task<Void, Never>?
-    @ViewState private var searchRequestID = UUID()
     @StateObject private var transcriptLayout = TranscriptLayoutService()
     @StateObject private var workspace = LibraryWorkspaceState()
     @ViewState private var showsSearchResults = false
@@ -509,7 +507,16 @@ struct LibraryView: View {
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 let provider = store.selectedSearchProvider
             {
-                store.localSearch.typingBegan(provider)
+                store.localSearch.prewarm(provider)
+            }
+        }
+        .onChange(of: showsSearchResults) { _, shown in
+            // Returning to results keeps the model loaded for the next search.
+            if shown, let provider = store.selectedSearchProvider,
+                LocalModelManager.shared.states[(provider.localSearch ?? .init()).selectedModel.localID]?.phase
+                    == .ready
+            {
+                store.localSearch.prewarm(provider)
             }
         }
         .onChange(of: store.recordingID) { _, id in if let id { showMeeting(id) } }
@@ -601,41 +608,21 @@ struct LibraryView: View {
     private func submitSearch(_ submittedQuery: String) {
         let query = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        searchPreparationTask?.cancel()
-        let requestID = UUID()
-        searchRequestID = requestID
         searchSession.updatePeople(store.people.map { .init(id: $0.id, name: $0.name) })
         showsSearchResults = true
         openedSearchResult = nil
         searchFocused = false
-        searchSession.beginPreparation(
+        searchSession.submit(
             query, mode: .semantic,
             log: store.libraryWritable
                 ? store.selectedSearchProvider.map { SearchLog(directory: store.dataDirectory, providerID: $0.id) }
-                : nil)
-        let exclusions = store.excludedTagIDs
-        searchPreparationTask = Task {
-            await searchSession.waitForPeopleResolution()
-            guard !Task.isCancelled, searchRequestID == requestID else { return }
-            if searchSession.contentQuery.isEmpty {
-                searchSession.finishPeopleOnly()
-                return
-            }
-            guard let configured = store.selectedSearchProvider else {
-                searchSession.preparationFailed("Choose a Search provider in General settings.")
-                return
-            }
-            do {
-                var provider = try await store.localSearch.prepare(configured)
-                provider.logsSearch = store.libraryWritable
-                guard !Task.isCancelled, searchRequestID == requestID else { return }
-                let providers: [any SearchProvider] = [provider]
-                _ = searchSession.submit(query, mode: .semantic, providers: providers, excludingTagIDs: exclusions)
-            }
-            catch {
-                guard !Task.isCancelled, searchRequestID == requestID else { return }
-                searchSession.preparationFailed(error.localizedDescription)
-            }
+                : nil,
+            excludingTagIDs: store.excludedTagIDs
+        ) { [store] in
+            guard let configured = store.selectedSearchProvider else { throw SearchPreparationError.noProvider }
+            var provider = try await store.localSearch.prepare(configured)
+            provider.logsSearch = store.libraryWritable
+            return [provider]
         }
     }
 
@@ -689,6 +676,7 @@ struct LibraryView: View {
             let health = await manager.health(for: model.localID)
             guard store.selectedSearchProvider == provider else { return }
             if health.isReady {
+                store.localSearch.prewarm(provider)
                 return
             }
             guard ![.downloading, .verifying, .preparing].contains(manager.state(for: model.localID).phase) else {

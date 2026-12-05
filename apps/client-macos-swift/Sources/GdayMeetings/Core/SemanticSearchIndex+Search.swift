@@ -7,21 +7,35 @@ extension SemanticSearchIndex {
         let key: Int64
         let id: String
         let score: SpeakerMatchScore
+        var denseRank = 0
+        var lexicalRank: Int?
+        var fused: Double?
     }
-    func search(vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double) throws
-        -> [ProviderSearchResult]
-    {
-        try searchWithTrace(vector: vector, model: model, request: request, boost: boost).results
+    /// Reciprocal rank fusion constant. Equal weights; k = 60 damps the head of each list
+    /// so one signal alone cannot dominate (Cormack et al., 2009).
+    static let fusionK = 60.0
+    static let fusionVersion = "rrf-k60-equal-v1"
+
+    func search(
+        vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double,
+        lexical: [Int64]? = nil
+    ) throws -> [ProviderSearchResult] {
+        try searchWithTrace(vector: vector, model: model, request: request, boost: boost, lexical: lexical).results
     }
-    func searchWithTrace(vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double) throws
-        -> (results: [ProviderSearchResult], trace: SearchRetrievalTrace)
-    {
-        try autoreleasepool { try searchWindows(vector: vector, model: model, request: request, boost: boost) }
+    /// `lexical` is the BM25 ranking from `SemanticTermIndex`, best first. When present, the
+    /// dense and lexical rankings are fused; without it the dense ranking is returned. With it,
+    /// a search that removes orphaned meetings returns `removedMeetings` without retrying.
+    func searchWithTrace(
+        vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double,
+        lexical: [Int64]? = nil
+    ) throws -> (results: [ProviderSearchResult], trace: SearchRetrievalTrace) {
+        try autoreleasepool {
+            try searchWindows(vector: vector, model: model, request: request, boost: boost, lexical: lexical)
+        }
     }
-    private func searchWindows(vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double)
-        throws
-        -> (results: [ProviderSearchResult], trace: SearchRetrievalTrace)
-    {
+    private func searchWindows(
+        vector: [Double], model: SemanticModelID, request: ProviderSearchRequest, boost: Double, lexical: [Int64]?
+    ) throws -> (results: [ProviderSearchResult], trace: SearchRetrievalTrace) {
         var trace = SearchRetrievalTrace()
         let started = ContinuousClock.now
         guard vector.count == model.dimensions, vector.allSatisfy(\.isFinite) else {
@@ -68,8 +82,14 @@ extension SemanticSearchIndex {
             let annPositions = Dictionary(uniqueKeysWithValues: ann.enumerated().map { ($0.element.key, $0.offset) })
             var candidates = Set(ann.map(\.key))
             if !boost.isFinite || boost > 0 { candidates.formUnion(speakers.keys) }
+            // Lexical matches join the candidates, so each also gets its dense score and rank.
+            var lexicalRanks: [Int64: Int] = [:]
+            for (offset, key) in (lexical ?? []).enumerated() where lexicalRanks[key] == nil {
+                lexicalRanks[key] = offset + 1
+            }
+            candidates.formUnion(lexicalRanks.keys)
             candidates.subtract(excluded)
-            var loggedCandidates: [SearchRetrievalTrace.Candidate] = []
+            var scored: [(candidate: SearchRetrievalTrace.Candidate, window: RankedWindow)] = []
             var ranked: [RankedWindow] = []
             let scoringStarted = ContinuousClock.now
             let statement = try connection.prepare(
@@ -93,25 +113,51 @@ extension SemanticSearchIndex {
                 let score = SpeakerMatchScore(
                     similarity: Double(similarity), identified: request.identifiedPeople,
                     speakers: speakers[key] ?? [], boost: boost)
-                loggedCandidates.append(
-                    .init(
-                        key: key, resultID: identity, sourceRevision: text(statement, 4),
-                        sourceFingerprint: text(statement, 3), annRank: position.map { $0 + 1 },
-                        annDistance: position.map { ann[$0].distance },
-                        speakerUnion: speakers[key] != nil && (!boost.isFinite || boost > 0),
-                        accepted: true, score: score))
-                ranked.append(.init(key: key, id: identity, score: score))
+                scored.append(
+                    (
+                        .init(
+                            key: key, resultID: identity, sourceRevision: text(statement, 4),
+                            sourceFingerprint: text(statement, 3), annRank: position.map { $0 + 1 },
+                            annDistance: position.map { ann[$0].distance },
+                            speakerUnion: speakers[key] != nil && (!boost.isFinite || boost > 0),
+                            accepted: true, score: score),
+                        .init(key: key, id: identity, score: score, lexicalRank: lexicalRanks[key])
+                    ))
             }
+            // A stepped statement keeps its read snapshot open. Orphan removal below writes on this
+            // connection; on a stale snapshot SQLite returns "database is locked" without waiting.
+            sqlite3_reset(statement)
+            trace.timingsMS["candidateScoring", default: 0] += SearchLog.milliseconds(since: scoringStarted)
+            let sortingStarted = ContinuousClock.now
+            ranked = scored.map(\.window)
+            ranked.sort { $0.score.total == $1.score.total ? $0.id < $1.id : $0.score.total > $1.score.total }
+            for position in ranked.indices { ranked[position].denseRank = position + 1 }
+            if lexical != nil {
+                for position in ranked.indices {
+                    let lexicalScore = ranked[position].lexicalRank.map { 1 / (Self.fusionK + Double($0)) } ?? 0
+                    ranked[position].fused = 1 / (Self.fusionK + Double(ranked[position].denseRank)) + lexicalScore
+                }
+                // Ties keep the dense order.
+                ranked.sort {
+                    let left = $0.fused ?? 0
+                    let right = $1.fused ?? 0
+                    return left == right ? $0.denseRank < $1.denseRank : left > right
+                }
+            }
+            let ranks = Dictionary(uniqueKeysWithValues: ranked.map { ($0.key, $0) })
             trace.rounds.append(
                 .init(
-                    candidates: loggedCandidates.sorted {
+                    candidates: scored.map { entry in
+                        var candidate = entry.candidate
+                        candidate.denseRank = ranks[candidate.key]?.denseRank
+                        candidate.lexicalRank = ranks[candidate.key]?.lexicalRank
+                        candidate.fusedScore = ranks[candidate.key]?.fused
+                        return candidate
+                    }.sorted {
                         let left = $0.annRank ?? Int.max
                         let right = $1.annRank ?? Int.max
                         return left == right ? $0.resultID < $1.resultID : left < right
                     }))
-            trace.timingsMS["candidateScoring", default: 0] += SearchLog.milliseconds(since: scoringStarted)
-            let sortingStarted = ContinuousClock.now
-            ranked.sort { $0.score.total == $1.score.total ? $0.id < $1.id : $0.score.total > $1.score.total }
             trace.reranked = ranked.map(\.id)
             trace.timingsMS["ranking"] = SearchLog.milliseconds(since: sortingStarted)
             let hydrationStarted = ContinuousClock.now
@@ -154,7 +200,7 @@ extension SemanticSearchIndex {
                     .init(
                         id: match.id, meetingID: entry.id, title: entry.title, excerpt: window.text,
                         sourceRevision: text(statement, 2), passage: passage, audio: audio, createdAt: entry.createdAt,
-                        scoreBreakdown: match.score))
+                        scoreBreakdown: match.score, fusedScore: match.fused))
             }
             try Task.checkCancellation()
             try connection.execute("COMMIT")
@@ -168,8 +214,11 @@ extension SemanticSearchIndex {
             if !missing.isEmpty, FileManager.default.isReadableFile(atPath: meetingsRoot.path) {
                 for id in missing { try remove(id) }
                 trace.removedMeetings = missing.count
-                if results.count < limit {
-                    let retry = try searchWindows(vector: vector, model: model, request: request, boost: boost)
+                // A lexical ranking may have spent its 200 slots on removed meetings, so the caller
+                // reruns BM25 and searches again (see `SemanticSearchProvider.search`).
+                if results.count < limit, lexical == nil {
+                    let retry = try searchWindows(
+                        vector: vector, model: model, request: request, boost: boost, lexical: lexical)
                     var merged = retry.trace
                     merged.removedMeetings = (merged.removedMeetings ?? 0) + missing.count
                     return (retry.results, merged)
