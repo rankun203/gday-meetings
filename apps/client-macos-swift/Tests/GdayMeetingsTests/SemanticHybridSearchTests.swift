@@ -146,6 +146,12 @@ struct SemanticHybridSearchTests {
         #expect(tokenizer.queryTerms(".NET 8") == [protected(".net"), "8"])
         // The encoding is one-to-one and never equals an ordinary word.
         #expect(protected("a+b@example.com") != protected("aplusb@example.com"))
+        // An address is one identifier with its whole local part; elsewhere a hyphen ends one.
+        #expect(tokenizer.queryTerms("alice-smith@example.com") == [protected("alice-smith@example.com")])
+        #expect(protected("alice-smith@example.com") != protected("bob-smith@example.com"))
+        #expect(protected("first_last.name+tag@example.com").count == "first_last.name+tag@example.com".count)
+        #expect(SearchTermTokenizer.identifiers(".net-based").map(\.form) == [protected(".net")])
+        #expect(tokenizer.queryTerms(".NET-based") == [protected(".net"), "based"])
         #expect(!protected("c++").contains("plus") && protected("c++") != "c")
         #expect(tokenizer.terms("\u{E001}c").contains("c"))
         // Sentence punctuation is not part of an identifier.
@@ -164,7 +170,8 @@ struct SemanticHybridSearchTests {
             "We target .NET for the service", "The net result was positive", "Upgrade usearch to 2.26.4 today",
             "Release 2.26.5 adds paging", "Version 26 of the plan", "Send notes to dana@example.com",
             "Dana sent the example", "Programming in C is simple", "We moved to .NET-based tooling",
-            "Write to a+b@example.com", "Write to aplusb@example.com",
+            "Write to a+b@example.com", "Write to aplusb@example.com", "Mail alice-smith@example.com today",
+            "Mail bob-smith@example.com today", "Alice joined the call",
         ]
         try await fixture.add("Synthetic engineering", passages)
         for (query, expected) in [
@@ -173,6 +180,8 @@ struct SemanticHybridSearchTests {
             ("2.26.4", ["Upgrade usearch to 2.26.4 today"]),
             ("dana@example.com", ["Send notes to dana@example.com"]),
             ("a+b@example.com", ["Write to a+b@example.com"]), ("aplusb@example.com", ["Write to aplusb@example.com"]),
+            ("alice-smith@example.com", ["Mail alice-smith@example.com today"]),
+            ("bob-smith@example.com", ["Mail bob-smith@example.com today"]),
         ] {
             #expect(Set(try fixture.texts(try await fixture.lexical(query))) == Set(expected), "\(query)")
         }

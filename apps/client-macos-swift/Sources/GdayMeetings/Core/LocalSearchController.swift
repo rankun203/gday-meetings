@@ -661,6 +661,8 @@ struct QueryEmbeddingCache: SemanticEmbedding {
         /// Cancelled embeddings that may still be running. They count toward the bound and
         /// `close()` waits for them, so no inference outlives unload.
         private var draining: [(id: UUID, task: Task<[Double], Error>)] = []
+        /// Queries waiting for capacity; any finished embedding, live or draining, wakes them all.
+        private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
         private var closed = false
 
         func vector(_ text: String, make: @escaping @Sendable () async throws -> [Double]) async throws -> [Double] {
@@ -675,15 +677,19 @@ struct QueryEmbeddingCache: SemanticEmbedding {
                     break
                 }
                 guard flights.count + draining.count >= QueryEmbeddingCache.maximumInFlight else {
-                    flight = Flight(id: UUID(), task: Task { try await make() }, consumers: 1)
+                    let id = UUID()
+                    let task = Task { try await make() }
+                    Task {
+                        _ = try? await task.value
+                        self.ended(id)
+                    }
+                    flight = Flight(id: id, task: task, consumers: 1)
                     flightOrder.append(text)
                     break
                 }
                 // Only the newest queries stay in flight; an older one belongs to a superseded search.
                 if draining.isEmpty, let oldest = flightOrder.first { cancelFlight(oldest) }
-                let (id, task) = draining[0]
-                _ = try? await task.value
-                draining.removeAll { $0.id == id }
+                try await waitForCapacity()
             }
             flights[text] = flight
             let id = flight.id
@@ -702,6 +708,38 @@ struct QueryEmbeddingCache: SemanticEmbedding {
                 finish(text, id: id, vector: nil)
                 throw error
             }
+        }
+        private func waitForCapacity() async throws {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    self.register(id, continuation)
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(id) }
+            }
+        }
+        private func register(_ id: UUID, _ continuation: CheckedContinuation<Void, Error>) {
+            // Cancellation that arrived before registration finds no waiter, so check it here.
+            if Task.isCancelled || closed {
+                continuation.resume(throwing: CancellationError())
+            }
+            else {
+                waiters[id] = continuation
+            }
+        }
+        private func cancelWaiter(_ id: UUID) {
+            waiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        }
+        private func wakeWaiters() {
+            let woken = waiters.values
+            waiters = [:]
+            for waiter in woken { waiter.resume() }
+        }
+        /// Every embedding task reports here when it stops, whether it finished, failed or was cancelled.
+        private func ended(_ id: UUID) {
+            draining.removeAll { $0.id == id }
+            wakeWaiters()
         }
         private func cancelFlight(_ text: String) {
             guard let flight = flights.removeValue(forKey: text) else { return }
@@ -724,6 +762,7 @@ struct QueryEmbeddingCache: SemanticEmbedding {
             guard flights[text]?.id == id else { return }
             flights.removeValue(forKey: text)
             flightOrder.removeAll { $0 == text }
+            wakeWaiters()
             guard let vector, !closed else { return }
             vectors[text] = vector
             order.append(text)
@@ -732,6 +771,7 @@ struct QueryEmbeddingCache: SemanticEmbedding {
         /// Closes admission, then cancels and drains all work so none reaches the encoder after unload.
         func close() async {
             closed = true
+            wakeWaiters()
             for text in Array(flights.keys) { cancelFlight(text) }
             vectors = [:]
             order = []

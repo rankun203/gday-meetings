@@ -49,7 +49,7 @@ Ranking reads only the index; displayed rows are checked and orphaned rows remov
 ### Fast search: hybrid BM25 and embedding retrieval
 
 - **Keyword index.** A separate FTS5 module (`provider_semantic_terms`) has one row per semantic window, keyed by the window's vector key. Its version is the tokenizer version, so a tokenizer change refills only this table and never forces re-embedding. Term rows are written in the same transactions as window saves, removals and resets. Existing indexes fill in through a resumable background backfill (`SemanticTermBackfill`) on its own actor and connection.
-- **Tokenizer** (`SearchTermTokenizer`). NFKC with case, diacritic and width folding; `NLTokenizer` words, with a Chinese-hinted tokenizer for Han runs; overlapping two-character Han pairs plus single-character Han words. Identifiers keep their identity as protected terms (`C++`, `C#`, `.NET`, version numbers, email addresses): passages index the split words and the protected form, and queries use only the protected form.
+- **Tokenizer** (`SearchTermTokenizer`). NFKC with case, diacritic and width folding; `NLTokenizer` words, with a Chinese-hinted tokenizer for Han runs; overlapping two-character Han pairs plus single-character Han words. Identifiers keep their identity as protected terms (`C++`, `C#`, `.NET`, version numbers, whole email addresses; `+ # . @ - _` are encoded as private-use characters so encoded forms cannot collide with words): passages index the split words and the protected form, and queries use only the protected form.
 - **Lookup.** BM25 top 200 runs on a separate read connection, concurrently with query embedding, with tag exclusions in SQL. A progress handler stops it when the search is cancelled. Terms present in more than half of the model space's windows (and over 1,000) are dropped, except that a query is never left empty; this is a relevance policy for the benchmark to validate.
 - **Fusion.** Reciprocal rank fusion, k = 60, equal weights, of the dense ranking (cosine plus speaker bonus) and BM25 at window level; ties keep the dense order. After orphan removal the BM25 lookup reruns. The trace records dense rank, lexical rank and fused score; `search_started` records `fusion=rrf-k60-equal-v1`.
 - **Coordinator.** A single provider's order is kept as returned, including its tie-breaks. Several providers merge by rank, because RRF and cosine scores are on different scales.
@@ -131,7 +131,7 @@ Request order: send the LLM request on Enter, with the query, up to about 300 Pe
 
 ### Validation
 
-Full `make lint-macos`, `make test-macos` (1,932 tests in 302 suites after the second fix round, all passing) and `make build-macos` (release) pass. macOS CI is disabled on GitHub at the user's request.
+Full `make lint-macos`, `make test-macos` (1,934 tests in 302 suites after the third fix round, all passing; release build has no new warnings) and `make build-macos` (release) pass. macOS CI is disabled on GitHub at the user's request.
 
 ### Reviews
 
@@ -154,7 +154,7 @@ The follow-up review ("ship after fixes") found six remaining edge cases, fixed 
 - The single-space no-join lookup racing a concurrent second space.
 - Session teardown not cancelling work that retains the session.
 
-The third review confirmed five of six fixed and found two new issues, now being fixed: a queued query embedding waits for one specific draining task instead of any free capacity, and hyphenated email addresses split into an ordinary word plus a protected tail.
+The third review confirmed five of six fixed and found two new issues, both fixed: a queued query embedding now waits for any free capacity and returns at once when cancelled, and an email address stays one protected term including hyphens and underscores (tokenizer version 4).
 
 
 - Private queries, transcripts, judgments and per-query results stay in ignored `tmp/` or `experiments/*/private/`. Committed fixtures use synthetic or public data only.

@@ -415,3 +415,74 @@ extension SearchPipelineTests {
         #expect(session.completion == nil)
     }
 }
+
+/// Each query's inference ignores cancellation and finishes only when released.
+private actor GatedEmbedding: SemanticEmbedding {
+    nonisolated let modelID: SemanticModelID = .granite97M
+    private var gates: [String: PipelineGate] = [:]
+    private(set) var started: [String] = []
+    func prepare() {}
+    func unload() {}
+    func passageParts(_ text: String) -> [String] { [text] }
+    private func gate(_ text: String) -> PipelineGate {
+        if let gate = gates[text] { return gate }
+        let gate = PipelineGate()
+        gates[text] = gate
+        return gate
+    }
+    func release(_ text: String) async { await gate(text).release() }
+    func releaseAll() async { for gate in gates.values { await gate.release() } }
+    func embed(_ text: String, isQuery: Bool) async throws -> [Double] {
+        started.append(text)
+        await gate(text).wait()
+        return [1]
+    }
+}
+
+extension SearchPipelineTests {
+    private func fillCapacity(_ cache: QueryEmbeddingCache, _ base: GatedEmbedding) async throws -> [Task<
+        [Double], Error
+    >] {
+        var tasks: [Task<[Double], Error>] = []
+        for index in 0..<QueryEmbeddingCache.maximumInFlight {
+            let query = "query \(index)"
+            tasks.append(Task { try await cache.embed(query, isQuery: true) })
+            try await waitUntil { await base.started.contains(query) }
+        }
+        return tasks
+    }
+
+    @Test func anyFinishedEmbeddingFreesCapacityForAWaitingQuery() async throws {
+        let base = GatedEmbedding()
+        let cache = QueryEmbeddingCache(base: base)
+        let running = try await fillCapacity(cache, base)
+        // The newest query cancels the oldest, which keeps running, then waits.
+        let newest = Task { try await cache.embed("newest", isQuery: true) }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await !base.started.contains("newest"))
+        await base.release("query 1")
+        #expect(try await running[1].value == [1])
+        try await waitUntil { await base.started.contains("newest") }
+        #expect(await cache.outstanding == QueryEmbeddingCache.maximumInFlight)
+        await base.release("newest")
+        #expect(try await newest.value == [1])
+        await base.releaseAll()
+        await cache.unload()
+        #expect(await cache.outstanding == 0)
+    }
+
+    @Test func cancellingAQueryWaitingForCapacityReturnsAtOnce() async throws {
+        let base = GatedEmbedding()
+        let cache = QueryEmbeddingCache(base: base)
+        _ = try await fillCapacity(cache, base)
+        let waiting = Task { try await cache.embed("waiting", isQuery: true) }
+        for _ in 0..<50 { await Task.yield() }
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await waiting.value }
+        #expect(await !base.started.contains("waiting"))
+        #expect(await cache.outstanding == QueryEmbeddingCache.maximumInFlight)
+        await base.releaseAll()
+        await cache.unload()
+        #expect(await cache.outstanding == 0)
+    }
+}

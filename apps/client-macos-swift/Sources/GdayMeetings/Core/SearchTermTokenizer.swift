@@ -6,7 +6,7 @@ import NaturalLanguage
 /// segmentation happens here. Changing the output requires a new `version`.
 final class SearchTermTokenizer {
     /// Stored with the term table; a change drops the table and backfills it.
-    static let version = 3
+    static let version = 4
     static let passageLimit = 4096
     static let queryLimit = 64
 
@@ -93,29 +93,24 @@ final class SearchTermTokenizer {
     /// Each mark maps to its own private-use character. unicode61 keeps private-use characters
     /// inside a token, input text never contains them (`normalize` removes them), and the map is
     /// one-to-one, so a protected term equals no ordinary word and no other identifier.
+    /// Hyphens and underscores are protected only inside email addresses.
     private static let identifierMarks: [Character: Character] = [
-        "+": "\u{E001}", "#": "\u{E002}", ".": "\u{E003}", "@": "\u{E004}",
+        "+": "\u{E001}", "#": "\u{E002}", ".": "\u{E003}", "@": "\u{E004}", "-": "\u{E005}", "_": "\u{E006}",
     ]
 
     /// Code names, versions and addresses (C++, C#, .NET, 2.26.4, name@example.com) lose their
     /// identity when FTS5 splits punctuation. Each gets one protected term that the whitespace
-    /// tokenizer keeps whole. An identifier is a run of ASCII letters, digits and the marks
-    /// above; hyphens, underscores and other characters end it, so ".NET-based" yields ".NET".
+    /// tokenizer keeps whole. A run of ASCII letters, digits and the marks above that contains
+    /// "@" is one address ("alice-smith@example.com"); otherwise hyphens and underscores end an
+    /// identifier, so ".NET-based" yields ".NET".
     static func identifiers(_ text: String) -> [(range: Range<String.Index>, form: String)] {
         func isPart(_ character: Character) -> Bool {
             (character.isASCII && (character.isLetter || character.isNumber)) || identifierMarks[character] != nil
         }
         var found: [(range: Range<String.Index>, form: String)] = []
-        var index = text.startIndex
-        while index < text.endIndex {
-            guard isPart(text[index]) else {
-                index = text.index(after: index)
-                continue
-            }
-            var end = index
-            while end < text.endIndex, isPart(text[end]) { end = text.index(after: end) }
-            var lower = index
-            var upper = end
+        func add(_ lower: String.Index, _ upper: String.Index) {
+            var lower = lower
+            var upper = upper
             // Sentence punctuation around a word is not part of it; a leading dot before a
             // letter is (".net"), and trailing "+" or "#" is ("c++", "c#").
             while lower < upper, identifierMarks[text[lower]] != nil {
@@ -130,9 +125,29 @@ final class SearchTermTokenizer {
             }
             let candidate = text[lower..<upper]
             if candidate.contains(where: { $0.isLetter || $0.isNumber }),
-                candidate.contains(where: { identifierMarks[$0] != nil })
+                candidate.contains(where: { "+#.@".contains($0) })
             {
                 found.append((lower..<upper, String(candidate.map { identifierMarks[$0] ?? $0 })))
+            }
+        }
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard isPart(text[index]) else {
+                index = text.index(after: index)
+                continue
+            }
+            var end = index
+            while end < text.endIndex, isPart(text[end]) { end = text.index(after: end) }
+            if text[index..<end].contains("@") {
+                add(index, end)
+            }
+            else {
+                var start = index
+                for position in text[index..<end].indices where text[position] == "-" || text[position] == "_" {
+                    add(start, position)
+                    start = text.index(after: position)
+                }
+                add(start, end)
             }
             index = end
         }
