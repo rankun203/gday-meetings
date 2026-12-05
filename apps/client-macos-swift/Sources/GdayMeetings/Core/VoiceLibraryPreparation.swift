@@ -119,6 +119,9 @@ final class VoiceLibraryPreparation: ObservableObject {
     private var retiringRuns: [UUID: Task<Void, Never>] = [:]
     private var pendingControls: [UUID: Task<Bool, Never>] = [:]
     private var startingJobs: Set<UUID> = []
+    /// Closed by shutdown before its first suspension, so no start, resume or
+    /// reference selection can begin work that shutdown would not await.
+    private var admissionClosed = false
     var pendingRunCount: Int {
         tasks.count + retiringRuns.count + retiringAlternatives.count + referenceTasks.count
             + (alternativeTask == nil ? 0 : 1)
@@ -206,7 +209,7 @@ final class VoiceLibraryPreparation: ObservableObject {
     /// only publish while the same explicit speaker identity is still current.
     func selectReference(meetingID: UUID, speakerID: UUID, personID: UUID, exampleID: UUID?, directory: URL) {
         cancelReference(speakerID: speakerID)
-        guard !recordingSuspended, alternativePreparationAllowed?() != false,
+        guard !admissionClosed, !recordingSuspended, alternativePreparationAllowed?() != false,
             let decision = library.referenceDecision(meetingID: meetingID, speakerID: speakerID, personID: personID)
         else { return }
         let selectionID = decision.referenceSelectionID
@@ -642,6 +645,10 @@ final class VoiceLibraryPreparation: ObservableObject {
             errorMessage = Self.capability(for: provider).unavailableReason
             return nil
         }
+        guard !admissionClosed else {
+            errorMessage = "Voice preparation is stopping. Try again after the data folder change or quit is cancelled."
+            return nil
+        }
         guard tasks.isEmpty, startingJobs.isEmpty else {
             errorMessage = "Pause the current voice preparation before starting another."
             return nil
@@ -672,7 +679,7 @@ final class VoiceLibraryPreparation: ObservableObject {
             errorMessage = library.errorMessage ?? "Couldn’t start voice preparation. Try again."
             return nil
         }
-        if startingJobs.remove(job.id) != nil { launch(jobID: job.id, directory: directory) }
+        if startingJobs.remove(job.id) != nil, !admissionClosed { launch(jobID: job.id, directory: directory) }
         return job.id
     }
 
@@ -715,6 +722,7 @@ final class VoiceLibraryPreparation: ObservableObject {
     }
 
     func shutdown() async {
+        admissionClosed = true
         let references = Array(referenceTasks.values) + Array(retiringReferences.values)
         retiringReferences.removeAll()
         referenceTasks.removeAll()
@@ -733,6 +741,12 @@ final class VoiceLibraryPreparation: ObservableObject {
         for task in pending { await task.value }
         for task in references { await task.value }
         for task in pendingAlternatives { _ = try? await task.value }
+    }
+
+    /// Reopens admission when the quit or data folder change that shut
+    /// preparation down is abandoned.
+    func reopenAfterShutdown() {
+        admissionClosed = false
     }
 
     func suspendForRecording() {
@@ -771,7 +785,8 @@ final class VoiceLibraryPreparation: ObservableObject {
     }
 
     func resume(jobID: UUID, directory: @escaping (UUID) -> URL) {
-        guard tasks.isEmpty, startingJobs.isEmpty, let job = library.jobs.first(where: { $0.id == jobID }),
+        guard !admissionClosed, tasks.isEmpty, startingJobs.isEmpty,
+            let job = library.jobs.first(where: { $0.id == jobID }),
             job.state != .completed
         else { return }
         guard canResume(job) else { return }

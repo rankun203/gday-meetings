@@ -28,6 +28,11 @@ private final class VoiceTestFlag {
     var value = false
 }
 
+@MainActor
+private final class VoiceTestLog {
+    var entries: [String] = []
+}
+
 /// A switch shared between the store's write hook and a test.
 private final class WriteFailure: @unchecked Sendable {
     private let lock = NSLock()
@@ -808,6 +813,151 @@ struct VoiceBackgroundCommitTests {
         #expect(await operation.value)
         let reopened = VoiceLibraryStore(loading: .immediate, directory: root)
         #expect(reopened.referenceExample(id: sample.id)?.review == .confirmed)
+    }
+
+    // MARK: Round-three review
+
+    /// Notes saved and closed while adoption waits are kept, whether the
+    /// adoption's metadata save succeeds or fails.
+    @Test(arguments: [true, false])
+    func liveAdoptionKeepsNotesSavedWhileWaiting(metadataSaves: Bool) async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
+        await store.libraryMonitor?.stop()
+        store.libraryMonitor = nil
+        let id = await store.createMeeting(title: "Synthetic adoption")
+        let library = store.voiceLibrary
+        let sample = examples(1)[0]
+        #expect(library.upsert([sample]))
+        if !metadataSaves {
+            let metadata = store.directory(for: id).appendingPathComponent("metadata.json")
+            try FileManager.default.removeItem(at: metadata)
+            try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: false)
+        }
+        let barrier = CommitBarrier()
+        let held = try await holdCommit(library, example: sample.id, barrier: barrier)
+        let draft = liveDraft(id)
+        let adoption = Task { await store.adoptLiveTranscript(draft) }
+        try await until("the queued adoption") { library.pendingWriteCommandCount == 2 }
+        store.editNotes(id: id, text: "Notes typed while adoption waits")
+        #expect(await store.flushNotes())
+        barrier.release()
+        _ = await held.value
+        #expect(await adoption.value == metadataSaves)
+        #expect(store.meeting(id: id)?.notes == "Notes typed while adoption waits")
+
+        let reopened = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
+        if metadataSaves {
+            #expect(await reopened.ensureMeetingLoaded(id: id))
+            #expect(reopened.meeting(id: id)?.notes == "Notes typed while adoption waits")
+            #expect(reopened.meeting(id: id)?.transcript == draft.segments)
+        }
+        else {
+            #expect(
+                try String(contentsOf: store.directory(for: id).appendingPathComponent("notes.md"), encoding: .utf8)
+                    == "Notes typed while adoption waits")
+        }
+    }
+
+    /// Work a command starts independently, such as a refresh task, does not
+    /// inherit its write ownership: it queues behind commands requested before it.
+    @Test func workStartedInsideCommandQueuesBehindEarlierCommands() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = VoiceLibraryStore(loading: .immediate, directory: root)
+        let log = VoiceTestLog()
+        let spawn = VoiceTestGate()
+        let finish = VoiceTestGate()
+        let parent = Task {
+            await store.perform {
+                await spawn.wait()
+                let child = Task { await store.perform { log.entries.append("child") } }
+                await finish.wait()
+                log.entries.append("parent")
+                return child
+            }
+        }
+        try await until("the running command") { await spawn.arrivals == 1 }
+        let later = Task { await store.perform { log.entries.append("later") } }
+        try await until("the later command") { store.pendingWriteCommandCount == 2 }
+        await spawn.release()
+        try await until("the child's queued command") { store.pendingWriteCommandCount == 3 }
+        #expect(log.entries.isEmpty)
+        await finish.release()
+        let child = await parent.value
+        await later.value
+        await child.value
+        #expect(log.entries == ["parent", "later", "child"])
+    }
+
+    /// Publication starts the store's assignment refresh, whose suggestion
+    /// save must queue: a review queued behind the first one still succeeds.
+    @Test func refreshAfterPublicationDoesNotOvertakeQueuedReview() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
+        await store.libraryMonitor?.stop()
+        store.libraryMonitor = nil
+        let person = await store.addPerson(name: "Person A")
+        let library = store.voiceLibrary
+        let samples = examples(3)
+        #expect(library.upsert(samples))
+        await store.flushVoiceAssignmentRefresh()
+        let barrier = CommitBarrier()
+        library.beforeBackgroundCommit = { barrier.enter() }
+        let first = Task { await store.reviewVoiceExamples(.confirm(ids: [samples[0].id], personID: person)) }
+        try await until("the held review commit") { barrier.arrivals == 1 }
+        // The second review waits in the meeting queue behind the first.
+        let requested = VoiceTestFlag()
+        let second = Task {
+            requested.value = true
+            return await store.reviewVoiceExamples(.confirm(ids: [samples[1].id], personID: person))
+        }
+        try await until("the second review") { requested.value }
+        #expect(barrier.arrivals == 1)
+        barrier.release()
+        #expect(await first.value)
+        #expect(await second.value)
+        await store.flushVoiceAssignmentRefresh()
+        #expect(library.errorMessage == nil)
+        #expect(library.pendingWriteCommandCount == 0)
+        let reopened = VoiceLibraryStore(loading: .immediate, directory: root)
+        #expect(reopened.referenceExample(id: samples[0].id)?.review == .confirmed)
+        #expect(reopened.referenceExample(id: samples[1].id)?.review == .confirmed)
+        #expect(reopened.referenceExample(id: samples[2].id)?.suggestedPersonID == person)
+    }
+
+    /// A start that arrives after shutdown begins is refused, and admission
+    /// reopens when the shutdown is abandoned.
+    @Test func startAfterShutdownBeginsIsRefused() async throws {
+        let root = try directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = VoiceLibraryStore(loading: .immediate, directory: root)
+        let sample = examples(1)[0]
+        #expect(library.upsert([sample]))
+        let preparation = preparation(library, extractor: ScriptedExtractor(result: vector))
+        let barrier = CommitBarrier()
+        let held = try await holdCommit(library, example: sample.id, barrier: barrier)
+        let provider = ServiceProvider(kind: .speakerLabeling)
+        let pending = Task { await preparation.start(provider: provider, meetings: [], directory: { _ in root }) }
+        try await until("the queued start") { library.pendingWriteCommandCount == 2 }
+        let shutdown = Task { await preparation.shutdown() }
+        try await until("the shutdown's pause") { library.pendingWriteCommandCount == 3 }
+        #expect(await preparation.start(provider: provider, meetings: [], directory: { _ in root }) == nil)
+        #expect(library.pendingWriteCommandCount == 3)
+        barrier.release()
+        _ = await held.value
+        await shutdown.value
+        #expect(await pending.value != nil)
+        #expect(preparation.pendingRunCount == 0)
+        #expect(library.jobs.count == 1)
+        #expect(library.jobs.first?.state == .paused)
+
+        preparation.reopenAfterShutdown()
+        let jobID = try #require(library.jobs.first?.id)
+        preparation.resume(jobID: jobID, directory: { _ in root })
+        try await until("the resumed job to finish") { library.jobs.first?.state == .completed }
     }
 
     // MARK: Measurement

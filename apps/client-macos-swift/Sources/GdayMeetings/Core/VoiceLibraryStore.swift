@@ -207,13 +207,14 @@ final class VoiceLibraryStore: ObservableObject {
     private var pendingChangedExampleIDs: Set<UUID>?
     /// Set while a canonical or background commit owns the library files.
     private var canonicalCommitInFlight = false
-    /// The command that owns voice writes, as seen from inside it.
-    @TaskLocal private static var activeWriteCommand: UUID?
     /// Completion of the most recently queued command; the next command waits on it.
     private var writeTail: Task<Void, Never>?
     /// Commands queued or running.
     private var queuedWriteCommands = 0
-    private var currentWriteCommand: UUID?
+    /// The task running the current command. Ownership belongs to that task
+    /// only: work it starts, such as a refresh task, is scheduled
+    /// independently and must queue like any other caller.
+    private var currentWriteCommand: Int?
     /// Decoded review vectors by example, with the representation file revision
     /// they were read at. Decisions change metadata only, so a review refresh
     /// after a decision reuses these instead of decoding every file again.
@@ -753,16 +754,15 @@ final class VoiceLibraryStore: ObservableObject {
     /// the command's task. Cancelling the task cancels the command.
     func enqueue<T: Sendable>(_ command: @escaping @MainActor () async -> T) -> Task<T, Never> {
         let previous = writeTail
-        let token = UUID()
         queuedWriteCommands += 1
         let task = Task { @MainActor in
             await previous?.value
-            currentWriteCommand = token
+            currentWriteCommand = Self.currentTaskIdentity
             defer {
                 currentWriteCommand = nil
                 queuedWriteCommands -= 1
             }
-            return await Self.$activeWriteCommand.withValue(token) { await command() }
+            return await command()
         }
         writeTail = Task { _ = await task.value }
         return task
@@ -772,7 +772,12 @@ final class VoiceLibraryStore: ObservableObject {
     var pendingWriteCommandCount: Int { queuedWriteCommands }
 
     private var isInsideWriteCommand: Bool {
-        currentWriteCommand != nil && Self.activeWriteCommand == currentWriteCommand
+        currentWriteCommand != nil && Self.currentTaskIdentity == currentWriteCommand
+    }
+
+    /// Identifies the running task while it is alive; nil outside a task.
+    private static var currentTaskIdentity: Int? {
+        withUnsafeCurrentTask { $0?.hashValue }
     }
 
     /// Synchronous writes run inside a command, or immediately when no command

@@ -530,6 +530,7 @@ final class MeetingStore: ObservableObject {
         }
         catch {
             LocalModelManager.shared.resumeAfterLibraryChange()
+            voicePreparation.reopenAfterShutdown()
             isCopyingLibrary = false
             canSave = writableBeforeFolderChange && !canonicalRecoveryRequired
             if libraryMonitor == nil && canSave { startLibraryMonitoring() }
@@ -546,6 +547,7 @@ final class MeetingStore: ObservableObject {
         folderPreferences.data = previousFolderPreference
         pendingLibraryFolder = nil
         LocalModelManager.shared.resumeAfterLibraryChange()
+        voicePreparation.reopenAfterShutdown()
         canSave = writableBeforeFolderChange && !canonicalRecoveryRequired
         if canSave { startLibraryMonitoring() }
     }
@@ -1609,6 +1611,7 @@ final class MeetingStore: ObservableObject {
         await stopRecording(transcribeAfter: false)
         guard await prepareManagedTasksForQuit() else {
             isPreparingToQuit = false
+            voicePreparation.reopenAfterShutdown()
             errorMessage = managedTaskShutdownError ?? "Couldn’t save task progress before quitting. Try again."
             await recoverUnfinishedManagedTasks()
             return false
@@ -1630,6 +1633,7 @@ final class MeetingStore: ObservableObject {
         if !saved || !notesSaved || !profileNotesSaved {
             canSave = wasWritable && !canonicalRecoveryRequired
             isPreparingToQuit = false
+            voicePreparation.reopenAfterShutdown()
             await recoverUnfinishedManagedTasks()
         }
         return notesSaved && saved && profileNotesSaved

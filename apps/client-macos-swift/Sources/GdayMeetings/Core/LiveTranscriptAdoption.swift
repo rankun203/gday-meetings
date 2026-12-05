@@ -106,6 +106,10 @@ extension MeetingStore {
                 !backgroundJobs.contains(where: { $0.key.kind == .transcription && $0.meetingID == current.id }),
                 var merged = try? RecordingMeetingMerge.merge(baseline: validated, proposed: proposed, disk: current)
             else { return false }
+            // The merge keeps the proposal's notes for its recording caller, whose
+            // proposal is the live editor state. Here the current meeting holds
+            // the newest notes, which may have been saved while adoption waited.
+            merged.notes = current.notes
             // History comes from the validated transcript, which the merge
             // confirmed is still the meeting's transcript.
             if current.transcript == validated.transcript, !current.transcript.isEmpty,
