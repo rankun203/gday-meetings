@@ -131,7 +131,7 @@ Request order: send the LLM request on Enter, with the query, up to about 300 Pe
 
 ### Validation
 
-Full `make lint-macos`, `make test-macos` (1,926 tests in 302 suites, all passing) and `make build-macos` (release) pass. macOS CI is disabled on GitHub at the user's request.
+Full `make lint-macos`, `make test-macos` (1,932 tests in 302 suites after the second fix round, all passing) and `make build-macos` (release) pass. macOS CI is disabled on GitHub at the user's request.
 
 ### Reviews
 
@@ -146,13 +146,15 @@ Codex (gpt-6-astra, high) reviewed both agent batches: "ship after fixes" each. 
 - Orphan retry reusing a stale BM25 pool.
 - Uncancellable SQLite work and backfill blocking search.
 
-The follow-up review ("ship after fixes") found six remaining edge cases, fixed in the next batch:
+The follow-up review ("ship after fixes") found six remaining edge cases, fixed in the next batch (identifier tokenizer version 3 with private-use encoding for `+ # . @`, one read transaction around the lookup, a pruning retry, a BM25 rerun after orphan removal, a draining registry for cancelled embeddings, weak session ownership with explicit `cancel()`):
 - Cancelled embeddings escaping the unload drain.
 - BM25 not rerun after orphan removal when the result page is full.
 - The kept term of a pruned query matching only excluded meetings.
 - Identifier boundary and encoding collisions (`.NET-based`, `a+b@…`), and identifiers lost at the term cap.
 - The single-space no-join lookup racing a concurrent second space.
 - Session teardown not cancelling work that retains the session.
+
+The third review confirmed five of six fixed and found two new issues, now being fixed: a queued query embedding waits for one specific draining task instead of any free capacity, and hyphenated email addresses split into an ordinary word plus a protected tail.
 
 
 - Private queries, transcripts, judgments and per-query results stay in ignored `tmp/` or `experiments/*/private/`. Committed fixtures use synthetic or public data only.

@@ -658,31 +658,39 @@ struct QueryEmbeddingCache: SemanticEmbedding {
         private var order: [String] = []
         private var flights: [String: Flight] = [:]
         private var flightOrder: [String] = []
+        /// Cancelled embeddings that may still be running. They count toward the bound and
+        /// `close()` waits for them, so no inference outlives unload.
+        private var draining: [(id: UUID, task: Task<[Double], Error>)] = []
         private var closed = false
 
         func vector(_ text: String, make: @escaping @Sendable () async throws -> [Double]) async throws -> [Double] {
-            guard !closed else { throw CancellationError() }
-            if let vector = vectors[text] { return vector }
-            try Task.checkCancellation()
-            let flight: Flight
-            if var existing = flights[text] {
-                existing.consumers += 1
-                flight = existing
-            }
-            else {
-                // Only the newest queries stay in flight; an older one belongs to a superseded search.
-                if flightOrder.count >= QueryEmbeddingCache.maximumInFlight {
-                    let oldest = flightOrder.removeFirst()
-                    flights.removeValue(forKey: oldest)?.task.cancel()
+            var flight: Flight
+            while true {
+                guard !closed else { throw CancellationError() }
+                if let vector = vectors[text] { return vector }
+                try Task.checkCancellation()
+                if var existing = flights[text] {
+                    existing.consumers += 1
+                    flight = existing
+                    break
                 }
-                flight = Flight(id: UUID(), task: Task { try await make() }, consumers: 1)
-                flightOrder.append(text)
+                guard flights.count + draining.count >= QueryEmbeddingCache.maximumInFlight else {
+                    flight = Flight(id: UUID(), task: Task { try await make() }, consumers: 1)
+                    flightOrder.append(text)
+                    break
+                }
+                // Only the newest queries stay in flight; an older one belongs to a superseded search.
+                if draining.isEmpty, let oldest = flightOrder.first { cancelFlight(oldest) }
+                let (id, task) = draining[0]
+                _ = try? await task.value
+                draining.removeAll { $0.id == id }
             }
             flights[text] = flight
             let id = flight.id
+            let task = flight.task
             do {
                 let vector = try await withTaskCancellationHandler {
-                    try await flight.task.value
+                    try await task.value
                 } onCancel: {
                     Task { await self.release(text, id: id) }
                 }
@@ -695,6 +703,12 @@ struct QueryEmbeddingCache: SemanticEmbedding {
                 throw error
             }
         }
+        private func cancelFlight(_ text: String) {
+            guard let flight = flights.removeValue(forKey: text) else { return }
+            flightOrder.removeAll { $0 == text }
+            flight.task.cancel()
+            draining.append((flight.id, flight.task))
+        }
         /// The last consumer to cancel cancels the shared embedding.
         private func release(_ text: String, id: UUID) {
             guard var flight = flights[text], flight.id == id else { return }
@@ -703,11 +717,10 @@ struct QueryEmbeddingCache: SemanticEmbedding {
                 flights[text] = flight
                 return
             }
-            flights.removeValue(forKey: text)
-            flightOrder.removeAll { $0 == text }
-            flight.task.cancel()
+            cancelFlight(text)
         }
         private func finish(_ text: String, id: UUID, vector: [Double]?) {
+            draining.removeAll { $0.id == id }
             guard flights[text]?.id == id else { return }
             flights.removeValue(forKey: text)
             flightOrder.removeAll { $0 == text }
@@ -716,19 +729,20 @@ struct QueryEmbeddingCache: SemanticEmbedding {
             order.append(text)
             if order.count > QueryEmbeddingCache.storedVectors { vectors.removeValue(forKey: order.removeFirst()) }
         }
-        /// Closes admission, then cancels and drains in-flight work so none reaches the encoder after unload.
+        /// Closes admission, then cancels and drains all work so none reaches the encoder after unload.
         func close() async {
             closed = true
-            let pending = flights.values.map(\.task)
-            flights = [:]
-            flightOrder = []
+            for text in Array(flights.keys) { cancelFlight(text) }
             vectors = [:]
             order = []
-            for task in pending { task.cancel() }
-            for task in pending { _ = try? await task.value }
+            while let next = draining.first {
+                _ = try? await next.task.value
+                draining.removeAll { $0.id == next.id }
+            }
         }
         func open() { closed = false }
-        var inFlight: Int { flights.count }
+        /// Embeddings still running, including cancelled ones that have not finished.
+        var outstanding: Int { flights.count + draining.count }
     }
     let base: any SemanticEmbedding
     private let vectors = Vectors()
@@ -751,8 +765,8 @@ struct QueryEmbeddingCache: SemanticEmbedding {
         await vectors.close()
         await base.unload()
     }
-    /// Shared embeddings still running; for tests.
-    var inFlight: Int { get async { await vectors.inFlight } }
+    /// Embeddings still running, including cancelled ones; for tests.
+    var outstanding: Int { get async { await vectors.outstanding } }
 }
 
 /// Provider callbacks cross onto the main actor; a delayed callback cannot rewind a later one.

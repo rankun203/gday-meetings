@@ -82,18 +82,21 @@ actor SemanticTermIndex {
     /// match outside the space is subtracted. Terms that FTS5 splits further (such as "don't")
     /// have no vocabulary row and are kept.
     private func discriminating(_ terms: [String], space: String, floor: Int) throws -> (
-        terms: [String], common: Int
+        terms: [String], matching: [String], common: Int
     ) {
         var kept: [String] = []
+        var matching: [String] = []
         var common: [(term: String, documents: Int)] = []
         var sizes: (space: Int, outside: Int)?
         for term in terms {
-            guard term.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) }) else {
+            guard SearchTermTokenizer.isSingleToken(term) else {
                 kept.append(term)
+                matching.append(term)
                 continue
             }
             let documents = try count("SELECT doc FROM temp.provider_semantic_terms_vocab WHERE term=?", [term])
             if documents == 0 { continue }
+            matching.append(term)
             if documents > floor {
                 let current = try sizes ?? spaceSizes(space)
                 sizes = current
@@ -109,7 +112,7 @@ actor SemanticTermIndex {
             kept.append(rarest.term)
             common.removeAll { $0.term == rarest.term }
         }
-        return (kept, common.count)
+        return (kept, matching, common.count)
     }
 
     private func spaceSizes(_ space: String) throws -> (space: Int, outside: Int) {
@@ -125,20 +128,39 @@ actor SemanticTermIndex {
         let started = ContinuousClock.now
         let terms = tokenizer.queryTerms(query)
         try Task.checkCancellation()
-        let selected = try discriminating(terms, space: space, floor: commonTermFloor)
-        guard let expression = SearchTermTokenizer.matchExpression(selected.terms), limit > 0 else {
-            return .init(
-                keys: [], terms: terms.count, commonTerms: selected.common,
-                milliseconds: SearchLog.milliseconds(since: started))
+        guard !terms.isEmpty, limit > 0 else {
+            return .init(keys: [], terms: terms.count, milliseconds: SearchLog.milliseconds(since: started))
         }
-        // With one model space every term row belongs to it, and skipping the join halves the
-        // cost of a common term. Tag exclusion then uses a key set computed once. Each space
-        // with windows has a state row, written before its first window.
-        let otherSpace = try count("SELECT count(*) FROM provider_semantic_state WHERE space<>?", [space])
+        // One read snapshot: frequencies, the space check and the lookup see the same rows, so a
+        // second model space written meanwhile cannot slip into an unjoined lookup.
+        try connection.execute("BEGIN")
+        defer { try? connection.execute("COMMIT") }
+        let selected = try discriminating(terms, space: space, floor: commonTermFloor)
+        // Each space with windows has a state row, written before its first window.
+        let singleSpace = try count("SELECT count(*) FROM provider_semantic_state WHERE space<>?", [space]) == 0
         let tags = excludingTagIDs.map(\.uuidString).sorted()
+        var keys = try lookup(selected.terms, space: space, tags: tags, singleSpace: singleSpace, limit: limit)
+        var common = selected.common
+        // Frequencies count every window in the space, excluded meetings included. If the kept
+        // terms match only excluded windows, rank with every matching term instead.
+        if keys.isEmpty, common > 0 {
+            keys = try lookup(selected.matching, space: space, tags: tags, singleSpace: singleSpace, limit: limit)
+            common = 0
+        }
+        try Task.checkCancellation()
+        return .init(
+            keys: keys, terms: terms.count, commonTerms: common, milliseconds: SearchLog.milliseconds(since: started))
+    }
+
+    private func lookup(_ terms: [String], space: String, tags: [String], singleSpace: Bool, limit: Int) throws
+        -> [Int64]
+    {
+        guard let expression = SearchTermTokenizer.matchExpression(terms) else { return [] }
+        // With one model space every term row belongs to it, and skipping the join halves the
+        // cost of a common term. Tag exclusion then uses a key set computed once.
         let tagList = tags.indices.map { "?\($0 + 4)" }.joined(separator: ",")
         let sql: String
-        if otherSpace == 0 {
+        if singleSpace {
             sql =
                 "SELECT rowid FROM provider_semantic_terms_windows WHERE provider_semantic_terms_windows MATCH ?1"
                 + (tags.isEmpty
@@ -163,14 +185,10 @@ actor SemanticTermIndex {
         var keys: [Int64] = []
         while true {
             let step = sqlite3_step(statement)
-            if step == SQLITE_DONE { break }
+            if step == SQLITE_DONE { return keys }
             guard step == SQLITE_ROW else { throw failure() }
             keys.append(sqlite3_column_int64(statement, 0))
         }
-        try Task.checkCancellation()
-        return .init(
-            keys: keys, terms: terms.count, commonTerms: selected.common,
-            milliseconds: SearchLog.milliseconds(since: started))
     }
 }
 

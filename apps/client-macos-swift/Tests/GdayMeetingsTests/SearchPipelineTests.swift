@@ -244,7 +244,7 @@ extension SearchPipelineTests {
         second.cancel()
         try await waitUntil { await base.cancelled == ["budget"] }
         await #expect(throws: CancellationError.self) { _ = try await second.value }
-        #expect(await cache.inFlight == 0)
+        #expect(await cache.outstanding == 0)
     }
 
     @Test func unloadCancelsAndDrainsEmbeddingsBeforeReleasingTheEncoder() async throws {
@@ -271,7 +271,7 @@ extension SearchPipelineTests {
             try await waitUntil { await base.started.contains(query) }
         }
         try await waitUntil { await base.cancelled == ["query 0"] }
-        #expect(await cache.inFlight == QueryEmbeddingCache.maximumInFlight)
+        #expect(await cache.outstanding == QueryEmbeddingCache.maximumInFlight)
         await #expect(throws: CancellationError.self) { _ = try await tasks[0].value }
         await cache.unload()
     }
@@ -305,5 +305,113 @@ extension SearchPipelineTests {
         for _ in 0..<50 { await Task.yield() }
         #expect(await recorder.preparedQueries == ["second topic"])
         #expect(await recorder.requests.map(\.query) == ["second topic"])
+    }
+}
+
+/// Inference that ignores cancellation until released, like a suspended Core ML call.
+private actor UninterruptibleEmbedding: SemanticEmbedding {
+    nonisolated let modelID: SemanticModelID = .granite97M
+    let gate = PipelineGate()
+    private(set) var events: [String] = []
+    func prepare() {}
+    func unload() { events.append("unload") }
+    func passageParts(_ text: String) -> [String] { [text] }
+    func embed(_ text: String, isQuery: Bool) async throws -> [Double] {
+        events.append("start " + text)
+        await gate.wait()
+        events.append("finish " + text)
+        return [1]
+    }
+    var started: Int { events.filter { $0.hasPrefix("start") }.count }
+}
+
+private actor NamesGate {
+    let gate = PipelineGate()
+    func resolve(_ query: String, people: [PeopleNameRecord]) async -> PeopleNameResolution {
+        await gate.wait()
+        return PeopleNameIndex(people: people).resolve(query)
+    }
+}
+
+extension SearchPipelineTests {
+    @Test func unloadWaitsForCancelledInferenceToFinish() async throws {
+        let base = UninterruptibleEmbedding()
+        let cache = QueryEmbeddingCache(base: base)
+        let consumer = Task { try await cache.embed("budget", isQuery: true) }
+        try await waitUntil { await base.started == 1 }
+        consumer.cancel()
+        let unload = Task { await cache.unload() }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await base.events == ["start budget"])
+        #expect(await cache.outstanding == 1)
+        await base.gate.release()
+        await unload.value
+        #expect(await base.events == ["start budget", "finish budget", "unload"])
+        #expect(await cache.outstanding == 0)
+    }
+
+    @Test func cancelledInferenceCountsTowardTheBound() async throws {
+        let base = UninterruptibleEmbedding()
+        let cache = QueryEmbeddingCache(base: base)
+        var consumers: [Task<[Double], Error>] = []
+        for index in 0..<QueryEmbeddingCache.maximumInFlight {
+            consumers.append(Task { try await cache.embed("query \(index)", isQuery: true) })
+            try await waitUntil { await base.started == index + 1 }
+        }
+        for consumer in consumers { consumer.cancel() }
+        let next = Task { try await cache.embed("next", isQuery: true) }
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await base.started == QueryEmbeddingCache.maximumInFlight)
+        #expect(await cache.outstanding == QueryEmbeddingCache.maximumInFlight)
+        await base.gate.release()
+        #expect(try await next.value == [1])
+        #expect(await base.events.contains("start next"))
+        await cache.unload()
+    }
+
+    @Test func releasingTheSessionDuringNameResolutionStopsAllWork() async throws {
+        let recorder = PipelineRecorder()
+        let names = NamesGate()
+        let providers = PipelineGate()
+        var owner: LibrarySearchSession? = LibrarySearchSession(resolvePeople: { await names.resolve($0, people: $1) })
+        weak let released = owner
+        owner?.updatePeople([.init(id: UUID(), name: "Zora Vale")])
+        let provider = PipelineProvider(recorder: recorder, excerpt: "stale")
+        owner?.submit("Zora Vale budget", mode: .semantic) {
+            await providers.wait()
+            return [provider]
+        }
+        try await waitUntil { await names.gate.entered == 1 }
+        try await waitUntil { await providers.entered == 1 }
+        owner = nil
+        #expect(released == nil)
+        await names.gate.release()
+        await providers.release()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await recorder.preparedQueries.isEmpty)
+        #expect(await recorder.requests.isEmpty)
+    }
+
+    @Test func cancellingTheSessionStopsResolutionPreparationAndSearch() async throws {
+        let recorder = PipelineRecorder()
+        let names = NamesGate()
+        let providers = PipelineGate()
+        let session = LibrarySearchSession(resolvePeople: { await names.resolve($0, people: $1) })
+        session.updatePeople([.init(id: UUID(), name: "Zora Vale")])
+        let provider = PipelineProvider(recorder: recorder, excerpt: "stale")
+        session.submit("Zora Vale budget", mode: .semantic) {
+            await providers.wait()
+            return [provider]
+        }
+        try await waitUntil { await names.gate.entered == 1 }
+        try await waitUntil { await providers.entered == 1 }
+        session.cancel()
+        #expect(!session.isLoading)
+        await names.gate.release()
+        await providers.release()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(await recorder.preparedQueries.isEmpty)
+        #expect(await recorder.requests.isEmpty)
+        #expect(session.completion == nil)
     }
 }

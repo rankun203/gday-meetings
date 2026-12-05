@@ -6,7 +6,7 @@ import NaturalLanguage
 /// segmentation happens here. Changing the output requires a new `version`.
 final class SearchTermTokenizer {
     /// Stored with the term table; a change drops the table and backfills it.
-    static let version = 2
+    static let version = 3
     static let passageLimit = 4096
     static let queryLimit = 64
 
@@ -19,7 +19,7 @@ final class SearchTermTokenizer {
 
     /// Word tokens plus overlapping two-character pairs for each Han run. The word
     /// tokenizer can split a Chinese name differently in a passage and a query; the
-    /// pairs still match. Order follows the text, duplicates are kept (term frequency).
+    /// pairs still match. Duplicates are kept (term frequency).
     func terms(_ text: String, limit: Int = SearchTermTokenizer.passageLimit) -> [String] {
         terms(text, limit: limit, isQuery: false)
     }
@@ -36,7 +36,8 @@ final class SearchTermTokenizer {
                 normalized.replaceSubrange(identifier.range, with: " ")
             }
         }
-        var terms: [String] = []
+        // Protected terms come first so a long passage reaching the cap keeps its identifiers.
+        var terms = Array(identifiers.map(\.form).prefix(limit))
         // Han text is segmented apart from Latin text: inside mixed-language text the word
         // tokenizer can skip a Han run entirely. Punctuation and spaces stay with the current
         // segment, so a Chinese sentence is one tokenizer call.
@@ -78,7 +79,6 @@ final class SearchTermTokenizer {
         }
         flush()
         endRun()
-        terms.append(contentsOf: identifiers.map(\.form).prefix(max(0, limit - terms.count)))
         terms.append(contentsOf: pairs.prefix(max(0, limit - terms.count)))
         return terms
     }
@@ -90,13 +90,17 @@ final class SearchTermTokenizer {
             .prefix(Self.queryLimit).map { $0 }
     }
 
-    private static let identifierMarks: [Character: String] = [
-        "+": "plus", "#": "sharp", ".": "dot", "@": "at", "-": "dash", "_": "underscore",
+    /// Each mark maps to its own private-use character. unicode61 keeps private-use characters
+    /// inside a token, input text never contains them (`normalize` removes them), and the map is
+    /// one-to-one, so a protected term equals no ordinary word and no other identifier.
+    private static let identifierMarks: [Character: Character] = [
+        "+": "\u{E001}", "#": "\u{E002}", ".": "\u{E003}", "@": "\u{E004}",
     ]
 
     /// Code names, versions and addresses (C++, C#, .NET, 2.26.4, name@example.com) lose their
-    /// identity when FTS5 splits punctuation. Each gets one protected term with the marks
-    /// spelled out ("cplusplus", "2dot26dot4"), which the whitespace tokenizer keeps whole.
+    /// identity when FTS5 splits punctuation. Each gets one protected term that the whitespace
+    /// tokenizer keeps whole. An identifier is a run of ASCII letters, digits and the marks
+    /// above; hyphens, underscores and other characters end it, so ".NET-based" yields ".NET".
     static func identifiers(_ text: String) -> [(range: Range<String.Index>, form: String)] {
         func isPart(_ character: Character) -> Bool {
             (character.isASCII && (character.isLetter || character.isNumber)) || identifierMarks[character] != nil
@@ -126,14 +130,20 @@ final class SearchTermTokenizer {
             }
             let candidate = text[lower..<upper]
             if candidate.contains(where: { $0.isLetter || $0.isNumber }),
-                candidate.contains(where: { "+#.@".contains($0) })
+                candidate.contains(where: { identifierMarks[$0] != nil })
             {
-                let form = candidate.map { identifierMarks[$0] ?? String($0) }.joined()
-                found.append((lower..<upper, form))
+                found.append((lower..<upper, String(candidate.map { identifierMarks[$0] ?? $0 })))
             }
             index = end
         }
         return found
+    }
+
+    /// True when FTS5 stores the term as one token, so its vocabulary row gives its frequency.
+    static func isSingleToken(_ term: String) -> Bool {
+        term.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || $0.properties.generalCategory == .privateUse
+        }
     }
 
     /// FTS5 MATCH expression: any term may match; quoting keeps terms literal.
@@ -144,8 +154,14 @@ final class SearchTermTokenizer {
 
     /// NFKC folds compatibility forms (full-width letters, ligatures); the folding options
     /// remove case, diacritics and remaining width differences.
+    /// Private-use characters are removed: protected identifier terms use them.
     static func normalize(_ text: String) -> String {
-        text.precomposedStringWithCompatibilityMapping.folding(
+        var scalars = String.UnicodeScalarView()
+        scalars.append(
+            contentsOf: text.precomposedStringWithCompatibilityMapping.unicodeScalars.filter {
+                $0.properties.generalCategory != .privateUse
+            })
+        return String(scalars).folding(
             options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
     }
 

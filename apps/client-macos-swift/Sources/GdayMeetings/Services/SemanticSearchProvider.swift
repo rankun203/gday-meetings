@@ -180,12 +180,11 @@ struct SemanticSearchProvider: SearchIndexProvider {
                         outcome = try await index.searchWithTrace(
                             vector: vector, model: configuration.selectedModel, request: request,
                             boost: configuration.boost, lexical: try? lexical.get().keys)
-                        // Removing orphaned meetings can leave the lexical top 200 short of
-                        // survivors; rerun BM25 so it ranks the remaining windows. Each pass
-                        // removes at least one meeting, so the loop ends.
-                        guard case .success = lexical, let count = outcome.trace.removedMeetings,
-                            outcome.results.count < max(0, min(request.limit, 100))
-                        else { break }
+                        // Removing orphaned meetings changes the candidate pool: the lexical top
+                        // 200 may have held their windows, so a surviving exact match ranked
+                        // below them still lacks lexical evidence, even on a full page. Rerun
+                        // BM25 and search again; each pass removes at least one meeting.
+                        guard case .success = lexical, let count = outcome.trace.removedMeetings else { break }
                         removed += count
                         lexical = await lookup()
                     }

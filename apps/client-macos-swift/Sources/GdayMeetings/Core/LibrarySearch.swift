@@ -187,7 +187,21 @@ final class LibrarySearchSession: ObservableObject {
         providerPreparation = nil
         speculation = nil
     }
-    isolated deinit { cancelPreparation() }
+    /// Stops all session-owned work: name resolution, preparation, speculation and search.
+    /// Tasks hold the session weakly, so releasing the view also reaches `deinit`.
+    func cancel() {
+        cancelPreparation()
+        nameTask?.cancel()
+        nameTask = nil
+        task?.cancel()
+        task = nil
+        if isLoading { isLoading = false }
+    }
+    isolated deinit {
+        cancelPreparation()
+        nameTask?.cancel()
+        task?.cancel()
+    }
     private func startSubmission() {
         if preparingProviders, error == nil {
             record(
@@ -235,7 +249,8 @@ final class LibrarySearchSession: ObservableObject {
     func updatePeople(_ records: [PeopleNameRecord], refreshSearch: Bool = true) {
         guard people != records else { return }
         people = records
-        Task { await peopleResolver.update(records) }
+        let resolver = peopleResolver
+        Task { await resolver.update(records) }
         if refreshSearch && !query.isEmpty {
             searchStarted = .now
             task?.cancel()
@@ -278,15 +293,16 @@ final class LibrarySearchSession: ObservableObject {
         let people = people
         let resolver = resolveNames
         let request = nameRequest
-        nameTask = Task {
+        nameTask = Task { [weak self] in
             let resolution: PeopleNameResolution
+            var failure: String?
             do { resolution = try await resolver(query, people) }
             catch {
-                guard !Task.isCancelled, current == generation else { return }
-                peopleError = "Couldn’t match People names. \(error.localizedDescription)"
+                failure = "Couldn’t match People names. \(error.localizedDescription)"
                 resolution = .empty(query)
             }
-            guard !Task.isCancelled, current == generation else { return }
+            guard let self, !Task.isCancelled, current == generation else { return }
+            if let failure { peopleError = failure }
             guard request == nameRequest else { return }
             completedNameRequest = request
             resolvedPeople = people
@@ -322,12 +338,30 @@ final class LibrarySearchSession: ObservableObject {
             load()
         }
     }
-    func waitForPeopleResolution() async {
+    private enum NameWait {
+        case done
+        case pending(Task<Void, Never>?)
+    }
+    private func nameWait() -> NameWait {
+        completedNameRequest == nameRequest ? .done : .pending(nameTask)
+    }
+    /// Waits for the latest name resolution, holding the session only between waits.
+    /// Returns false when the session was released.
+    private static func waitForNames(of session: @escaping () -> LibrarySearchSession?) async -> Bool {
         while !Task.isCancelled {
-            let request = nameRequest
-            await nameTask?.value
-            if request == nameRequest, completedNameRequest == request { return }
+            guard let state = session()?.nameWait() else { return false }
+            guard case .pending(let task) = state else { return true }
+            if let task {
+                await task.value
+            }
+            else {
+                await Task.yield()
+            }
         }
+        return false
+    }
+    func waitForPeopleResolution() async {
+        _ = await Self.waitForNames { [weak self] in self }
     }
     func finishPeopleOnly() {
         preparingProviders = false
@@ -380,7 +414,7 @@ final class LibrarySearchSession: ObservableObject {
         speculation = Task { [weak self] in
             guard let ready = try? await providers.value else { return }
             for provider in ready {
-                guard !Task.isCancelled, let self, submission == self.submissionID else { return }
+                guard !Task.isCancelled, self?.submissionID == submission else { return }
                 await provider.prepareQuery(query)
             }
         }
@@ -390,9 +424,8 @@ final class LibrarySearchSession: ObservableObject {
             do { ready = .success(try await providers.value) }
             catch { ready = .failure(error) }
             let preparedMS = SearchLog.milliseconds(since: started)
+            guard await Self.waitForNames(of: { self }) else { return }
             guard let self, !Task.isCancelled, submission == submissionID else { return }
-            await waitForPeopleResolution()
-            guard !Task.isCancelled, submission == submissionID else { return }
             switch ready {
             case .success(let ready):
                 record(
@@ -521,10 +554,10 @@ final class LibrarySearchSession: ObservableObject {
         isLoading = true
         error = nil
         providerFailures = [:]
-        task = Task {
+        task = Task { [weak self] in
             do {
                 for try await progress in coordinator.search(request) {
-                    guard !Task.isCancelled, generation == self.generation else { return }
+                    guard let self, !Task.isCancelled, generation == self.generation else { return }
                     rankedResults = progress.results
                     providerFailures = progress.failures
                     total = progress.results.count
@@ -539,7 +572,7 @@ final class LibrarySearchSession: ObservableObject {
                 }
             }
             catch {
-                guard !Task.isCancelled, generation == self.generation else { return }
+                guard let self, !Task.isCancelled, generation == self.generation else { return }
                 self.error = error.localizedDescription
                 isLoading = false
             }
@@ -558,7 +591,9 @@ final class LibrarySearchSession: ObservableObject {
         let query = contentQuery
         let cursor = results.last?.id ?? 0
         let excludingTagIDs = excludingTagIDs
-        task = Task {
+        let loadPage = loadPage
+        let submissionID = submissionID
+        task = Task { [weak self] in
             do {
                 let page: LibrarySearchPage
                 if let loadPage {
@@ -569,7 +604,7 @@ final class LibrarySearchSession: ObservableObject {
                         query: query, after: cursor, excludingTagIDs: excludingTagIDs,
                         requestID: generation, submissionID: submissionID)
                 }
-                guard !Task.isCancelled, generation == self.generation else { return }
+                guard let self, !Task.isCancelled, generation == self.generation else { return }
                 results += page.results
                 total = page.total
                 exhausted = page.results.count < 50
@@ -578,7 +613,7 @@ final class LibrarySearchSession: ObservableObject {
                 if cursor == 0 { complete(matches: page.total) }
             }
             catch {
-                guard !Task.isCancelled, generation == self.generation else { return }
+                guard let self, !Task.isCancelled, generation == self.generation else { return }
                 self.error = "Couldn’t search the library. \(error.localizedDescription)"
                 isLoading = false
             }

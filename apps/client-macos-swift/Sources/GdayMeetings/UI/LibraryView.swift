@@ -502,7 +502,10 @@ struct LibraryView: View {
                 sidebarNavigation.reveal()
             }
         }
-        .onDisappear { sidebarControl?.disconnect() }
+        .onDisappear {
+            sidebarControl?.disconnect()
+            searchSession.cancel()
+        }
         .onChange(of: search) { _, query in
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 let provider = store.selectedSearchProvider

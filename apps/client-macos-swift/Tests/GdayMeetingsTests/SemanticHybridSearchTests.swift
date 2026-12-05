@@ -130,18 +130,30 @@ struct SemanticHybridSearchTests {
         #expect(SearchTermTokenizer.matchExpression(["a\"b", "c"]) == "\"a\"\"b\" OR \"c\"")
     }
 
+    private func protected(_ identifier: String) -> String {
+        SearchTermTokenizer.identifiers(SearchTermTokenizer.normalize(identifier)).first?.form ?? ""
+    }
+
     @Test func identifiersKeepTheirPunctuation() {
         let tokenizer = SearchTermTokenizer()
-        let passage = tokenizer.terms("We use C++ and C# on .NET 8, usearch 2.26.4, and dana@example.com.")
-        #expect(passage.contains("cplusplus") && passage.contains("csharp") && passage.contains("dotnet"))
-        #expect(passage.contains("2dot26dot4") && passage.contains("danaatexampledotcom"))
+        let passage = tokenizer.terms("We use C++ and C# on .NET-based tools, usearch 2.26.4, and dana@example.com.")
+        for identifier in ["c++", "c#", ".net", "2.26.4", "dana@example.com"] {
+            #expect(passage.contains(protected(identifier)), "\(identifier)")
+        }
         // Passages keep the split words too, so a query for the bare word still finds them.
-        #expect(passage.contains("c") && passage.contains("net"))
-        #expect(tokenizer.queryTerms("C++") == ["cplusplus"])
-        #expect(tokenizer.queryTerms(".NET 8") == ["8", "dotnet"])
+        #expect(passage.contains("c") && passage.contains("net") && passage.contains("based"))
+        #expect(tokenizer.queryTerms("C++") == [protected("c++")])
+        #expect(tokenizer.queryTerms(".NET 8") == [protected(".net"), "8"])
+        // The encoding is one-to-one and never equals an ordinary word.
+        #expect(protected("a+b@example.com") != protected("aplusb@example.com"))
+        #expect(!protected("c++").contains("plus") && protected("c++") != "c")
+        #expect(tokenizer.terms("\u{E001}c").contains("c"))
         // Sentence punctuation is not part of an identifier.
         #expect(tokenizer.queryTerms("Done.") == ["done"])
         #expect(tokenizer.queryTerms("c, then") == ["c", "then"])
+        // Identifiers survive the term cap in a long passage.
+        let long = tokenizer.terms("Notes on C++ " + String(repeating: "word ", count: 10_000))
+        #expect(long.count == SearchTermTokenizer.passageLimit && long.contains(protected("c++")))
     }
 
     @Test func exactIdentifierQueriesMatchOnlyThatIdentifier() async throws {
@@ -151,15 +163,18 @@ struct SemanticHybridSearchTests {
             "The parser moved to C++ last week", "The client is written in C# now", "Grade C for the draft",
             "We target .NET for the service", "The net result was positive", "Upgrade usearch to 2.26.4 today",
             "Release 2.26.5 adds paging", "Version 26 of the plan", "Send notes to dana@example.com",
-            "Dana sent the example", "Programming in C is simple",
+            "Dana sent the example", "Programming in C is simple", "We moved to .NET-based tooling",
+            "Write to a+b@example.com", "Write to aplusb@example.com",
         ]
         try await fixture.add("Synthetic engineering", passages)
         for (query, expected) in [
-            ("C++", "The parser moved to C++ last week"), ("C#", "The client is written in C# now"),
-            (".NET", "We target .NET for the service"), ("2.26.4", "Upgrade usearch to 2.26.4 today"),
-            ("dana@example.com", "Send notes to dana@example.com"),
+            ("C++", ["The parser moved to C++ last week"]), ("C#", ["The client is written in C# now"]),
+            (".NET", ["We target .NET for the service", "We moved to .NET-based tooling"]),
+            ("2.26.4", ["Upgrade usearch to 2.26.4 today"]),
+            ("dana@example.com", ["Send notes to dana@example.com"]),
+            ("a+b@example.com", ["Write to a+b@example.com"]), ("aplusb@example.com", ["Write to aplusb@example.com"]),
         ] {
-            #expect(try fixture.texts(try await fixture.lexical(query)) == [expected], "\(query)")
+            #expect(Set(try fixture.texts(try await fixture.lexical(query))) == Set(expected), "\(query)")
         }
         // A bare word still finds the identifiers that contain it.
         let bare = Set(try fixture.texts(try await fixture.lexical("c")))
@@ -190,15 +205,47 @@ struct SemanticHybridSearchTests {
         defer { fixture.remove() }
         // 200 short matches fill the lexical top 200 ahead of the longer surviving passage.
         let removed = try await fixture.add("Synthetic removed", (0..<200).map { "Kestrel \($0)" })
-        let kept = try await fixture.add("Synthetic kept", ["the Kestrel survivor passage with more words"])
+        // The surviving meeting alone fills the result page, so the rerun must not depend on a short page.
+        let kept = try await fixture.add(
+            "Synthetic kept", (0..<120).map { "Status update \($0)" } + ["the Kestrel survivor passage with more words"]
+        )
         try FileManager.default.removeItem(at: MeetingFolderLocation.resolve(id: removed.id, directory: fixture.root))
         let results = try await fixture.search("Kestrel", limit: 100)
-        #expect(Set(results.map(\.meetingID)) == [kept.id])
+        #expect(results.count == 100 && Set(results.map(\.meetingID)) == [kept.id])
+        #expect(results.first?.excerpt == "the Kestrel survivor passage with more words")
         let trace = try await fixture.lastTrace()
         #expect(trace.removedMeetings == 1)
         let survivor = try #require(results.first { $0.excerpt.contains("survivor") })
         let candidate = try #require(trace.rounds.last?.candidates.first { $0.resultID == survivor.id })
         #expect(candidate.lexicalRank == 1)
+    }
+
+    @Test func prunedQueryFallsBackWhenKeptTermsMatchOnlyExcludedMeetings() async throws {
+        let fixture = try HybridFixture()
+        defer { fixture.remove() }
+        let tag = UUID()
+        try await fixture.add("Synthetic hidden", ["Alpha beta"], tags: [tag])
+        try await fixture.add("Synthetic shown", ["Alpha one", "Alpha two", "Alpha three"])
+        // "alpha" is in 4 of 6 windows (common with the floor lowered); "beta" is only in the
+        // excluded meeting, so the pruned lookup finds nothing and every matching term is used.
+        let ranking = try await fixture.index.terms.search(
+            query: "alpha beta", space: SemanticModelID.granite97M.space, excludingTagIDs: [tag], commonTermFloor: 0)
+        #expect(ranking.commonTerms == 0)
+        #expect(Set(try fixture.texts(ranking.keys)) == ["Alpha one", "Alpha two", "Alpha three"])
+    }
+
+    @Test func lookupStaysInTheRequestedModelSpace() async throws {
+        let fixture = try HybridFixture()
+        defer { fixture.remove() }
+        try await fixture.add("Synthetic current", ["Kestrel current passage"])
+        // A window from another model space with a matching term row.
+        let connection = try IndexDatabase.open(at: fixture.root.appendingPathComponent("index.db"))
+        try connection.execute(
+            "INSERT INTO provider_semantic_state(space,epoch,dimensions) VALUES('other-space','\(UUID().uuidString)',8); INSERT INTO provider_semantic_windows(key,space,meeting,identity,metadata,fp32,int8) VALUES(9000,'other-space','\(UUID().uuidString)','x',x'7B7D',x'',x''); INSERT INTO provider_semantic_terms_windows(rowid,terms) VALUES(9000,'kestrel')"
+        )
+        let keys = try await fixture.lexical("kestrel")
+        #expect(keys.count == 1 && !keys.contains(9000))
+        #expect(try fixture.texts(keys) == ["Kestrel current passage"])
     }
 
     @Test func termRowsFollowReplaceDeleteAndReset() async throws {
