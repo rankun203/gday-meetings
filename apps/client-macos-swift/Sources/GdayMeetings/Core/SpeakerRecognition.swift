@@ -305,19 +305,22 @@ extension MeetingStore {
     func retrySpeakerReference(
         meetingID: UUID, speakerID: UUID, personID: UUID, expectedDecision: VoiceSpeakerDecision
     ) async -> Bool {
-        guard recordingID == nil, !isStartingRecording, !isFinalizingRecording, libraryWritable,
-            voicePreparation.referenceTokens[speakerID] == nil,
-            voiceLibrary.referenceDecision(meetingID: meetingID, speakerID: speakerID, personID: personID)
-                == expectedDecision,
-            await flushCanonicalWrites(),
-            recordingID == nil, !isStartingRecording, !isFinalizingRecording, libraryWritable,
-            voicePreparation.referenceTokens[speakerID] == nil,
-            voiceLibrary.referenceDecision(meetingID: meetingID, speakerID: speakerID, personID: personID)
-                == expectedDecision,
-            let meeting = meeting(id: meetingID),
-            meeting.speakers.contains(where: { $0.id == speakerID && $0.personID == personID }),
-            voiceLibrary.restartReferenceSelection(meetingID: meetingID, speakerID: speakerID, personID: personID)
-        else { return false }
+        @MainActor func current() -> Bool {
+            recordingID == nil && !isStartingRecording && !isFinalizingRecording && libraryWritable
+                && voicePreparation.referenceTokens[speakerID] == nil
+                && voiceLibrary.referenceDecision(meetingID: meetingID, speakerID: speakerID, personID: personID)
+                    == expectedDecision
+        }
+        guard current(), await flushCanonicalWrites() else { return false }
+        // Checked again once the voice command owns the library.
+        let restarted = await voiceLibrary.perform { [self] in
+            guard !Task.isCancelled, current(), let meeting = meeting(id: meetingID),
+                meeting.speakers.contains(where: { $0.id == speakerID && $0.personID == personID })
+            else { return false }
+            return voiceLibrary.restartReferenceSelection(
+                meetingID: meetingID, speakerID: speakerID, personID: personID)
+        }
+        guard restarted else { return false }
         voicePreparation.selectReference(
             meetingID: meetingID, speakerID: speakerID, personID: personID,
             exampleID: nil, directory: directory(for: meetingID))
@@ -332,80 +335,95 @@ extension MeetingStore {
             return false
         }
         guard await ensureMeetingLoaded(id: meetingID) else { return false }
-        guard await flushCanonicalWrites() else { return false }
-        guard libraryWritable, var meeting = self.meeting(id: meetingID),
-            let selected = meeting.speakers.first(where: { $0.id == speakerID })
-        else { return false }
-        // Existing passage corrections retain their independent identity and
-        // Undo scope. New whole-speaker choices only unwrap machine projections.
-        let originID = selected.passageAssignmentOrigin == nil ? selected.voiceReviewOrigin?.speakerID : nil
-        let canonicalID =
-            originID.flatMap { origin in
-                meeting.speakers.contains(where: { $0.id == origin }) ? origin : nil
-            } ?? speakerID
-        guard let index = meeting.speakers.firstIndex(where: { $0.id == canonicalID }),
-            meeting.speakers[index].canAssignPerson || personID == nil,
-            personID == nil || people.contains(where: { $0.id == personID })
-        else { return false }
-        var replacement = meeting.speakers
-        let speaker = meeting.speakers[index]
-        if replacement[index].voiceReviewOrigin == nil,
-            speaker.independentTurnAttribution == true || selected.voiceReviewOrigin?.speakerID == canonicalID
-        {
-            replacement[index].voiceReviewOrigin = .init(
-                speakerID: speaker.id, personID: speaker.personID, manuallyAssigned: speaker.manuallyAssigned,
-                confidence: speaker.confidence, manualReviewThrough: speaker.manualReviewThrough)
-        }
-        replacement[index].voiceReviewOrigin?.transcriptAssociationTier = nil
-        replacement[index].personID = personID
-        replacement[index].confidence = nil
-        replacement[index].confirmed = personID != nil
-        replacement[index].manuallyAssigned = true
-        replacement[index].manualReviewThrough = nil
-        _ = voiceLibrary.ingest(meeting: meeting, directory: directory(for: meetingID))
-        guard
-            voiceLibrary.assign(
-                meetingID: meetingID, speakerID: canonicalID, personID: personID, staged: true,
-                previousPersonID: meeting.speakers[index].personID,
-                preservePreviousSpeakerDecision: speaker.voiceReviewOrigin?.speakerID != canonicalID
-                    && selected.voiceReviewOrigin?.speakerID != canonicalID
-                    && speaker.independentTurnAttribution != true,
-                updateReferenceEvidence: false,
-                relatedExampleID: selected.voiceReviewExampleID ?? speaker.voiceReviewExampleID)
-        else {
-            errorMessage = voiceLibrary.errorMessage
-            return false
-        }
-        // Legacy profile vectors carry no excerpt-quality decision. New evidence
-        // is selected from supported audio after the transcript identity is saved.
-        let legacySpeakerIDs = Set(
-            meeting.speakers.filter {
-                $0.id == canonicalID
-                    || ($0.passageAssignmentOrigin == nil && $0.voiceReviewOrigin?.speakerID == canonicalID)
-            }.map(\.id))
-        for i in people.indices {
-            people[i].voiceSamples.removeAll { $0.meetingID == meetingID && legacySpeakerIDs.contains($0.speakerID) }
-        }
-        for index in replacement.indices
-        where replacement[index].passageAssignmentOrigin?.speakerID == canonicalID
-            || replacement[index].voiceReviewOrigin?.speakerID == canonicalID
-        {
-            replacement[index].passageAssignmentOrigin?.labelDecisionChanged = true
-            // Preserve independently corrected passages when the base speaker is
-            // renamed. A passage explicitly selected for this action follows it.
-            if replacement[index].passageAssignmentOrigin != nil && replacement[index].id != speakerID { continue }
+        var reference: (speakerID: UUID, exampleID: UUID?)?
+        // The meeting queue position comes first, then the voice command; the
+        // staged voice change is saved by this operation's own canonical save.
+        let saved = await enqueueVoiceCanonical { [self] in
+            guard !Task.isCancelled, libraryWritable, !deletingMeetingIDs.contains(meetingID),
+                let meetingIndex = meetings.firstIndex(where: { $0.id == meetingID })
+            else { return false }
+            var meeting = meetings[meetingIndex]
+            guard let selected = meeting.speakers.first(where: { $0.id == speakerID }) else { return false }
+            // Existing passage corrections retain their independent identity and
+            // Undo scope. New whole-speaker choices only unwrap machine projections.
+            let originID = selected.passageAssignmentOrigin == nil ? selected.voiceReviewOrigin?.speakerID : nil
+            let canonicalID =
+                originID.flatMap { origin in
+                    meeting.speakers.contains(where: { $0.id == origin }) ? origin : nil
+                } ?? speakerID
+            guard let index = meeting.speakers.firstIndex(where: { $0.id == canonicalID }),
+                meeting.speakers[index].canAssignPerson || personID == nil,
+                personID == nil || people.contains(where: { $0.id == personID })
+            else { return false }
+            var replacement = meeting.speakers
+            let speaker = meeting.speakers[index]
+            if replacement[index].voiceReviewOrigin == nil,
+                speaker.independentTurnAttribution == true || selected.voiceReviewOrigin?.speakerID == canonicalID
+            {
+                replacement[index].voiceReviewOrigin = .init(
+                    speakerID: speaker.id, personID: speaker.personID, manuallyAssigned: speaker.manuallyAssigned,
+                    confidence: speaker.confidence, manualReviewThrough: speaker.manualReviewThrough)
+            }
             replacement[index].voiceReviewOrigin?.transcriptAssociationTier = nil
             replacement[index].personID = personID
+            replacement[index].confidence = nil
+            replacement[index].confirmed = personID != nil
             replacement[index].manuallyAssigned = true
+            replacement[index].manualReviewThrough = nil
+            _ = voiceLibrary.ingest(meeting: meeting, directory: directory(for: meetingID))
+            guard
+                voiceLibrary.assign(
+                    meetingID: meetingID, speakerID: canonicalID, personID: personID, staged: true,
+                    previousPersonID: meeting.speakers[index].personID,
+                    preservePreviousSpeakerDecision: speaker.voiceReviewOrigin?.speakerID != canonicalID
+                        && selected.voiceReviewOrigin?.speakerID != canonicalID
+                        && speaker.independentTurnAttribution != true,
+                    updateReferenceEvidence: false,
+                    relatedExampleID: selected.voiceReviewExampleID ?? speaker.voiceReviewExampleID)
+            else {
+                errorMessage = voiceLibrary.errorMessage
+                return false
+            }
+            // Legacy profile vectors carry no excerpt-quality decision. New evidence
+            // is selected from supported audio after the transcript identity is saved.
+            let legacySpeakerIDs = Set(
+                meeting.speakers.filter {
+                    $0.id == canonicalID
+                        || ($0.passageAssignmentOrigin == nil && $0.voiceReviewOrigin?.speakerID == canonicalID)
+                }.map(\.id))
+            for i in people.indices {
+                people[i].voiceSamples.removeAll {
+                    $0.meetingID == meetingID && legacySpeakerIDs.contains($0.speakerID)
+                }
+            }
+            for index in replacement.indices
+            where replacement[index].passageAssignmentOrigin?.speakerID == canonicalID
+                || replacement[index].voiceReviewOrigin?.speakerID == canonicalID
+            {
+                replacement[index].passageAssignmentOrigin?.labelDecisionChanged = true
+                // Preserve independently corrected passages when the base speaker is
+                // renamed. A passage explicitly selected for this action follows it.
+                if replacement[index].passageAssignmentOrigin != nil && replacement[index].id != speakerID { continue }
+                replacement[index].voiceReviewOrigin?.transcriptAssociationTier = nil
+                replacement[index].personID = personID
+                replacement[index].manuallyAssigned = true
+            }
+            meeting.replaceSpeakers(replacement)
+            meetings[meetingIndex] = meeting
+            invalidateExternalMeetingReloads(ids: [meetingID])
+            let committed = await performCanonicalSave()
+            if !committed { voiceLibrary.cancelStagedChanges() }
+            if committed {
+                reference = (canonicalID, selected.voiceReviewExampleID ?? speaker.voiceReviewExampleID)
+            }
+            return committed
         }
-        meeting.replaceSpeakers(replacement)
-        guard await updateMeeting(meeting) else { return false }
-        voicePreparation.cancelReference(speakerID: canonicalID)
+        guard saved, let reference else { return false }
+        voicePreparation.cancelReference(speakerID: reference.speakerID)
         if let personID {
             voicePreparation.selectReference(
-                meetingID: meetingID, speakerID: canonicalID, personID: personID,
-                exampleID: selected.voiceReviewExampleID ?? speaker.voiceReviewExampleID,
-                directory: directory(for: meetingID))
+                meetingID: meetingID, speakerID: reference.speakerID, personID: personID,
+                exampleID: reference.exampleID, directory: directory(for: meetingID))
         }
         return true
     }

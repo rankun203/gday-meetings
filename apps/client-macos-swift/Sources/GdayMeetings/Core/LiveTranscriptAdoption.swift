@@ -67,53 +67,60 @@ extension MeetingStore {
             return false
         }
         guard libraryWritable, draft.hasUsableText,
-            var meeting = self.meeting(id: draft.meetingID),
-            meeting.transcriptionAttempt == nil,
+            let validated = self.meeting(id: draft.meetingID),
+            validated.transcriptionAttempt == nil,
             !blockingTranscription,
-            !backgroundJobs.contains(where: { $0.key.kind == .transcription && $0.meetingID == meeting.id })
+            !backgroundJobs.contains(where: { $0.key.kind == .transcription && $0.meetingID == validated.id })
         else { return false }
-        let adoptionBaseline = meeting
-        let source = liveTranscriptSource(draft, meeting: meeting)
+        let source = liveTranscriptSource(draft, meeting: validated)
         var speakers = draft.speakers
         for index in speakers.indices where !people.contains(where: { $0.id == speakers[index].personID }) {
             speakers[index].personID = nil
             speakers[index].confirmed = false
         }
-        if meeting.transcript == draft.segments && meeting.speakers == speakers && meeting.liveTranscriptAdopted
-            && meeting.transcriptSource?.id == source.id
+        if validated.transcript == draft.segments && validated.speakers == speakers
+            && validated.liveTranscriptAdopted && validated.transcriptSource?.id == source.id
         {
             return true
         }
         guard
-            replacing || (meeting.transcript.isEmpty && meeting.speakers.isEmpty)
-                || meeting.transcript == draft.segments
+            replacing || (validated.transcript.isEmpty && validated.speakers.isEmpty)
+                || validated.transcript == draft.segments
         else { return false }
-        if !meeting.transcript.isEmpty
-            && (meeting.transcript != draft.segments
-                || meeting.transcriptSource.map { $0.id != source.id } == true)
-        {
-            guard preserveTranscript(meeting) else { return false }
-        }
-        meeting.transcript = draft.segments
-        meeting.transcriptSource = source
-        meeting.speakerLabelSource = nil
-        meeting.liveTranscriptAdopted = true
-        meeting.replaceSpeakers(speakers)
-        _ = voiceLibrary.ingest(
-            meeting: meeting, directory: directory(for: meeting.id))
-        meeting = voiceLibrary.applyingDecisions(to: meeting)
-        if recordingID == meeting.id {
-            let adopted = meeting
-            return await enqueueCanonical {
-                guard let index = self.meetings.firstIndex(where: { $0.id == adopted.id }) else { return false }
-                guard
-                    let merged = try? RecordingMeetingMerge.merge(
-                        baseline: adoptionBaseline, proposed: adopted, disk: self.meetings[index])
-                else { return false }
-                self.meetings[index] = merged
-                return await self.performCanonicalSave(meetingID: adopted.id, commitVoice: true)
+        var adopted = validated
+        adopted.transcript = draft.segments
+        adopted.transcriptSource = source
+        adopted.speakerLabelSource = nil
+        adopted.liveTranscriptAdopted = true
+        adopted.replaceSpeakers(speakers)
+        let proposed = adopted
+        // Adoption is a delta on the validated meeting. Once its turn comes, it
+        // is merged into the meeting as it is then: other edits made while it
+        // waited are kept, and a transcript changed meanwhile rejects it.
+        return await enqueueVoiceCanonical { [self] in
+            guard !Task.isCancelled, libraryWritable, !deletingMeetingIDs.contains(validated.id),
+                let index = meetings.firstIndex(where: { $0.id == validated.id })
+            else { return false }
+            let current = meetings[index]
+            guard current.transcriptionAttempt == nil,
+                !backgroundJobs.contains(where: { $0.key.kind == .transcription && $0.meetingID == current.id }),
+                var merged = try? RecordingMeetingMerge.merge(baseline: validated, proposed: proposed, disk: current)
+            else { return false }
+            // History comes from the validated transcript, which the merge
+            // confirmed is still the meeting's transcript.
+            if current.transcript == validated.transcript, !current.transcript.isEmpty,
+                current.transcript != draft.segments || current.transcriptSource.map({ $0.id != source.id }) == true
+            {
+                guard preserveTranscript(current) else { return false }
             }
+            _ = voiceLibrary.ingest(meeting: merged, directory: directory(for: merged.id))
+            merged = voiceLibrary.applyingDecisions(to: merged)
+            meetings[index] = merged
+            invalidateExternalMeetingReloads(ids: [merged.id])
+            // A recording's save is scoped to its meeting and keeps the merge in
+            // memory on failure; otherwise a failed save rolls the adoption back.
+            return await performCanonicalSave(
+                meetingID: recordingID == merged.id ? merged.id : nil, commitVoice: true)
         }
-        return await updateMeeting(meeting)
     }
 }

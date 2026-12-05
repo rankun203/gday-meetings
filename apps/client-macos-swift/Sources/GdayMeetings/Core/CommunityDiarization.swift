@@ -300,6 +300,80 @@ actor CommunityDiarizationWorker {
     }
 }
 
+/// Per-track speaker ranges sorted by start, for interval queries over a whole
+/// transcript. Results are original `ranges` indices in ascending order.
+struct DiarizationRangeIndex: Sendable {
+    private struct Track {
+        /// Original indices sorted by start, then index.
+        var order: [Int]
+        var starts: [Double]
+        /// Running maximum of ends in start order.
+        var maximumEnds: [Double]
+    }
+    private let ranges: [LocalSpeakerRange]
+    private let tracks: [String: Track]
+    private let exact: Set<ExactKey>
+
+    private struct ExactKey: Hashable {
+        var track: String
+        var label: String
+        var start: Double
+        var end: Double
+    }
+
+    init(_ ranges: [LocalSpeakerRange]) {
+        self.ranges = ranges
+        var tracks: [String: Track] = [:]
+        for (track, indices) in Dictionary(grouping: ranges.indices, by: { ranges[$0].track }) {
+            let order = indices.sorted {
+                ranges[$0].start == ranges[$1].start ? $0 < $1 : ranges[$0].start < ranges[$1].start
+            }
+            var maximum = -Double.infinity
+            var maximumEnds: [Double] = []
+            maximumEnds.reserveCapacity(order.count)
+            for index in order {
+                maximum = max(maximum, ranges[index].end)
+                maximumEnds.append(maximum)
+            }
+            tracks[track] = .init(order: order, starts: order.map { ranges[$0].start }, maximumEnds: maximumEnds)
+        }
+        self.tracks = tracks
+        exact = Set(
+            ranges.filter { $0.associationUncertain != true }.map {
+                ExactKey(track: $0.track, label: $0.label, start: $0.start, end: $0.end)
+            })
+    }
+
+    /// Ranges on the track where `range.start < end && start < range.end`.
+    func overlapping(track: String, start: Double, end: Double) -> [Int] {
+        guard let value = tracks[track] else { return [] }
+        var low = 0
+        var high = value.starts.count
+        while low < high {
+            let middle = (low + high) / 2
+            if value.starts[middle] >= end {
+                high = middle
+            }
+            else {
+                low = middle + 1
+            }
+        }
+        var result: [Int] = []
+        var position = low - 1
+        while position >= 0, value.maximumEnds[position] > start {
+            let index = value.order[position]
+            if ranges[index].end > start { result.append(index) }
+            position -= 1
+        }
+        return result.sorted()
+    }
+
+    /// Whether a range with exactly these bounds is attributed without uncertainty.
+    func containsCertain(track: String, label: String, start: Double, end: Double) -> Bool {
+        exact.contains(.init(track: track, label: label, start: start, end: end))
+    }
+}
+
 enum LocalDiarizationAssignment {
     /// Keep exact text and explicit person assignments. Untimed words cannot be
     /// split safely, so only assign a clear majority of one source's activity.
@@ -321,10 +395,12 @@ enum LocalDiarizationAssignment {
         }
         var speakers = meeting.speakers
         let oldByID = Dictionary(uniqueKeysWithValues: meeting.speakers.map { ($0.id, $0) })
+        let ranges = DiarizationRangeIndex(result.ranges)
         for index in updated.transcript.indices {
             let row = updated.transcript[index]
             updated.transcript[index] = assigningWholePassage(
-                row, oldSpeaker: row.speakerID.flatMap { oldByID[$0] }, result: result, fileCount: fileCount)
+                row, oldSpeaker: row.speakerID.flatMap { oldByID[$0] }, result: result, fileCount: fileCount,
+                ranges: ranges)
         }
         for speaker in result.speakers where updated.transcript.contains(where: { $0.speakerID == speaker.id }) {
             if !speakers.contains(where: { $0.id == speaker.id }) { speakers.append(speaker) }
@@ -346,7 +422,8 @@ enum LocalDiarizationAssignment {
     /// Preserve a passage's text and interval when no word alignment is available.
     /// Use the same conservative whole-passage evidence in mixed and legacy transcripts.
     static func assigningWholePassage(
-        _ row: TranscriptSegment, oldSpeaker old: MeetingSpeaker?, result: LocalDiarizationResult, fileCount: Int
+        _ row: TranscriptSegment, oldSpeaker old: MeetingSpeaker?, result: LocalDiarizationResult, fileCount: Int,
+        ranges: DiarizationRangeIndex
     ) -> TranscriptSegment {
         if old?.protectsManualAssignment(to: row) == true
             || (old?.personID != nil && old?.manualReviewThrough == nil && old?.voiceReviewOrigin == nil)
@@ -369,8 +446,11 @@ enum LocalDiarizationAssignment {
             track = nil
         }
         guard let track, row.end > row.start else { return row }
+        // Ranges that only touch the passage contribute zero overlap, which never
+        // changes the ranking below, so only overlapping ranges are summed.
+        let overlapping = ranges.overlapping(track: track, start: row.start, end: row.end)
         var overlaps: [String: Double] = [:]
-        for interval in result.ranges where interval.track == track {
+        for interval in overlapping.map({ result.ranges[$0] }) {
             overlaps[interval.label, default: 0] += max(
                 0, min(row.end, interval.end) - max(row.start, interval.start))
         }
@@ -385,9 +465,8 @@ enum LocalDiarizationAssignment {
         assigned.sourcePlaceholder = false
         assigned.personID = nil
         assigned.associationUncertain =
-            result.ranges.contains {
-                $0.track == track && $0.label == best.key && $0.associationUncertain == true
-                    && $0.start < row.end && row.start < $0.end
+            overlapping.contains {
+                result.ranges[$0].label == best.key && result.ranges[$0].associationUncertain == true
             } ? true : nil
         return assigned
     }
@@ -491,7 +570,22 @@ extension MeetingStore {
             attemptID: progressAttempt)
         let current = try await validatedMeetingForSpeakerLabeling(
             resultID: result.id, original: meeting, files: files, sourceRevisions: sourceRevisions)
-        let saved = await enqueueCanonical { [self] in
+        let folder = directory(for: id)
+        let fileCount = files.count
+        // The transcript projection, artifact encoding and turn examples depend
+        // only on this meeting, this result and the files they read, so they
+        // are prepared off the main actor. The command reuses them only while
+        // the meeting and those files are unchanged, and otherwise prepares again.
+        let prepared = try? await Task.detached(priority: .utility) {
+            try SpeakerLabelCompletion(
+                result: result, meeting: current, folder: folder, files: files, revisions: sourceRevisions,
+                fileCount: fileCount)
+        }.value
+        try Task.checkCancellation()
+        // The queue refuses the completion if this task is cancelled before its
+        // turn. Once admitted it stages and saves without suspending first, and
+        // a commit that started finishes and is reported as saved.
+        let saved = await enqueueVoiceCanonical { [self] in
             do {
                 guard libraryWritable, !deletingMeetingIDs.contains(id),
                     let index = meetings.firstIndex(where: { $0.id == id }),
@@ -500,62 +594,48 @@ extension MeetingStore {
                     meetings[index].speakers == current.speakers,
                     meetings[index].audioFiles == current.audioFiles
                 else { throw ServiceError("The transcript changed before speaker labels could be saved.") }
-                let folder = directory(for: id)
-                var input = meetings[index]
-                let savedRevisions = try TranscriptRevisions.read(at: folder).revisions
-                let normalized = TranscriptRevisions.snapshots(savedRevisions, current: input)
-                    .first(where: { $0.id == TranscriptRevisions.current(input).id })
-                input.transcriptSource =
-                    normalized?.source
-                    ?? input.transcriptSource
-                    ?? .init(id: input.id, providerName: "Transcript", generatedAt: input.createdAt)
-                let audio = AudioAnalysisArtifacts.audio(files: files, revisions: sourceRevisions)
-                var artifacts: [CanonicalMeetingArtifact] = []
-                if let source = try AudioAnalysisArtifacts.source(meeting: input, audio: audio, directory: folder) {
-                    artifacts.append(source)
-                }
-                if let history = try AudioAnalysisArtifacts.history(meeting: input, directory: folder) {
-                    artifacts.append(history)
-                }
-                artifacts.append(
-                    try AudioAnalysisArtifacts.immutable(
-                        result, name: "speaker-labels-\(result.id).json", meetingID: id, directory: folder))
-                artifacts.append(
-                    try AudioAnalysisArtifacts.immutable(
-                        DiarizationProjectionArtifact(
-                            sourceID: input.transcriptSource!.id, resultID: result.id, audio: audio),
-                        name: "diarization-projection-\(result.id).json", meetingID: id, directory: folder))
-                var updated = LocalDiarizationAssignment.applying(result, to: input, fileCount: files.count)
+                let completion =
+                    try prepared.flatMap { meetings[index] == current && $0.isCurrent(folder: folder) ? $0 : nil }
+                    ?? SpeakerLabelCompletion(
+                        result: result, meeting: meetings[index], folder: folder, files: files,
+                        revisions: sourceRevisions, fileCount: fileCount)
+                let artifacts = completion.artifacts
+                var updated = completion.updated
                 updated.speakerLabelSource = .init(
                     resultID: result.id, providerName: provider.name, generatedAt: result.generatedAt)
-                guard voiceLibrary.ingest(meeting: updated, directory: folder) else {
+                // New examples are written by the canonical save below, off the
+                // main actor and in the same transaction as the meeting.
+                guard
+                    voiceLibrary.stageDiarizationExamples(
+                        meeting: updated, directory: folder, turnExamples: completion.turnExamples)
+                else {
                     throw ServiceError(
                         voiceLibrary.errorMessage ?? "Couldn’t save the speaker examples for People review.")
-                }
-                guard
-                    voiceLibrary.upsert(
-                        VoiceLibraryPreparation.turnExamples(result: result, meetingID: id))
-                else {
-                    throw ServiceError(voiceLibrary.errorMessage ?? "Couldn’t save speaker turn examples.")
                 }
                 updated = voiceLibrary.applyingDecisions(to: updated)
                 markManagedTaskCompletion(on: &updated, kind: .diarization)
                 meetings[index] = updated
                 invalidateExternalMeetingReloads(ids: [id])
-                return await performCanonicalSave(
+                let committed = await performCanonicalSave(
                     artifacts: artifacts,
                     validateInputs: {
                         guard try LocalDiarizationInputPolicy.revisions(for: files) == sourceRevisions else {
                             throw ServiceError("The source audio changed before speaker labels could be saved.")
                         }
                     })
+                if !committed { voiceLibrary.cancelStagedChanges() }
+                return committed
             }
             catch {
+                voiceLibrary.cancelStagedChanges()
                 errorMessage = error.localizedDescription
                 return false
             }
         }
-        guard saved else { throw ServiceError(errorMessage ?? "Couldn’t save speaker labels.") }
+        guard saved else {
+            try Task.checkCancellation()
+            throw ServiceError(errorMessage ?? "Couldn’t save speaker labels.")
+        }
         if recognize {
             let policy =
                 settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy
@@ -566,6 +646,67 @@ extension MeetingStore {
             measurement, kind: .diarization, meetingID: id, key: performanceKey, attemptID: progressAttempt)
     }
 
+}
+
+/// What a finished diarization writes besides voice decisions: the projected
+/// meeting, its analysis artifacts, and per-turn voice examples.
+struct SpeakerLabelCompletion: Sendable {
+    var updated: Meeting
+    var artifacts: [CanonicalMeetingArtifact]
+    var turnExamples: [VoiceExample]
+    /// Revisions of the meeting-folder files this completion read, taken
+    /// before each read so a later change always shows as a difference.
+    var dependencies: [String: String?] = [:]
+
+    func isCurrent(folder: URL) -> Bool {
+        dependencies.allSatisfy { name, revision in
+            VoiceLibraryStore.revision(url: folder.appendingPathComponent(name)) == revision
+        }
+    }
+
+    init(
+        result: LocalDiarizationResult, meeting: Meeting, folder: URL, files: [URL], revisions: [URL: String],
+        fileCount: Int
+    ) throws {
+        var dependencies: [String: String?] = [:]
+        func depend(_ name: String) {
+            dependencies[name] = VoiceLibraryStore.revision(url: folder.appendingPathComponent(name))
+        }
+        var input = meeting
+        depend("transcript-revisions.json")
+        let savedRevisions = try TranscriptRevisions.read(at: folder).revisions
+        let normalized = TranscriptRevisions.snapshots(savedRevisions, current: input)
+            .first(where: { $0.id == TranscriptRevisions.current(input).id })
+        input.transcriptSource =
+            normalized?.source
+            ?? input.transcriptSource
+            ?? .init(id: input.id, providerName: "Transcript", generatedAt: input.createdAt)
+        let audio = AudioAnalysisArtifacts.audio(files: files, revisions: revisions)
+        depend("transcription-source-\(input.transcriptSource!.id).json")
+        depend("speaker-labels-\(result.id).json")
+        depend("diarization-projection-\(result.id).json")
+        var artifacts: [CanonicalMeetingArtifact] = []
+        if let source = try AudioAnalysisArtifacts.source(meeting: input, audio: audio, directory: folder) {
+            artifacts.append(source)
+        }
+        if let history = try AudioAnalysisArtifacts.history(meeting: input, directory: folder) {
+            artifacts.append(history)
+        }
+        artifacts.append(
+            try AudioAnalysisArtifacts.immutable(
+                result, name: "speaker-labels-\(result.id).json", meetingID: meeting.id, directory: folder))
+        artifacts.append(
+            try AudioAnalysisArtifacts.immutable(
+                DiarizationProjectionArtifact(sourceID: input.transcriptSource!.id, resultID: result.id, audio: audio),
+                name: "diarization-projection-\(result.id).json", meetingID: meeting.id, directory: folder))
+        self.artifacts = artifacts
+        self.dependencies = dependencies
+        updated = LocalDiarizationAssignment.applying(result, to: input, fileCount: fileCount)
+        turnExamples = VoiceLibraryPreparation.turnExamples(result: result, meetingID: meeting.id)
+    }
+}
+
+extension MeetingStore {
     /// Binding is durable before applying the result. Read the current meeting
     /// after that suspension so unrelated edits are kept and changed inputs reject
     /// the stale labels before any transcript or voice-library mutation.

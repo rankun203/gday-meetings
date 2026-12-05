@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Cosine similarity policy, scoped to a provider. Scores are not probabilities.
 struct VoiceMatchingPolicy: Codable, Equatable, Hashable, Sendable {
@@ -22,10 +23,43 @@ struct VoiceMatchingPolicy: Codable, Equatable, Hashable, Sendable {
 /// Competing clusters, rather than individual members of one cluster, supply the
 /// margin. All computed joins remain proposals; explicit review is independent.
 enum VoiceAutomaticGrouping {
+    /// Grouping inputs: identities and vectors only. Review metadata changes
+    /// with every decision, so results are cached by these inputs instead.
+    private struct Key: Hashable {
+        var policy: VoiceMatchingPolicy
+        var members: [Member]
+        struct Member: Hashable {
+            var id: UUID
+            var embeddings: [TypedVoiceEmbedding]
+            // Equality compares the vectors; the hash needs only the identity.
+            func hash(into hasher: inout Hasher) { hasher.combine(id) }
+        }
+    }
+
+    private static let cache = OSAllocatedUnfairLock(initialState: [(key: Key, groups: [[Int]])]())
+    private static let cacheLimit = 4
+
     static func groups(_ examples: [VoiceExample], policy: VoiceMatchingPolicy = .default) -> [[VoiceExample]] {
         let policy = policy.normalized
         let ordered = examples.sorted { $0.id.uuidString < $1.id.uuidString }
         guard ordered.count > 1 else { return ordered.map { [$0] } }
+        let key = Key(policy: policy, members: ordered.map { .init(id: $0.id, embeddings: $0.embeddings) })
+        if let cached = cache.withLock({ $0.first { $0.key == key }?.groups }) {
+            return cached.map { $0.map { ordered[$0] } }
+        }
+        let indices = clusterIndices(ordered, policy: policy)
+        // A cancelled pass returns an incomplete result that must not be reused.
+        guard !Task.isCancelled else { return [] }
+        cache.withLock { entries in
+            entries.removeAll { $0.key == key }
+            entries.insert((key, indices), at: 0)
+            if entries.count > cacheLimit { entries.removeLast() }
+        }
+        return indices.map { $0.map { ordered[$0] } }
+    }
+
+    /// Clusters examples already sorted by ID; returns positions in that order.
+    private static func clusterIndices(_ ordered: [VoiceExample], policy: VoiceMatchingPolicy) -> [[Int]] {
         // Normalize each representation once; pair scoring allocates no vectors.
         let vectors = ordered.map { example in
             example.embeddings.filter(\.isValid).map { embedding in
@@ -115,7 +149,7 @@ enum VoiceAutomaticGrouping {
         let clusters = members.filter { !$0.isEmpty }.sorted { $0.min()! < $1.min()! }
         // A single complete-link cluster has no alternative. With the supported
         // margin range it always passes; singleton clusters need no margin test.
-        if clusters.count == 1 { return [clusters[0].map { ordered[$0] }] }
+        if clusters.count == 1 { return [clusters[0]] }
         var weakest = Array(repeating: 1.0, count: count)
         var competitor = Array(repeating: -1.0, count: count)
         for a in ordered.indices {
@@ -135,19 +169,19 @@ enum VoiceAutomaticGrouping {
                 }
             }
         }
-        var result: [[VoiceExample]] = []
+        var result: [[Int]] = []
         for indices in clusters {
             guard indices.count > 1 else {
-                result.append(indices.map { ordered[$0] })
+                result.append(indices)
                 continue
             }
             // Competitors are independent complete-link clusters before this
             // deferral step. An ambiguous member may still belong to this core;
             // separating its review question does not establish a new identity.
             let confident = indices.filter { weakest[$0] - competitor[$0] >= policy.minimumMargin }
-            if !confident.isEmpty { result.append(confident.map { ordered[$0] }) }
+            if !confident.isEmpty { result.append(confident) }
             let retained = Set(confident)
-            result.append(contentsOf: indices.filter { !retained.contains($0) }.map { [ordered[$0]] })
+            result.append(contentsOf: indices.filter { !retained.contains($0) }.map { [$0] })
         }
         return result
     }

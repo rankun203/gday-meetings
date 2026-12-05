@@ -233,7 +233,7 @@ struct VoiceSampleManagementView: View {
                         == provider,
                     !library.jobs.contains(where: { $0.state == .running || $0.state == .queued })
                 else { return }
-                store.voicePreparation.start(
+                await store.voicePreparation.start(
                     provider: provider, meetings: meetings, directory: { store.directory(for: $0) }, discover: false)
                 error = store.voicePreparation.errorMessage
             }

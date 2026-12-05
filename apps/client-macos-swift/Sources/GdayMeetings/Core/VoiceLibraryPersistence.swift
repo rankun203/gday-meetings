@@ -90,7 +90,7 @@ final class VoiceLibraryPersistence {
             result.examples = try readRecords("examples", overlay: overlay, as: VoiceExample.self)
             result.decisions = try readRecords("decisions", overlay: overlay, as: VoiceSpeakerDecision.self)
             result.jobs = try readRecords("jobs", overlay: overlay, as: VoicePreparationJob.self)
-            result.undo = try readRecords("undo", overlay: overlay, as: VoiceLibraryUndo.self)
+            result.undo = try readUndo(overlay: overlay)
             result.deletedPersonIDs = try readRecords("deleted-people", overlay: overlay, as: UUID.self)
             guard Set(result.examples.map(\.id)).count == result.examples.count,
                 Set(result.jobs.map(\.id)).count == result.jobs.count,
@@ -179,6 +179,18 @@ final class VoiceLibraryPersistence {
         }
     }
 
+    /// The representation record's current revision, including a committed
+    /// transaction that is not yet materialized. Read before loading, so a
+    /// cached vector is reused only while its file is unchanged.
+    func currentRepresentationRevision(exampleID: UUID) throws -> String {
+        try locked {
+            let overlay =
+                try pendingTransaction().map { Dictionary(uniqueKeysWithValues: $0.changes.map { ($0.path, $0) }) }
+                ?? [:]
+            return try dependencyRevision(representationPath(exampleID), overlay: overlay)
+        }
+    }
+
     func loadProfileRepresentations(exampleID: UUID, dependencies: [String: String]) throws
         -> VoiceLibraryRepresentations?
     {
@@ -260,8 +272,54 @@ final class VoiceLibraryPersistence {
         }
     }
 
+    /// Version 2 adds support spans; version 3 stores Undo entries by sequence.
     private func requiredVersion(_ document: VoiceLibraryDocument) -> Int {
-        document.examples.contains { $0.spans != nil || $0.firstPassage?.spans != nil } ? 2 : 1
+        if document.undo.contains(where: { $0.sequence != nil }) { return 3 }
+        return document.examples.contains { $0.spans != nil || $0.firstPassage?.spans != nil } ? 2 : 1
+    }
+    private static let supportedVersions = 1...3
+
+    /// Older libraries named Undo entries by position, so trimming the history
+    /// renamed every entry. Sequence names keep each entry's file stable.
+    /// Entries without a sequence keep the positional name they were loaded
+    /// from, or take their position, as older versions wrote them.
+    static func undoPath(_ entry: VoiceLibraryUndo, position: Int) -> String {
+        if let sequence = entry.sequence { return String(format: "undo/%016d.json", sequence) }
+        return String(format: "undo/%03d.json", entry.legacyPosition ?? position)
+    }
+
+    private func readUndo(overlay: [String: Change]) throws -> [VoiceLibraryUndo] {
+        let folder = directory.appendingPathComponent("undo", isDirectory: true)
+        var paths = Set<String>()
+        if FileManager.default.fileExists(atPath: folder.path) {
+            try rejectSymbolicLink(folder)
+            for url in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            where url.pathExtension == "json" {
+                paths.insert("undo/" + url.lastPathComponent)
+            }
+        }
+        paths.formUnion(overlay.keys.filter { $0.hasPrefix("undo/") })
+        var legacy: [VoiceLibraryUndo] = []
+        var current: [VoiceLibraryUndo] = []
+        for path in paths {
+            guard var value: VoiceLibraryUndo = try readRecord(path: path, overlay: overlay) else { continue }
+            let name = path.dropFirst("undo/".count).dropLast(".json".count)
+            if value.sequence == nil {
+                guard name.count == 3, let position = Int(name) else {
+                    throw ServiceError("A voice-library record does not match its filename.")
+                }
+                value.legacyPosition = position
+                legacy.append(value)
+            }
+            else {
+                guard Self.undoPath(value, position: 0) == path else {
+                    throw ServiceError("A voice-library record does not match its filename.")
+                }
+                current.append(value)
+            }
+        }
+        return legacy.sorted { $0.legacyPosition! < $1.legacyPosition! }
+            + current.sorted { $0.sequence! < $1.sequence! }
     }
 
     func commit(previous: VoiceLibraryDocument, next: VoiceLibraryDocument) throws {
@@ -326,12 +384,18 @@ final class VoiceLibraryPersistence {
         try diff(
             previous.deletedPersonIDs, next.deletedPersonIDs, path: { "deleted-people/\($0.uuidString).json" },
             changes: &changes)
-        for index in 0..<max(previous.undo.count, next.undo.count) {
-            let before = previous.undo.indices.contains(index) ? previous.undo[index] : nil
-            let after = next.undo.indices.contains(index) ? next.undo[index] : nil
-            if before != after {
-                changes.append(Change(path: String(format: "undo/%03d.json", index), data: try after.map(encode)))
+        if previous.undo != next.undo {
+            var old: [String: VoiceLibraryUndo] = [:]
+            for (position, entry) in previous.undo.enumerated() {
+                old[Self.undoPath(entry, position: position)] = entry
             }
+            var seen = Set<String>()
+            for (position, entry) in next.undo.enumerated() {
+                let path = Self.undoPath(entry, position: position)
+                guard seen.insert(path).inserted else { throw ServiceError("Duplicate voice-library records.") }
+                if old[path] != entry { changes.append(Change(path: path, data: try encode(entry))) }
+            }
+            for path in old.keys where !seen.contains(path) { changes.append(Change(path: path, data: nil)) }
         }
         return changes
     }
@@ -474,7 +538,7 @@ final class VoiceLibraryPersistence {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         try rejectSymbolicLink(url)
         let transaction = try JSONDecoder().decode(Transaction.self, from: limitedData(url))
-        guard (1...2).contains(transaction.version),
+        guard Self.supportedVersions.contains(transaction.version),
             Set(transaction.changes.map(\.path)).count == transaction.changes.count
         else {
             throw ServiceError("The voice-library transaction format is unsupported or invalid.")
@@ -490,7 +554,7 @@ final class VoiceLibraryPersistence {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         try rejectSymbolicLink(url)
         let header = try JSONDecoder().decode(Header.self, from: limitedData(url))
-        guard (1...2).contains(header.version) else {
+        guard Self.supportedVersions.contains(header.version) else {
             throw ServiceError("This voice library needs a newer version of Gday Meetings.")
         }
         return header

@@ -117,6 +117,8 @@ final class VoiceLibraryPreparation: ObservableObject {
     private let alternativePreparationAllowed: (() -> Bool)?
     private var tasks: [UUID: Task<Void, Never>] = [:]
     private var retiringRuns: [UUID: Task<Void, Never>] = [:]
+    private var pendingControls: [UUID: Task<Bool, Never>] = [:]
+    private var startingJobs: Set<UUID> = []
     var pendingRunCount: Int {
         tasks.count + retiringRuns.count + retiringAlternatives.count + referenceTasks.count
             + (alternativeTask == nil ? 0 : 1)
@@ -227,8 +229,10 @@ final class VoiceLibraryPreparation: ObservableObject {
                     selectionID: selectionID, exampleID: exampleID, directory: directory)
                 if let result, await self.referenceWriteReady?() != false {
                     try Task.checkCancellation()
-                    if current() {
-                        _ = self.library.finishReferenceSelection(
+                    // Identity is checked again once the command owns the library.
+                    _ = await self.library.perform {
+                        guard !Task.isCancelled, current() else { return false }
+                        return self.library.finishReferenceSelection(
                             meetingID: meetingID, speakerID: speakerID, personID: personID,
                             result: result, expectedSelectionID: selectionID)
                     }
@@ -238,13 +242,15 @@ final class VoiceLibraryPreparation: ObservableObject {
                 // Suspension and a newer assignment preserve pending work for the current identity.
             }
             catch {
-                if !Task.isCancelled, await self.referenceWriteReady?() != false,
-                    !Task.isCancelled, current(), !self.recordingSuspended,
-                    self.alternativePreparationAllowed?() != false
-                {
-                    _ = self.library.finishReferenceSelection(
-                        meetingID: meetingID, speakerID: speakerID, personID: personID,
-                        result: .init(outcome: .failed), expectedSelectionID: selectionID)
+                if !Task.isCancelled, await self.referenceWriteReady?() != false {
+                    _ = await self.library.perform {
+                        guard !Task.isCancelled, current(), !self.recordingSuspended,
+                            self.alternativePreparationAllowed?() != false
+                        else { return false }
+                        return self.library.finishReferenceSelection(
+                            meetingID: meetingID, speakerID: speakerID, personID: personID,
+                            result: .init(outcome: .failed), expectedSelectionID: selectionID)
+                    }
                 }
             }
             self.retiringReferences[token] = nil
@@ -438,7 +444,14 @@ final class VoiceLibraryPreparation: ObservableObject {
             guard await referenceWriteReady?() != false else { return nil }
             try check()
             candidate.embeddings = [embedding]
-            guard library.acceptSelectedReference(candidate, personID: personID, speakerID: speakerID) else {
+            let selected = candidate
+            // Selection state is checked again once the command owns the library.
+            let accepted = await library.perform { [self] in
+                guard (try? check()) != nil else { return false }
+                return library.acceptSelectedReference(selected, personID: personID, speakerID: speakerID)
+            }
+            guard accepted else {
+                try check()
                 return .init(outcome: .failed)
             }
             return .init(outcome: .sampleAdded, sampleID: candidate.id, audioRevision: candidate.audioRevision)
@@ -565,22 +578,27 @@ final class VoiceLibraryPreparation: ObservableObject {
         guard representation.type == CommunityVoiceEmbeddingExtractor.embeddingType, representation.isValid else {
             throw ServiceError("The provider returned an incompatible voice representation.")
         }
-        guard let latest = library.examples.first(where: { $0.id == exampleID }),
-            latest.hasSameReviewEvidence(as: original), library.audioIsCurrent(latest),
-            library.audioIsCurrent(candidate)
-        else { throw ServiceError("The sample changed during preparation. Try again.") }
-        // A concurrent scan or another review may have published this evidence.
-        guard
-            !library.examples.contains(where: {
-                $0.meetingID == original.meetingID && $0.audioRevision == revision
-                    && $0.range.map { $0.overlaps(range) } == true
-            })
-        else { throw ServiceError("Another sample was added during preparation. Try again.") }
         candidate.embeddings = [representation]
-        guard library.upsert([candidate]) else {
-            throw ServiceError(library.errorMessage ?? "Couldn’t save the voice sample.")
+        let prepared = candidate
+        // Checked once the command owns the library, immediately before saving.
+        let failure: String? = await library.perform { [self] in
+            guard (try? checkAlternativeRequest(request)) != nil else { return "" }
+            guard let latest = library.referenceExample(id: exampleID),
+                latest.hasSameReviewEvidence(as: original), library.audioIsCurrent(latest),
+                library.audioIsCurrent(prepared)
+            else { return "The sample changed during preparation. Try again." }
+            // A concurrent scan or another review may have published this evidence.
+            guard
+                !library.examples.contains(where: {
+                    $0.meetingID == original.meetingID && $0.audioRevision == revision
+                        && $0.range.map { $0.overlaps(range) } == true
+                })
+            else { return "Another sample was added during preparation. Try again." }
+            return library.upsert([prepared]) ? nil : (library.errorMessage ?? "Couldn’t save the voice sample.")
         }
-        return .prepared(candidate)
+        try checkAlternativeRequest(request)
+        if let failure { throw ServiceError(failure) }
+        return .prepared(prepared)
     }
 
     /// Selection can repair old source references without starting a model or scanning the library.
@@ -594,10 +612,10 @@ final class VoiceLibraryPreparation: ObservableObject {
         do {
             let snapshot = try await inventoryReader.read(meetingID: original.meetingID, folder: directory)
             try Task.checkCancellation()
-            guard
-                let resolved = library.resolveLegacyExample(
-                    exampleID: exampleID, meeting: snapshot.meeting, directory: directory)
-            else {
+            let resolution = await library.perform { [library] in
+                library.resolveLegacyExample(exampleID: exampleID, meeting: snapshot.meeting, directory: directory)
+            }
+            guard let resolved = resolution else {
                 errorMessage = library.errorMessage
                 return nil
             }
@@ -611,10 +629,11 @@ final class VoiceLibraryPreparation: ObservableObject {
         }
     }
 
+    /// Returns once the new job is saved; its worker starts after that.
     @discardableResult
     func start(
         provider: ServiceProvider, meetings: [Meeting], directory: @escaping (UUID) -> URL, discover: Bool = false
-    ) -> UUID? {
+    ) async -> UUID? {
         guard library.isLoaded else {
             errorMessage = "The voice library is still opening. Wait for it to finish, then try again."
             return nil
@@ -623,7 +642,7 @@ final class VoiceLibraryPreparation: ObservableObject {
             errorMessage = Self.capability(for: provider).unavailableReason
             return nil
         }
-        guard tasks.isEmpty else {
+        guard tasks.isEmpty, startingJobs.isEmpty else {
             errorMessage = "Pause the current voice preparation before starting another."
             return nil
         }
@@ -643,8 +662,17 @@ final class VoiceLibraryPreparation: ObservableObject {
             providerID: provider.id, providerName: provider.name, type: type, discover: discover,
             exampleIDs: examples.map(\.id), discoveryInputs: inputs)
         job.timeline = [.init(kind: .queued, date: job.createdAt, reason: nil)]
-        guard library.setJobs(library.jobs + [job]) else { return nil }
-        resume(jobID: job.id, directory: directory)
+        // The start is reserved now, so a second start is refused at once. Its
+        // worker launches only after the job is saved, unless Pause, Cancel or
+        // shutdown withdrew the reservation meanwhile.
+        startingJobs.insert(job.id)
+        let added = track(library.changeJobs { $0 + [job] })
+        guard await added.value else {
+            startingJobs.remove(job.id)
+            errorMessage = library.errorMessage ?? "Couldn’t start voice preparation. Try again."
+            return nil
+        }
+        if startingJobs.remove(job.id) != nil { launch(jobID: job.id, directory: directory) }
         return job.id
     }
 
@@ -652,7 +680,7 @@ final class VoiceLibraryPreparation: ObservableObject {
         guard let job = library.jobs.first(where: { $0.id == jobID }), job.state != .queued && job.state != .running
         else { return }
         recordingPausedJobs.removeAll { $0 == jobID }
-        _ = library.setJobs(library.jobs.filter { $0.id != jobID })
+        track(library.changeJobs { $0.filter { $0.id != jobID } })
     }
 
     func dismissAlert(jobID: UUID) {
@@ -661,6 +689,7 @@ final class VoiceLibraryPreparation: ObservableObject {
 
     func pause(jobID: UUID, reason: String? = nil) {
         if reason == nil { recordingPausedJobs.removeAll { $0 == jobID } }
+        startingJobs.remove(jobID)
         let token = runTokens.removeValue(forKey: jobID)
         if let task = tasks.removeValue(forKey: jobID) {
             task.cancel()
@@ -676,6 +705,7 @@ final class VoiceLibraryPreparation: ObservableObject {
 
     func cancel(jobID: UUID) {
         recordingPausedJobs.removeAll { $0 == jobID }
+        startingJobs.remove(jobID)
         let token = runTokens.removeValue(forKey: jobID)
         if let task = tasks.removeValue(forKey: jobID) {
             task.cancel()
@@ -697,7 +727,9 @@ final class VoiceLibraryPreparation: ObservableObject {
         for task in pendingAlternatives { task.cancel() }
         recordingPausedJobs = []
         let pending = Array(tasks.values) + Array(retiringRuns.values)
-        for id in Array(tasks.keys) { pause(jobID: id) }
+        for id in Array(tasks.keys) + Array(startingJobs) { pause(jobID: id) }
+        // Job controls still waiting behind a save finish before the library closes.
+        for control in Array(pendingControls.values) { _ = await control.value }
         for task in pending { await task.value }
         for task in references { await task.value }
         for task in pendingAlternatives { _ = try? await task.value }
@@ -712,7 +744,8 @@ final class VoiceLibraryPreparation: ObservableObject {
         }
         alternativeRequest = nil
         alternativeTask = nil
-        let running = library.jobs.filter { $0.state == .running && tasks[$0.id] != nil }.map(\.id)
+        // Workers and starts still waiting for their saves are both paused.
+        let running = Array(tasks.keys) + Array(startingJobs)
         recordingPausedJobs = running
         for id in running { pause(jobID: id, reason: "Paused for recording") }
     }
@@ -738,20 +771,27 @@ final class VoiceLibraryPreparation: ObservableObject {
     }
 
     func resume(jobID: UUID, directory: @escaping (UUID) -> URL) {
-        guard tasks.isEmpty, let job = library.jobs.first(where: { $0.id == jobID }), job.state != .completed else {
-            return
-        }
-        guard canResume(job) else { return }
-        guard
-            update(
-                jobID,
-                {
-                    $0.state = .running
-                    $0.failures.removeValue(forKey: "configuration")
-                    $0.progressStartedAt = Date()
-                    $0.estimatedRemainingSeconds = nil
-                })
+        guard tasks.isEmpty, startingJobs.isEmpty, let job = library.jobs.first(where: { $0.id == jobID }),
+            job.state != .completed
         else { return }
+        guard canResume(job) else { return }
+        launch(jobID: jobID, directory: directory)
+    }
+
+    /// Reserves the worker slot now. The worker runs only after the running
+    /// state is saved; Pause or Cancel queued meanwhile retire it first.
+    private func launch(jobID: UUID, directory: @escaping (UUID) -> URL) {
+        let started = track(
+            library.changeJobs { jobs in
+                guard let job = jobs.first(where: { $0.id == jobID }), job.state != .completed else { return nil }
+                return Self.applying(
+                    {
+                        $0.state = .running
+                        $0.failures.removeValue(forKey: "configuration")
+                        $0.progressStartedAt = Date()
+                        $0.estimatedRemainingSeconds = nil
+                    }, to: jobID, in: jobs)
+            })
         let token = UUID()
         runTokens[jobID] = token
         let retiring = Array(retiringRuns.values)
@@ -764,13 +804,14 @@ final class VoiceLibraryPreparation: ObservableObject {
                     runTokens.removeValue(forKey: jobID)
                 }
             }
+            guard await started.value else { return }
             for previous in retiring { await previous.value }
             guard !Task.isCancelled, runTokens[jobID] == token,
                 let current = library.jobs.first(where: { $0.id == jobID })
             else { return }
             guard canResume(current) else {
                 let reason = errorMessage ?? "The provider changed. Review General settings before resuming."
-                update(jobID) {
+                await updateInOrder(jobID) {
                     $0.state = .paused
                     $0.failures["configuration"] = reason
                 }
@@ -819,7 +860,7 @@ final class VoiceLibraryPreparation: ObservableObject {
         extractor: any VoiceExampleEmbeddingExtracting, discoverer: any VoiceRecordingDiscovering
     ) async {
         guard
-            update(
+            await updateInOrder(
                 jobID,
                 {
                     if $0.discover && $0.discoveryConfiguration == nil {
@@ -839,7 +880,7 @@ final class VoiceLibraryPreparation: ObservableObject {
             operation: "voiceExampleEmbedding", provider: job.providerID.uuidString,
             model: job.type.modelID, configuration: job.type.revision + ":" + job.type.compatibilityVersion)
         guard
-            update(
+            await updateInOrder(
                 jobID,
                 {
                     $0.progressPhase = "Preparing voice examples"
@@ -858,7 +899,12 @@ final class VoiceLibraryPreparation: ObservableObject {
         var aliases = Dictionary(grouping: library.examples, by: VoiceExactReviewDecisions.Key.init)
         var representationOwners: [VoiceExactReviewDecisions.Key: UUID] = [:]
         var reusedVectors: [VoiceExactReviewDecisions.Key: TypedVoiceEmbedding] = [:]
+        // Prepared vectors wait for the next checkpoint, which saves them with
+        // their completion receipt in one transaction.
+        var pendingRepresentations: [UUID: TypedVoiceEmbedding] = [:]
 
+        var pendingSkips: [UUID: VoiceLibraryStore.PreparationSkip] = [:]
+        /// Counts an example as prepared; the checkpoint must find its vector.
         func markCompleted(_ id: UUID) {
             if completed.insert(id).inserted {
                 pendingCompletions.append(id)
@@ -866,43 +912,40 @@ final class VoiceLibraryPreparation: ObservableObject {
             }
             pendingFailures.removeValue(forKey: id.uuidString)
         }
-        func checkpoint() -> Bool {
-            guard !pendingCompletions.isEmpty || !pendingFailures.isEmpty else { return true }
+        /// Counts an example as finished without a vector, for a reason the
+        /// checkpoint checks again.
+        func markSkipped(_ id: UUID, _ reason: VoiceLibraryStore.PreparationSkip) {
+            if completed.insert(id).inserted {
+                pendingSkips[id] = reason
+                completionSources[id] = metadata[id]
+            }
+            pendingFailures.removeValue(forKey: id.uuidString)
+        }
+        func checkpoint() async -> Bool {
+            guard !pendingCompletions.isEmpty || !pendingSkips.isEmpty || !pendingFailures.isEmpty else {
+                return true
+            }
             guard !Task.isCancelled, library.jobs.first(where: { $0.id == jobID })?.state == .running else {
                 return false
             }
-            refreshMetadata()
-            var checkedAudio: [String: Bool] = [:]
-            let currentCompletions = pendingCompletions.filter { id in
-                guard let original = completionSources[id], let current = metadata[id], !current.excluded else {
-                    return true
-                }
-                let sameSource = original.range == current.range && original.audioRevision == current.audioRevision
-                let audioKey = "\(current.meetingID)|\(current.audioFile ?? "")|\(current.audioRevision ?? "")"
-                let audioCurrent: Bool
-                if current.audioRevision == nil {
-                    audioCurrent = true
-                }
-                else if let checked = checkedAudio[audioKey] {
-                    audioCurrent = checked
-                }
-                else {
-                    audioCurrent = library.audioIsCurrent(current)
-                    checkedAudio[audioKey] = audioCurrent
-                }
-                guard sameSource, audioCurrent else {
-                    completed.remove(id)
-                    pendingFailures[id.uuidString] =
-                        "The source audio changed during preparation. Review a new example."
-                    return false
-                }
-                return true
-            }
-            guard complete(currentCompletions, failures: pendingFailures, jobID: jobID) else { return false }
+            // The store checks each source once the save owns the library and
+            // records receipts only for what it accepted.
+            let saving = VoiceLibraryStore.PreparationCheckpoint(
+                type: job.type, completions: pendingCompletions, skipped: pendingSkips, sources: completionSources,
+                representations: pendingRepresentations)
+            let representations = pendingRepresentations
+            guard
+                let saved = await complete(saving, failures: pendingFailures, jobID: jobID)
+            else { return false }
+            completed.subtract(saved.rejected)
             pendingCompletions.removeAll(keepingCapacity: true)
+            pendingSkips.removeAll(keepingCapacity: true)
             pendingFailures.removeAll(keepingCapacity: true)
             completionSources.removeAll(keepingCapacity: true)
+            pendingRepresentations.removeAll(keepingCapacity: true)
             reusedVectors.removeAll(keepingCapacity: true)
+            // This run's own vectors need no metadata refresh.
+            if !representations.isEmpty { representationRevision = library.representationsRevision }
             library.releaseRepresentations()
             checkpointStarted = SuspendingClock.now
             return true
@@ -930,6 +973,12 @@ final class VoiceLibraryPreparation: ObservableObject {
             let known = representationOwners[key]
             let ids = (known.map { [$0] } ?? []) + (aliases[key] ?? []).map(\.id).filter { $0 != known }
             for id in ids where id != example.id {
+                if let value = pendingRepresentations[id],
+                    metadata[id].flatMap(VoiceExactReviewDecisions.Key.init) == key
+                {
+                    reusedVectors[key] = value
+                    return value
+                }
                 guard let current = metadata[id], VoiceExactReviewDecisions.Key(current) == key,
                     let alias = library.hydratedExample(id: id),
                     let value = alias.voiceEmbeddings.first(where: { $0.type == job.type && $0.isValid })
@@ -950,105 +999,128 @@ final class VoiceLibraryPreparation: ObservableObject {
         var remainingAudio = remainingDurations.values.reduce(0, +)
         var measuredAudio = 0.0
         var measuredSeconds = 0.0
-        for (position, exampleID) in job.exampleIDs.enumerated() {
-            if position > 0 && (position.isMultiple(of: 64) || AudioTaskProgress.elapsed(since: checkpointStarted) >= 1)
-            {
-                guard checkpoint() else { return }
+        /// Saves vectors prepared since the last checkpoint without their
+        /// receipts, so a paused or cancelled batch reuses them on resume.
+        func saveUncountedVectors() async {
+            guard !pendingRepresentations.isEmpty else { return }
+            let saving = VoiceLibraryStore.PreparationCheckpoint(
+                type: job.type, completions: Array(pendingRepresentations.keys), sources: completionSources,
+                representations: pendingRepresentations)
+            let library = library
+            // Runs apart from the cancelled run so the save still takes its turn.
+            await Task {
+                _ = await library.savePreparation(saving, updateJobs: { jobs, _, _ in jobs })
+            }.value
+        }
+        func prepareItems() async -> Bool {
+            for (position, exampleID) in job.exampleIDs.enumerated() {
+                if position > 0
+                    && (position.isMultiple(of: 64) || AudioTaskProgress.elapsed(since: checkpointStarted) >= 1)
+                {
+                    guard await checkpoint() else { return false }
+                }
+                // Yield between items so reused vectors and aliases never run a long
+                // stretch on the main actor, then wait out any save in progress.
                 await Task.yield()
-            }
-            guard !Task.isCancelled,
-                library.jobs.first(where: { $0.id == jobID })?.state == .running
-            else { return }
-            if completed.contains(exampleID) { continue }
-            defer { remainingAudio = max(0, remainingAudio - (remainingDurations[exampleID] ?? 0)) }
-            refreshMetadata()
-            guard let currentMetadata = metadata[exampleID], !currentMetadata.excluded else {
-                markCompleted(exampleID)
-                continue
-            }
-            // A current scan's failed PCM assessment is already an analysis result.
-            // Retrying the same unusable excerpt cannot produce useful evidence.
-            if job.discover, let configuration = job.discoveryConfiguration,
-                currentMetadata.detectedSpeakerConfiguration == configuration,
-                let quality = currentMetadata.currentSampleQuality,
-                quality.scanConfiguration == configuration.pipeline, quality.issue != nil
-            {
-                if library.audioIsCurrent(currentMetadata) {
-                    markCompleted(exampleID)
-                }
-                else {
-                    pendingFailures[exampleID.uuidString] = "Audio is unavailable for this model’s preparation."
-                }
-                continue
-            }
-            guard let example = library.hydratedExample(id: exampleID) else {
-                pendingFailures[exampleID.uuidString] = "Couldn’t read saved voice representations."
-                continue
-            }
-            if let value = example.voiceEmbeddings.first(where: { $0.type == job.type && $0.isValid }),
-                example.audioRevision == nil || library.audioIsCurrent(currentMetadata)
-            {
-                remember(value, example: example)
-                markCompleted(exampleID)
-                continue
-            }
-            guard library.audioIsCurrent(currentMetadata) else {
-                pendingFailures[exampleID.uuidString] = "Audio is unavailable for this model’s preparation."
-                continue
-            }
-            if let value = compatibleAlias(for: example) {
-                guard library.addRepresentation(exampleID: exampleID, embedding: value) else { return }
-                representationRevision = library.representationsRevision
-                remember(value, example: example)
-                markCompleted(exampleID)
-                continue
-            }
-            do {
-                updateExampleEstimate(jobID: jobID, key: performanceKey, remainingAudio: remainingAudio)
-                let representation = try await extractor.extract(
-                    example: example, directory: directory(example.meetingID), type: job.type)
-                try Task.checkCancellation()
-                guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
+                await library.awaitPendingWrites()
+                guard !Task.isCancelled,
+                    library.jobs.first(where: { $0.id == jobID })?.state == .running
+                else { return false }
+                if completed.contains(exampleID) { continue }
+                defer { remainingAudio = max(0, remainingAudio - (remainingDurations[exampleID] ?? 0)) }
                 refreshMetadata()
-                guard representation.type == job.type, representation.isValid else {
-                    throw ServiceError("The provider returned an incompatible voice representation.")
+                guard let currentMetadata = metadata[exampleID], !currentMetadata.excluded else {
+                    markSkipped(exampleID, .excluded)
+                    continue
                 }
-                // Exclusion and audio changes during extraction invalidate its snapshot.
-                guard let current = library.examples.first(where: { $0.id == exampleID }), !current.excluded else {
+                // A current scan's failed PCM assessment is already an analysis result.
+                // Retrying the same unusable excerpt cannot produce useful evidence.
+                if job.discover, let configuration = job.discoveryConfiguration,
+                    currentMetadata.detectedSpeakerConfiguration == configuration,
+                    let quality = currentMetadata.currentSampleQuality,
+                    quality.scanConfiguration == configuration.pipeline, quality.issue != nil
+                {
+                    if library.audioIsCurrent(currentMetadata) {
+                        markSkipped(exampleID, .unusable)
+                    }
+                    else {
+                        pendingFailures[exampleID.uuidString] = "Audio is unavailable for this model’s preparation."
+                    }
+                    continue
+                }
+                guard let example = library.hydratedExample(id: exampleID) else {
+                    pendingFailures[exampleID.uuidString] = "Couldn’t read saved voice representations."
+                    continue
+                }
+                if let value = example.voiceEmbeddings.first(where: { $0.type == job.type && $0.isValid }),
+                    example.audioRevision == nil || library.audioIsCurrent(currentMetadata)
+                {
+                    remember(value, example: example)
                     markCompleted(exampleID)
                     continue
                 }
-                guard current.audioFile == example.audioFile, current.start == example.start,
-                    current.spans == example.spans,
-                    current.end == example.end, current.audioRevision == example.audioRevision,
-                    library.audioIsCurrent(current)
-                else { throw ServiceError("The source audio changed during preparation. Review a new example.") }
-                guard library.addRepresentation(exampleID: exampleID, embedding: representation) else { return }
-                representationRevision = library.representationsRevision
-                remember(representation, example: current)
-                markCompleted(exampleID)
-                if let seconds = await extractor.processingDuration(), let duration = example.range?.speechDuration {
+                guard library.audioIsCurrent(currentMetadata) else {
+                    pendingFailures[exampleID.uuidString] = "Audio is unavailable for this model’s preparation."
+                    continue
+                }
+                if let value = compatibleAlias(for: example) {
+                    pendingRepresentations[exampleID] = value
+                    remember(value, example: example)
+                    markCompleted(exampleID)
+                    continue
+                }
+                do {
+                    updateExampleEstimate(jobID: jobID, key: performanceKey, remainingAudio: remainingAudio)
+                    let representation = try await extractor.extract(
+                        example: example, directory: directory(example.meetingID), type: job.type)
                     try Task.checkCancellation()
-                    guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
-                    measuredAudio += duration
-                    measuredSeconds += seconds
-                    // Short examples can finish below the cache's minimum sample interval.
-                    if measuredSeconds >= 0.25 {
-                        performanceCache?.record(
-                            key: performanceKey, completedUnits: measuredAudio,
-                            elapsedSeconds: measuredSeconds)
-                        measuredAudio = 0
-                        measuredSeconds = 0
+                    guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return false }
+                    refreshMetadata()
+                    guard representation.type == job.type, representation.isValid else {
+                        throw ServiceError("The provider returned an incompatible voice representation.")
+                    }
+                    // Exclusion and audio changes during extraction invalidate its snapshot.
+                    guard let current = library.examples.first(where: { $0.id == exampleID }), !current.excluded else {
+                        markSkipped(exampleID, .excluded)
+                        continue
+                    }
+                    guard current.audioFile == example.audioFile, current.start == example.start,
+                        current.spans == example.spans,
+                        current.end == example.end, current.audioRevision == example.audioRevision,
+                        library.audioIsCurrent(current)
+                    else { throw ServiceError("The source audio changed during preparation. Review a new example.") }
+                    pendingRepresentations[exampleID] = representation
+                    remember(representation, example: current)
+                    markCompleted(exampleID)
+                    if let seconds = await extractor.processingDuration(), let duration = example.range?.speechDuration
+                    {
+                        try Task.checkCancellation()
+                        guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return false }
+                        measuredAudio += duration
+                        measuredSeconds += seconds
+                        // Short examples can finish below the cache's minimum sample interval.
+                        if measuredSeconds >= 0.25 {
+                            performanceCache?.record(
+                                key: performanceKey, completedUnits: measuredAudio,
+                                elapsedSeconds: measuredSeconds)
+                            measuredAudio = 0
+                            measuredSeconds = 0
+                        }
                     }
                 }
+                catch is CancellationError { return false }
+                catch { pendingFailures[exampleID.uuidString] = error.localizedDescription }
             }
-            catch is CancellationError { return }
-            catch { pendingFailures[exampleID.uuidString] = error.localizedDescription }
+            return true
         }
-        guard checkpoint() else { return }
+        guard await prepareItems() else {
+            await saveUncountedVectors()
+            return
+        }
+        guard await checkpoint() else { return }
         guard !Task.isCancelled else { return }
         guard
-            update(
+            await updateInOrder(
                 jobID,
                 {
                     $0.progressPhase = "Comparing voice examples"
@@ -1058,7 +1130,7 @@ final class VoiceLibraryPreparation: ObservableObject {
         else { return }
         await library.suggestReviewedPeople(from: people(), policy: currentProvider?()?.voiceMatchingPolicy ?? .default)
         guard !Task.isCancelled else { return }
-        update(jobID) { $0.state = $0.failures.isEmpty ? .completed : .failed }
+        await updateInOrder(jobID) { $0.state = $0.failures.isEmpty ? .completed : .failed }
         resumePendingReferences(directory: directory)
     }
 
@@ -1075,13 +1147,13 @@ final class VoiceLibraryPreparation: ObservableObject {
         let configuration = await discoverer.configuration()
         guard !Task.isCancelled, library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
         if let previous = job.discoveryConfiguration, previous != configuration {
-            update(jobID) {
+            await updateInOrder(jobID) {
                 $0.failures["configuration"] = "The analysis model changed. Start a new scan."
                 $0.state = .failed
             }
             return
         }
-        guard update(jobID, { $0.discoveryConfiguration = configuration }) else { return }
+        guard await updateInOrder(jobID, { $0.discoveryConfiguration = configuration }) else { return }
         for var input in job.discoveryInputs {
             await Task.yield()
             guard !Task.isCancelled, library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
@@ -1097,7 +1169,7 @@ final class VoiceLibraryPreparation: ObservableObject {
                 if input.audioRevisions.isEmpty {
                     input.audioRevisions = saved.revisions
                     guard
-                        update(
+                        await updateInOrder(
                             jobID,
                             { task in
                                 if let index = task.discoveryInputs.firstIndex(where: {
@@ -1122,7 +1194,15 @@ final class VoiceLibraryPreparation: ObservableObject {
                     // revisions were checked above, even for completed inputs.
                     continue
                 }
-                guard library.ingest(meeting: saved.meeting, directory: root) else { return }
+                let ingested = await library.perform { [self] in
+                    guard isCurrentRecording(input, files: files, jobID: jobID) else { return false }
+                    return library.ingest(meeting: saved.meeting, directory: root)
+                }
+                guard ingested else {
+                    try Task.checkCancellation()
+                    guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
+                    throw ServiceError("The source audio changed during analysis. Start a new scan.")
+                }
                 let existing = library.examples.filter { $0.meetingID == input.meetingID && library.audioIsCurrent($0) }
                 // Saved labels can cover a few excerpts without analyzing all speech.
                 // Only a complete, revision-matched model result skips recording analysis.
@@ -1187,15 +1267,26 @@ final class VoiceLibraryPreparation: ObservableObject {
                         input.audioRevisions[$0.0] == VoiceLibraryStore.revision(url: $0.1)
                     })
                 else { throw ServiceError("The source audio changed during analysis. Start a new scan.") }
-                guard library.upsert(candidates),
-                    finishRecording(
-                        input, examples: existing + candidates, jobID: jobID, failureKey: failureKey,
-                        fullyAnalyzed: true)
-                else { return }
+                // Checked again once the command owns the library, immediately
+                // before the candidates and the recording's receipt are saved.
+                let published = await library.perform { [self] in
+                    guard isCurrentRecording(input, files: files, jobID: jobID) else { return false }
+                    return library.upsert(candidates)
+                        && finishRecording(
+                            input, examples: existing + candidates, jobID: jobID, failureKey: failureKey,
+                            fullyAnalyzed: true)
+                }
+                guard published else {
+                    try Task.checkCancellation()
+                    guard library.jobs.first(where: { $0.id == jobID })?.state == .running,
+                        !isCurrentRecording(input, files: files, jobID: jobID)
+                    else { return }
+                    throw ServiceError("The source audio changed during analysis. Start a new scan.")
+                }
             }
             catch is CancellationError { return }
             catch let error as VoiceDiscoveryUnavailable {
-                update(jobID) {
+                await updateInOrder(jobID) {
                     $0.failures[failureKey] = error.localizedDescription
                     $0.state = .failed
                 }
@@ -1203,7 +1294,7 @@ final class VoiceLibraryPreparation: ObservableObject {
             }
             catch {
                 guard
-                    update(
+                    await updateInOrder(
                         jobID,
                         {
                             $0.failures[failureKey] = error.localizedDescription
@@ -1215,11 +1306,20 @@ final class VoiceLibraryPreparation: ObservableObject {
         }
     }
 
+    /// The run still owns a running job and the recording's audio is unchanged.
+    private func isCurrentRecording(_ input: VoiceDiscoveryInput, files: [URL], jobID: UUID) -> Bool {
+        !Task.isCancelled && library.jobs.first(where: { $0.id == jobID })?.state == .running
+            && zip(input.audioFiles, files).allSatisfy({
+                input.audioRevisions[$0.0] == VoiceLibraryStore.revision(url: $0.1)
+            })
+    }
+
+    /// Runs inside the command that saved the recording's candidates.
     private func finishRecording(
         _ input: VoiceDiscoveryInput, examples: [VoiceExample], jobID: UUID, failureKey: String,
         fullyAnalyzed: Bool = false
     ) -> Bool {
-        update(jobID) {
+        updateNow(jobID) {
             if !$0.completedRecordingIDs.contains(input.meetingID) { $0.completedRecordingIDs.append(input.meetingID) }
             if fullyAnalyzed {
                 $0.fullyAnalyzedRecordingIDs = Array(Set(($0.fullyAnalyzedRecordingIDs ?? []) + [input.meetingID]))
@@ -1235,21 +1335,20 @@ final class VoiceLibraryPreparation: ObservableObject {
         result: LocalDiarizationResult, meetingID: UUID,
         configuration: VoiceDiscoveryConfiguration = .community
     ) -> [VoiceExample] {
-        (result.turnSamples ?? []).compactMap { turn in
+        let ranges = DiarizationRangeIndex(result.ranges)
+        let speakers = ResultSpeakers(result.speakers)
+        return (result.turnSamples ?? []).compactMap { turn in
             guard let range = turn.sampleRange, range.isValid,
                 let revision = turn.audioRevision, !revision.isEmpty,
                 turn.start.isFinite, turn.end.isFinite, turn.start >= 0, turn.end > turn.start,
                 range.start + 1.0 / 16000 >= turn.start, range.end <= turn.end + 1.0 / 16000,
                 range.speechDuration >= 2, range.speechDuration <= 10 + 1.0 / 16000,
                 turn.sampleQuality?.issue == nil,
-                result.ranges.contains(where: {
-                    $0.track == turn.track && $0.label == turn.label && $0.start == turn.start
-                        && $0.end == turn.end && $0.associationUncertain != true
+                ranges.containsCertain(track: turn.track, label: turn.label, start: turn.start, end: turn.end),
+                !ranges.overlapping(track: turn.track, start: turn.start, end: turn.end).contains(where: {
+                    result.ranges[$0].label != turn.label
                 }),
-                !result.ranges.contains(where: {
-                    $0.track == turn.track && $0.label != turn.label && $0.start < turn.end && turn.start < $0.end
-                }),
-                let speaker = result.speakers.first(where: { $0.track == turn.track && $0.label == turn.label })
+                let speaker = speakers.first(track: turn.track, label: turn.label)
             else { return nil }
             let identity = discoveryIdentity(
                 meetingID: meetingID, range: range, revision: revision,
@@ -1282,26 +1381,71 @@ final class VoiceLibraryPreparation: ObservableObject {
         return UUID(uuidString: parts.joined(separator: "-"))!
     }
 
-    @discardableResult
-    private func complete(_ exampleIDs: [UUID], failures: [String: String], jobID: UUID) -> Bool {
-        update(jobID) {
-            var known = Set($0.completedExampleIDs)
-            for id in exampleIDs {
-                if known.insert(id).inserted { $0.completedExampleIDs.append(id) }
-                $0.failures.removeValue(forKey: id.uuidString)
-            }
-            $0.failures.merge(failures) { _, latest in latest }
-        }
+    /// Writes prepared representations with the completion receipt that covers
+    /// them, so a reopened job never counts an example whose vector was lost.
+    private func complete(
+        _ checkpoint: VoiceLibraryStore.PreparationCheckpoint, failures: [String: String], jobID: UUID
+    ) async -> VoiceLibraryStore.PreparationSaveResult? {
+        await library.savePreparation(
+            checkpoint,
+            updateJobs: { jobs, accepted, rejected in
+                guard !Task.isCancelled, jobs.first(where: { $0.id == jobID })?.state == .running else { return nil }
+                var failures = failures
+                for id in rejected {
+                    // Retried when the job is resumed.
+                    failures[id.uuidString] = "This example changed during preparation. Resume to prepare it again."
+                }
+                return Self.applying(
+                    { job in
+                        var known = Set(job.completedExampleIDs)
+                        for id in accepted {
+                            if known.insert(id).inserted { job.completedExampleIDs.append(id) }
+                            job.failures.removeValue(forKey: id.uuidString)
+                        }
+                        job.failures.merge(failures) { _, latest in latest }
+                    }, to: jobID, in: jobs)
+            })
     }
 
+    /// Saves a job change in queue order; the task's value is whether it was saved.
     @discardableResult
-    private func update(_ jobID: UUID, _ change: (inout VoicePreparationJob) -> Void) -> Bool {
-        var jobs = library.jobs
-        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return false }
+    private func update(_ jobID: UUID, _ change: @escaping (inout VoicePreparationJob) -> Void) -> Task<Bool, Never> {
+        track(library.changeJobs { jobs in Self.applying(change, to: jobID, in: jobs) })
+    }
+
+    /// Applies a job change inside the running voice command.
+    private func updateNow(_ jobID: UUID, _ change: (inout VoicePreparationJob) -> Void) -> Bool {
+        library.changeJobsNow { jobs in Self.applying(change, to: jobID, in: jobs) }
+    }
+
+    /// Keeps a queued job control until it settles, so shutdown can drain it.
+    @discardableResult
+    private func track(_ control: Task<Bool, Never>) -> Task<Bool, Never> {
+        let id = UUID()
+        pendingControls[id] = control
+        Task { [weak self] in
+            _ = await control.value
+            self?.pendingControls.removeValue(forKey: id)
+        }
+        return control
+    }
+
+    /// A running job's own progress, saved as the next voice command so it
+    /// follows interface changes queued before it, such as Pause.
+    @discardableResult
+    private func updateInOrder(_ jobID: UUID, _ change: @escaping (inout VoicePreparationJob) -> Void) async -> Bool {
+        await library.perform { [self] in updateNow(jobID, change) }
+    }
+
+    private static func applying(
+        _ change: (inout VoicePreparationJob) -> Void, to jobID: UUID, in jobs: [VoicePreparationJob]
+    ) -> [VoicePreparationJob]? {
+        var jobs = jobs
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return nil }
         let previous = jobs[index]
         change(&jobs[index])
         jobs[index].recordTransition(from: previous)
-        return library.setJobs(jobs)
+        return jobs
     }
 
 }

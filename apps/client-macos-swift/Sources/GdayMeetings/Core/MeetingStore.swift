@@ -577,6 +577,22 @@ final class MeetingStore: ObservableObject {
         return succeeded
     }
 
+    /// `save()` for an operation already inside `enqueueVoiceCanonical`, which
+    /// must not enter the meeting queue again. Withdraws its staged voice change
+    /// if the save does not complete.
+    private func saveStagedVoiceChange(personMerge: PersonMerge? = nil) async -> Bool {
+        guard canSave else {
+            errorMessage = "Library is read-only because loading failed. Check the data folder before saving changes."
+            voiceLibrary.cancelStagedChanges()
+            return false
+        }
+        invalidateExternalMeetingReloads(
+            ids: Set(meetings.filter { !lastSavedLibrary.meetings.contains($0) }.map(\.id)))
+        let committed = await performCanonicalSave(personMerge: personMerge)
+        if !committed { voiceLibrary.cancelStagedChanges() }
+        return committed
+    }
+
     @discardableResult private func save(personMerge: PersonMerge? = nil, meetingID: UUID? = nil) async -> Bool {
         guard canSave else {
             errorMessage = "Library is read-only because loading failed. Check the data folder before saving changes."
@@ -1158,34 +1174,38 @@ final class MeetingStore: ObservableObject {
             errorMessage = "Wait for recording, processing, and indexing to finish before merging people."
             return false
         }
-        guard ids.count > 1, ids.contains(targetID), ids.isSubset(of: Set(people.map(\.id))),
-            let targetIndex = people.firstIndex(where: { $0.id == targetID })
-        else {
+        guard ids.count > 1, ids.contains(targetID), ids.isSubset(of: Set(people.map(\.id))) else {
             errorMessage = "Select at least two people and choose one to keep."
             return false
         }
         let sourceIDs = ids.subtracting([targetID])
-        let sources = people.filter { sourceIDs.contains($0.id) }.sorted { $0.id.uuidString < $1.id.uuidString }
         let merge = PersonMerge(sourceIDs: sourceIDs, targetID: targetID)
-        guard voiceLibrary.mergePeople(ids: sourceIDs, into: targetID, staged: true) else {
-            errorMessage = voiceLibrary.errorMessage ?? "Couldn’t update voice samples."
-            return false
-        }
-        for source in sources { people[targetIndex] = PersonMerge.combining(source, into: people[targetIndex]) }
-        people.removeAll { sourceIDs.contains($0.id) }
-        for index in meetings.indices { merge.apply(to: &meetings[index]) }
-        let targetKey = Self.contextChatKey(personID: targetID)
-        for source in sources {
-            let sourceKey = Self.contextChatKey(personID: source.id)
-            if let messages = contextualChats.removeValue(forKey: sourceKey) {
-                var combined = contextualChats[targetKey] ?? []
-                for message in messages where !combined.contains(where: { $0.id == message.id }) {
-                    combined.append(message)
-                }
-                contextualChats[targetKey] = combined.sorted { $0.createdAt < $1.createdAt }
+        // Staged voice changes are saved by this command's own canonical save.
+        return await enqueueVoiceCanonical { [self] in
+            guard ids.isSubset(of: Set(people.map(\.id))),
+                let targetIndex = people.firstIndex(where: { $0.id == targetID })
+            else { return false }
+            let sources = people.filter { sourceIDs.contains($0.id) }.sorted { $0.id.uuidString < $1.id.uuidString }
+            guard voiceLibrary.mergePeople(ids: sourceIDs, into: targetID, staged: true) else {
+                errorMessage = voiceLibrary.errorMessage ?? "Couldn’t update voice samples."
+                return false
             }
+            for source in sources { people[targetIndex] = PersonMerge.combining(source, into: people[targetIndex]) }
+            people.removeAll { sourceIDs.contains($0.id) }
+            for index in meetings.indices { merge.apply(to: &meetings[index]) }
+            let targetKey = Self.contextChatKey(personID: targetID)
+            for source in sources {
+                let sourceKey = Self.contextChatKey(personID: source.id)
+                if let messages = contextualChats.removeValue(forKey: sourceKey) {
+                    var combined = contextualChats[targetKey] ?? []
+                    for message in messages where !combined.contains(where: { $0.id == message.id }) {
+                        combined.append(message)
+                    }
+                    contextualChats[targetKey] = combined.sorted { $0.createdAt < $1.createdAt }
+                }
+            }
+            return await saveStagedVoiceChange(personMerge: merge)
         }
-        return await save(personMerge: merge)
     }
 
     func deletePerson(id: UUID) async {
@@ -1195,13 +1215,15 @@ final class MeetingStore: ObservableObject {
         }
         guard await flushCanonicalWrites() else { return }
         guard canSave, await removeRelationships(personID: id) else { return }
-        guard voiceLibrary.removePerson(id: id, staged: true) else {
-            errorMessage = voiceLibrary.errorMessage
-            return
+        _ = await enqueueVoiceCanonical { [self] in
+            guard voiceLibrary.removePerson(id: id, staged: true) else {
+                errorMessage = voiceLibrary.errorMessage
+                return false
+            }
+            people.removeAll { $0.id == id }
+            contextualChats.removeValue(forKey: Self.contextChatKey(personID: id))
+            return await saveStagedVoiceChange()
         }
-        people.removeAll { $0.id == id }
-        contextualChats.removeValue(forKey: Self.contextChatKey(personID: id))
-        await save()
     }
     private func removeRelationships(personID: UUID? = nil, tagID: UUID? = nil) async -> Bool {
         guard !indexNeedsInitialRebuild else {

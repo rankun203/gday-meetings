@@ -167,6 +167,7 @@ final class VoiceLibraryStore: ObservableObject {
         var metadata: [VoiceExample]
         var hydrated: [VoiceExample]
         var playableIDs: Set<UUID>
+        var vectors: [UUID: ReviewVector] = [:]
     }
     private struct ReviewRead {
         var id = UUID()
@@ -202,7 +203,30 @@ final class VoiceLibraryStore: ObservableObject {
     private var readable = true
     private var unavailableError: String?
     private var pendingDocument: VoiceLibraryDocument?
+    /// Examples a staged canonical write changes, when the stager knows them.
+    private var pendingChangedExampleIDs: Set<UUID>?
+    /// Set while a canonical or background commit owns the library files.
     private var canonicalCommitInFlight = false
+    /// The command that owns voice writes, as seen from inside it.
+    @TaskLocal private static var activeWriteCommand: UUID?
+    /// Completion of the most recently queued command; the next command waits on it.
+    private var writeTail: Task<Void, Never>?
+    /// Commands queued or running.
+    private var queuedWriteCommands = 0
+    private var currentWriteCommand: UUID?
+    /// Decoded review vectors by example, with the representation file revision
+    /// they were read at. Decisions change metadata only, so a review refresh
+    /// after a decision reuses these instead of decoding every file again.
+    private var reviewVectors: [UUID: ReviewVector] = [:]
+    private struct ReviewVector: Sendable {
+        var revision: String?
+        var embeddings: [TypedVoiceEmbedding]
+    }
+    /// Runs on the worker before each background commit; tests hold it to keep
+    /// a real save in progress.
+    var beforeBackgroundCommit: (@Sendable () -> Void)?
+    /// Background commits started; tests use it to confirm saves left the main actor.
+    private(set) var backgroundCommitCount = 0
     private struct ProjectionCacheEntry {
         var input: Meeting
         var output: Meeting
@@ -312,6 +336,19 @@ final class VoiceLibraryStore: ObservableObject {
             try beforeLoad?()
             let persistence = try VoiceLibraryPersistence(directory: directory, writable: writable, write: write)
             var document = try persistence.load() ?? VoiceLibraryDocument()
+            if writable, document.undo.contains(where: { $0.sequence == nil }) {
+                // Rename positional Undo files to stable sequence names in one
+                // transaction; an interrupted rename is redone on the next load.
+                var previous = VoiceLibraryDocument()
+                previous.undo = document.undo
+                for index in document.undo.indices {
+                    document.undo[index].sequence = index + 1
+                    document.undo[index].legacyPosition = nil
+                }
+                var next = VoiceLibraryDocument()
+                next.undo = document.undo
+                try persistence.commit(previous: previous, next: next)
+            }
             let previousReferences = document
             document.withdrawInvalidSelectedReferences()
             if writable, document != previousReferences {
@@ -382,21 +419,27 @@ final class VoiceLibraryStore: ObservableObject {
         hydratedIDs.removeAll()
     }
 
+    private static func metadata(_ example: VoiceExample) -> VoiceExample {
+        var value = example
+        value.embeddings = []
+        return value
+    }
+
+    /// Rebuilds every derived index from the document. Used after loading and
+    /// for writes that may touch any example, such as merging people.
     @discardableResult
     private func publish() -> Set<UUID> {
-        let metadata = document.examples.map { example in
-            var value = example
-            value.embeddings = []
-            return value
-        }
+        let metadata = document.examples.map(Self.metadata)
         let affected = updateProjectionEvidence(metadata: metadata)
         let representationsChanged = publishedRepresentationsRevision != representationsRevision
         publishedRepresentationsRevision = representationsRevision
         let referenceMetadataChanged = examples != metadata || deletedPeople != document.deletedPersonIDs
         if referenceMetadataChanged || representationsChanged {
-            updateReferenceFeedbackProfiles(metadata: metadata, metadataChanged: referenceMetadataChanged)
+            updateReferenceFeedbackProfiles(
+                confirmed: referenceMetadataChanged
+                    ? metadata.filter { $0.review == .confirmed && !$0.excluded } : referenceFeedbackConfirmedMetadata)
         }
-        if examples != metadata || deletedPeople != document.deletedPersonIDs {
+        if referenceMetadataChanged {
             invalidateReviewAudio()
         }
         else if representationsChanged {
@@ -409,17 +452,36 @@ final class VoiceLibraryStore: ObservableObject {
             exampleIndices = Dictionary(uniqueKeysWithValues: metadata.enumerated().map { ($0.element.id, $0.offset) })
             personExampleIDs = [:]
             exactExampleIDs = [:]
-            for example in metadata {
-                if let key = VoiceExactReviewDecisions.Key(example) {
-                    exactExampleIDs[key, default: []].insert(example.id)
-                }
-                for personID in [example.personID, example.suggestedPersonID, example.namedPersonID].compactMap({ $0 })
-                {
-                    personExampleIDs[personID, default: []].insert(example.id)
-                }
-            }
+            for example in metadata { index(example) }
             hydratedIDs.formIntersection(exampleIndices.keys)
+            reviewVectors = reviewVectors.filter { exampleIndices[$0.key] != nil }
         }
+        publishDecisionsAndUndo()
+        if representationsChanged { referenceFeedbackRevision += 1 }
+        return affected
+    }
+
+    private func index(_ example: VoiceExample) {
+        if let key = VoiceExactReviewDecisions.Key(example) {
+            exactExampleIDs[key, default: []].insert(example.id)
+        }
+        for personID in [example.personID, example.suggestedPersonID, example.namedPersonID].compactMap({ $0 }) {
+            personExampleIDs[personID, default: []].insert(example.id)
+        }
+    }
+
+    private func unindex(_ example: VoiceExample) {
+        if let key = VoiceExactReviewDecisions.Key(example) {
+            exactExampleIDs[key]?.remove(example.id)
+            if exactExampleIDs[key]?.isEmpty == true { exactExampleIDs[key] = nil }
+        }
+        for personID in [example.personID, example.suggestedPersonID, example.namedPersonID].compactMap({ $0 }) {
+            personExampleIDs[personID]?.remove(example.id)
+            if personExampleIDs[personID]?.isEmpty == true { personExampleIDs[personID] = nil }
+        }
+    }
+
+    private func publishDecisionsAndUndo() {
         if decisions != document.decisions {
             decisions = document.decisions
             speakerDecisionIndices = Dictionary(
@@ -429,18 +491,326 @@ final class VoiceLibraryStore: ObservableObject {
                 uniquingKeysWith: { _, latest in latest })
             referenceFeedbackRevision += 1
         }
-        if representationsChanged { referenceFeedbackRevision += 1 }
         canUndo = !document.undo.isEmpty
         reviewUndoID = document.undo.last?.id
         publishJobs()
+    }
+
+    /// Publishes a write that replaced or appended only `changes`. Produces the
+    /// same indexes, projection evidence and notifications as `publish()`,
+    /// visiting the changed examples and their meetings instead of the library.
+    private func publish(changes: [(old: VoiceExample?, new: VoiceExample)], decisionsChanged: Bool) -> Set<UUID> {
+        guard deletedPeople == document.deletedPersonIDs else { return publish() }
+        var nextExamples = examples
+        var changedMetadata: [(old: VoiceExample?, new: VoiceExample)] = []
+        for change in changes {
+            if let old = change.old, let index = exampleIndices[old.id] {
+                guard nextExamples[index] != change.new else { continue }
+                nextExamples[index] = change.new
+            }
+            else {
+                exampleIndices[change.new.id] = nextExamples.count
+                nextExamples.append(change.new)
+            }
+            changedMetadata.append(change)
+        }
+        let affected = updateProjectionEvidence(changes: changedMetadata, decisionsChanged: decisionsChanged)
+        let representationsChanged = publishedRepresentationsRevision != representationsRevision
+        publishedRepresentationsRevision = representationsRevision
+        let metadataChanged = !changedMetadata.isEmpty
+        if metadataChanged || representationsChanged {
+            let confirmedChanged = changedMetadata.contains { change in
+                [change.old, change.new].contains { $0?.review == .confirmed && $0?.excluded == false }
+            }
+            var confirmed = referenceFeedbackConfirmedMetadata
+            if confirmedChanged {
+                let ids = Set(changedMetadata.map(\.new.id))
+                confirmed.removeAll { ids.contains($0.id) }
+                confirmed += changedMetadata.map(\.new).filter { $0.review == .confirmed && !$0.excluded }
+                confirmed.sort { exampleIndices[$0.id]! < exampleIndices[$1.id]! }
+            }
+            updateReferenceFeedbackProfiles(confirmed: confirmed)
+        }
+        if metadataChanged {
+            invalidateReviewAudio()
+        }
+        else if representationsChanged {
+            scheduleReviewRepresentationRefresh()
+        }
+        if metadataChanged {
+            referenceFeedbackRevision += 1
+            examples = nextExamples
+            for change in changedMetadata {
+                if let old = change.old { unindex(old) }
+                index(change.new)
+            }
+        }
+        publishDecisionsAndUndo()
+        if representationsChanged { referenceFeedbackRevision += 1 }
         return affected
     }
 
+    /// Changed records for one write. Examples are complete replacement or new
+    /// values; the other collections stay small and are replaced whole.
+    private struct VoiceEdit {
+        var examples: [VoiceExample] = []
+        var decisions: [VoiceSpeakerDecision]?
+        var undo: [VoiceLibraryUndo]?
+        var jobs: [VoicePreparationJob]?
+        /// Meetings to refresh even when their review evidence looks unchanged.
+        var reviewedMeetings: Set<UUID> = []
+
+        var isEmpty: Bool { examples.isEmpty && decisions == nil && undo == nil && jobs == nil }
+
+        mutating func set(_ example: VoiceExample) {
+            if let index = examples.firstIndex(where: { $0.id == example.id }) {
+                examples[index] = example
+            }
+            else {
+                examples.append(example)
+            }
+        }
+    }
+
+    /// Selected references depend on their speaker decision. Excerpt edits
+    /// check their own examples; decision changes check every selected reference.
+    private func withdrawInvalidSelectedReferences(_ edit: inout VoiceEdit) {
+        let decisions = edit.decisions ?? document.decisions
+        let deleted = Set(document.deletedPersonIDs)
+        let edited = Set(edit.examples.map(\.id))
+        var candidates = edit.examples.filter { $0.selectedReference != nil }
+        if edit.decisions != nil {
+            candidates += document.examples.filter { $0.selectedReference != nil && !edited.contains($0.id) }
+        }
+        for var example in candidates {
+            guard let origin = example.selectedReference,
+                deleted.contains(origin.personID)
+                    || !decisions.contains(where: {
+                        $0.meetingID == origin.meetingID && $0.speakerID == origin.speakerID
+                            && $0.personID == origin.personID
+                    })
+            else { continue }
+            let previous = example
+            example.personID = nil
+            example.review = .unassigned
+            if example != previous || edited.contains(example.id) { edit.set(example) }
+        }
+    }
+
+    /// Partial documents holding only the records the edit changes. Persistence
+    /// diffs them like whole documents and writes only the changed files.
+    private func partialDocuments(_ edit: VoiceEdit) -> (previous: VoiceLibraryDocument, next: VoiceLibraryDocument) {
+        var previous = VoiceLibraryDocument()
+        var next = VoiceLibraryDocument()
+        for value in edit.examples {
+            if let index = exampleIndices[value.id] { previous.examples.append(document.examples[index]) }
+            next.examples.append(value)
+        }
+        if let decisions = edit.decisions {
+            previous.decisions = document.decisions
+            next.decisions = decisions
+        }
+        if let undo = edit.undo {
+            previous.undo = document.undo
+            next.undo = undo
+        }
+        if let jobs = edit.jobs {
+            previous.jobs = document.jobs
+            next.jobs = jobs
+        }
+        return (previous, next)
+    }
+
+    /// Applies a committed edit to the document and publishes it. Returns the
+    /// meetings whose projection changed and those whose review changed.
+    private func apply(_ edit: VoiceEdit, warning: String?) -> (affected: Set<UUID>, reviewed: Set<UUID>) {
+        var changes: [(old: VoiceExample?, new: VoiceExample)] = []
+        var reviewed = edit.reviewedMeetings
+        var changedRepresentations = false
+        for value in edit.examples {
+            if let index = exampleIndices[value.id] {
+                let prior = document.examples[index]
+                if prior.embeddings != value.embeddings { changedRepresentations = true }
+                if !prior.hasSameReviewEvidence(as: value) { reviewed.formUnion([prior.meetingID, value.meetingID]) }
+                if prior.embeddings != value.embeddings { reviewVectors[value.id] = nil }
+                document.examples[index] = value
+                changes.append((examples[index], Self.metadata(value)))
+            }
+            else {
+                if !value.embeddings.isEmpty { changedRepresentations = true }
+                if value.isReviewed || value.namedPersonID != nil { reviewed.insert(value.meetingID) }
+                document.examples.append(value)
+                changes.append((nil, Self.metadata(value)))
+            }
+        }
+        var decisionsChanged = false
+        if let decisions = edit.decisions, decisions != document.decisions {
+            reviewed.formUnion(Set(document.decisions).symmetricDifference(Set(decisions)).map(\.meetingID))
+            document.decisions = decisions
+            decisionsChanged = true
+        }
+        if let undo = edit.undo { document.undo = undo }
+        if let jobs = edit.jobs { document.jobs = jobs }
+        if changedRepresentations { representationsRevision += 1 }
+        errorMessage = warning
+        let affected = publish(changes: changes, decisionsChanged: decisionsChanged)
+        hydratedIDs.formUnion(edit.examples.filter { !$0.embeddings.isEmpty }.map(\.id))
+        releaseRepresentations()
+        return (affected, reviewed)
+    }
+
+    /// Synchronous durable write for callers outside the review flow.
+    private func commit(_ change: VoiceEdit) -> Bool {
+        var edit = change
+        guard admitVoiceWrite() else { return false }
+        guard readable, canWrite(), let persistence else {
+            errorMessage = "The voice library is read-only. Check the data folder before saving changes."
+            return false
+        }
+        withdrawInvalidSelectedReferences(&edit)
+        guard !edit.isEmpty else { return true }
+        let documents = partialDocuments(edit)
+        do {
+            try persistence.commit(previous: documents.previous, next: documents.next)
+            let result = apply(edit, warning: persistence.maintenanceWarning)
+            notifyProjectionChanges(affected: result.affected, reviewed: result.reviewed)
+            return true
+        }
+        catch {
+            errorMessage = "Couldn’t save the voice library. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Durable write with the file work on a worker. The library stays reserved
+    /// until the result is published, so later writes keep their order. A true
+    /// result means the change is committed, as with the synchronous path.
+    private func commitInBackground(_ change: VoiceEdit) async -> Bool {
+        var edit = change
+        // The suspension below must not let another writer in.
+        guard isInsideWriteCommand else {
+            assertionFailure("Background voice commits run inside a write command.")
+            return false
+        }
+        guard admitVoiceWrite() else { return false }
+        guard readable, canWrite(), let persistence else {
+            errorMessage = "The voice library is read-only. Check the data folder before saving changes."
+            return false
+        }
+        withdrawInvalidSelectedReferences(&edit)
+        guard !edit.isEmpty else { return true }
+        let documents = partialDocuments(edit)
+        let snapshot = persistence.snapshot()
+        let directory = url.deletingLastPathComponent()
+        canonicalCommitInFlight = true
+        backgroundCommitCount += 1
+        defer { canonicalCommitInFlight = false }
+        let hook = beforeBackgroundCommit
+        let outcome = await Task.detached(priority: .userInitiated) {
+            () -> Result<(VoiceLibraryPersistence.Snapshot, String?), Error> in
+            hook?()
+            do {
+                let worker = try VoiceLibraryPersistence(directory: directory, write: snapshot.write)
+                worker.adopt(snapshot)
+                try worker.commit(previous: documents.previous, next: documents.next)
+                return .success((worker.snapshot(), worker.maintenanceWarning))
+            }
+            catch { return .failure(error) }
+        }.value
+        switch outcome {
+        case .success(let (state, warning)):
+            persistence.adopt(state)
+            let result = apply(edit, warning: warning)
+            notifyProjectionChanges(affected: result.affected, reviewed: result.reviewed)
+            return true
+        case .failure(let error):
+            errorMessage = "Couldn’t save the voice library. \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    // MARK: Ordered writes
+
+    /// Runs `command` as the only voice writer, after every command queued
+    /// before it. Commands run in call order. A command revalidates its inputs
+    /// when it starts, because earlier commands may have changed the library;
+    /// cancelling the caller cancels the command. Synchronous writes inside it
+    /// and canonical saves it awaits share its ownership. A command must never
+    /// wait for the meeting queue (`enqueueCanonical`): meeting operations take
+    /// their queue position first and then a voice command, so the two queues
+    /// are always entered in that order.
+    func perform<T: Sendable>(_ command: @escaping @MainActor () async -> T) async -> T {
+        if isInsideWriteCommand { return await command() }
+        let task = enqueue(command)
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Reserves the next queue position now, from synchronous code, and returns
+    /// the command's task. Cancelling the task cancels the command.
+    func enqueue<T: Sendable>(_ command: @escaping @MainActor () async -> T) -> Task<T, Never> {
+        let previous = writeTail
+        let token = UUID()
+        queuedWriteCommands += 1
+        let task = Task { @MainActor in
+            await previous?.value
+            currentWriteCommand = token
+            defer {
+                currentWriteCommand = nil
+                queuedWriteCommands -= 1
+            }
+            return await Self.$activeWriteCommand.withValue(token) { await command() }
+        }
+        writeTail = Task { _ = await task.value }
+        return task
+    }
+
+    /// Commands queued or running; tests use it to force interleavings.
+    var pendingWriteCommandCount: Int { queuedWriteCommands }
+
+    private var isInsideWriteCommand: Bool {
+        currentWriteCommand != nil && Self.activeWriteCommand == currentWriteCommand
+    }
+
+    /// Synchronous writes run inside a command, or immediately when no command
+    /// is queued; a caller cannot write past queued commands.
+    private var mayWriteNow: Bool { isInsideWriteCommand || queuedWriteCommands == 0 }
+
+    /// Read barrier for synchronous representation reads outside a command:
+    /// returns once queued writes have published.
+    func awaitPendingWrites() async {
+        guard !isInsideWriteCommand else { return }
+        while queuedWriteCommands > 0, !Task.isCancelled { await writeTail?.value }
+    }
+
+    /// Saves a job change in queue order. The change runs immediately when no
+    /// command is queued, otherwise its queue position is reserved now. The
+    /// task's value is whether the change was saved.
+    @discardableResult
+    func changeJobs(_ change: @escaping ([VoicePreparationJob]) -> [VoicePreparationJob]?) -> Task<Bool, Never> {
+        guard isLoaded, readable else { return Task { false } }
+        if isInsideWriteCommand || (mayWriteNow && !canonicalCommitInFlight && pendingDocument == nil) {
+            let saved = changeJobsNow(change)
+            return Task { saved }
+        }
+        return enqueue { [self] in changeJobsNow(change) }
+    }
+
+    /// Applies a job change in the running command, or when nothing is queued.
+    func changeJobsNow(_ change: ([VoicePreparationJob]) -> [VoicePreparationJob]?) -> Bool {
+        change(jobs).map { setJobs($0) } ?? false
+    }
+
+    /// Whole-document write for operations that can touch any example.
     private func commit(_ documentToSave: VoiceLibraryDocument, changed: Set<UUID> = []) -> Bool {
         var next = documentToSave
         next.withdrawInvalidSelectedReferences()
         guard admitVoiceWrite() else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), let persistence else {
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), let persistence
+        else {
             errorMessage = "The voice library is read-only. Check the data folder before saving changes."
             return false
         }
@@ -464,6 +834,7 @@ final class VoiceLibraryStore: ObservableObject {
             }
             return document.examples[index].embeddings != value.embeddings
         }
+        if changedRepresentations { reviewVectors.removeAll() }
         document = next
         if changedRepresentations { representationsRevision += 1 }
         errorMessage = warning
@@ -504,60 +875,196 @@ final class VoiceLibraryStore: ObservableObject {
     func upsert(_ incoming: [VoiceExample], staged: Bool = false) -> Bool {
         defer { if !staged { releaseRepresentations() } }
         if staged, !admitVoiceWrite() { return false }
-        let existingIndices = exampleIndices
+        guard let edit = upsertEdit(incoming) else { return false }
+        if staged {
+            // Even an unchanged retry reserves voice writes until meeting publication finishes.
+            stage(edit)
+            return true
+        }
+        guard !edit.isEmpty else { return true }
+        return commit(edit)
+    }
+
+    /// The examples an upsert adds or changes. Nil when a representation
+    /// needed for the merge cannot be read.
+    private func upsertEdit(_ incoming: [VoiceExample]) -> VoiceEdit? {
         for value in incoming where !value.embeddings.isEmpty {
-            if existingIndices[value.id] != nil, hydratedExample(id: value.id) == nil {
-                return false
+            if exampleIndices[value.id] != nil, hydratedExample(id: value.id) == nil {
+                return nil
             }
         }
-        var next = document
-        var indices = existingIndices
+        var edit = VoiceEdit()
+        var positions: [UUID: Int] = [:]
         for value in incoming {
-            if let index = indices[value.id] {
+            if let position = positions[value.id] ?? exampleIndices[value.id].map({ _ in -1 }) {
+                let original = position >= 0 ? edit.examples[position] : document.examples[exampleIndices[value.id]!]
+                var current = original
                 // Preparation may finish after review. Representations and
                 // exact-audio quality can change without replacing decisions.
-                guard next.examples[index].range == value.range else { continue }
-                if next.examples[index].audioRevision == value.audioRevision,
-                    let quality = value.currentSampleQuality
-                {
-                    next.examples[index].sampleQuality = quality
+                guard current.range == value.range else { continue }
+                if current.audioRevision == value.audioRevision, let quality = value.currentSampleQuality {
+                    current.sampleQuality = quality
                 }
-                if next.examples[index].audioRevision == value.audioRevision {
-                    next.examples[index].detectedSpeakerSpans = value.detectedSpeakerSpans
-                    next.examples[index].attributionTurn = value.attributionTurn
-                    next.examples[index].detectedSpeakerID = value.detectedSpeakerID
-                    next.examples[index].detectedSpeakerResultID = value.detectedSpeakerResultID
-                    next.examples[index].detectedSpeakerConfiguration = value.detectedSpeakerConfiguration
+                if current.audioRevision == value.audioRevision {
+                    current.detectedSpeakerSpans = value.detectedSpeakerSpans
+                    current.attributionTurn = value.attributionTurn
+                    current.detectedSpeakerID = value.detectedSpeakerID
+                    current.detectedSpeakerResultID = value.detectedSpeakerResultID
+                    current.detectedSpeakerConfiguration = value.detectedSpeakerConfiguration
                 }
                 for embedding in value.embeddings where embedding.isValid {
-                    if next.examples[index].embeddings.first(where: { $0.type == embedding.type }) == embedding {
-                        continue
-                    }
-                    next.examples[index].transcriptAssociation = nil
-                    next.examples[index].embeddings.removeAll { $0.type == embedding.type }
-                    next.examples[index].embeddings.append(embedding)
+                    if current.embeddings.first(where: { $0.type == embedding.type }) == embedding { continue }
+                    current.transcriptAssociation = nil
+                    current.embeddings.removeAll { $0.type == embedding.type }
+                    current.embeddings.append(embedding)
+                }
+                guard current != original else { continue }
+                if position >= 0 {
+                    edit.examples[position] = current
+                }
+                else {
+                    positions[value.id] = edit.examples.count
+                    edit.examples.append(current)
                 }
             }
             else {
-                indices[value.id] = next.examples.count
-                next.examples.append(value)
+                positions[value.id] = edit.examples.count
+                edit.examples.append(value)
             }
         }
-        if staged {
-            // Even an unchanged retry reserves voice writes until meeting publication finishes.
-            pendingDocument = next
-            return true
-        }
-        guard next.examples != document.examples else { return true }
-        return commit(next)
+        return edit
     }
 
     @discardableResult
     func addRepresentation(exampleID: UUID, embedding: TypedVoiceEmbedding) -> Bool {
-        guard embedding.isValid, var example = examples.first(where: { $0.id == exampleID }), audioIsCurrent(example)
+        guard embedding.isValid, var example = referenceExample(id: exampleID), audioIsCurrent(example)
         else { return false }
         example.embeddings = [embedding]
         return upsert([example])
+    }
+
+    /// Preparation work since the last checkpoint. Each completion carries the
+    /// metadata it was prepared from, so the save can check it is still current.
+    /// Why an example finished without a new representation.
+    enum PreparationSkip: Sendable, Equatable {
+        /// Removed or excluded; it needs no representation while it stays so.
+        case excluded
+        /// The current scan already found its audio unusable.
+        case unusable
+    }
+
+    struct PreparationCheckpoint: Sendable {
+        var type: EmbeddingType
+        /// Examples counted as prepared: each needs a valid representation of
+        /// `type`, either incoming here or already saved.
+        var completions: [UUID] = []
+        var skipped: [UUID: PreparationSkip] = [:]
+        var sources: [UUID: VoiceExample] = [:]
+        var representations: [UUID: TypedVoiceEmbedding] = [:]
+    }
+
+    struct PreparationSaveResult: Sendable {
+        var accepted: [UUID]
+        /// Completions that no longer hold; they need preparing again.
+        var rejected: Set<UUID>
+    }
+
+    /// Saves prepared representations and the job receipt in one transaction,
+    /// with the file work off the main actor. Each completion is checked once
+    /// the command owns the library: a prepared example needs its unchanged
+    /// source and a valid representation, and a skipped one needs its reason
+    /// to still hold. `updateJobs` receives only the completions that passed,
+    /// and returns nil to abandon the save, for example when the job stopped.
+    func savePreparation(
+        _ checkpoint: PreparationCheckpoint,
+        updateJobs:
+            @escaping @MainActor (_ jobs: [VoicePreparationJob], _ accepted: [UUID], _ rejected: Set<UUID>)
+            -> [VoicePreparationJob]?
+    ) async -> PreparationSaveResult? {
+        await perform { [self] in
+            guard admitVoiceWrite() else { return nil }
+            defer { releaseRepresentations() }
+            var audioChecks: [String: Bool] = [:]
+            @MainActor func audioCurrent(_ example: VoiceExample) -> Bool {
+                guard example.audioRevision != nil else { return true }
+                let key = "\(example.meetingID)|\(example.audioFile ?? "")|\(example.audioRevision ?? "")"
+                if let checked = audioChecks[key] { return checked }
+                let checked = audioIsCurrent(example)
+                audioChecks[key] = checked
+                return checked
+            }
+            @MainActor func sameSource(_ source: VoiceExample?, _ current: VoiceExample) -> Bool {
+                guard let source else { return false }
+                return source.range == current.range && source.audioRevision == current.audioRevision
+                    && audioCurrent(current)
+            }
+            var accepted: [UUID] = []
+            var rejected = Set<UUID>()
+            var incoming: [VoiceExample] = []
+            for id in checkpoint.completions {
+                let representation = checkpoint.representations[id].flatMap {
+                    $0.type == checkpoint.type && $0.isValid ? $0 : nil
+                }
+                guard let current = referenceExample(id: id) else {
+                    // A removed example has nothing left to prepare.
+                    accepted.append(id)
+                    continue
+                }
+                if let representation, current.excluded || sameSource(checkpoint.sources[id], current) {
+                    var example = current
+                    example.embeddings = [representation]
+                    incoming.append(example)
+                    accepted.append(id)
+                }
+                else if current.excluded {
+                    accepted.append(id)
+                }
+                else if sameSource(checkpoint.sources[id], current),
+                    hydratedExample(id: id)?.voiceEmbeddings.contains(where: {
+                        $0.type == checkpoint.type && $0.isValid
+                    }) == true
+                {
+                    accepted.append(id)
+                }
+                else {
+                    rejected.insert(id)
+                }
+            }
+            for (id, reason) in checkpoint.skipped.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
+                guard let current = referenceExample(id: id), !current.excluded else {
+                    accepted.append(id)
+                    continue
+                }
+                switch reason {
+                case .excluded:
+                    // Restored since it was skipped, so it needs preparing.
+                    rejected.insert(id)
+                case .unusable:
+                    if let source = checkpoint.sources[id], sameSource(source, current),
+                        current.currentSampleQuality == source.currentSampleQuality,
+                        current.currentSampleQuality?.issue != nil
+                    {
+                        accepted.append(id)
+                    }
+                    else {
+                        rejected.insert(id)
+                    }
+                }
+            }
+            guard let updated = updateJobs(jobs, accepted, rejected), var edit = upsertEdit(incoming) else {
+                return nil
+            }
+            let nextJobs = updated.map { job in
+                var value = job
+                value.estimatedRemainingSeconds = nil
+                return value
+            }
+            if nextJobs != document.jobs { edit.jobs = nextJobs }
+            if !edit.isEmpty {
+                guard await commitInBackground(edit) else { return nil }
+            }
+            return PreparationSaveResult(accepted: accepted, rejected: rejected)
+        }
     }
 
     func examples(for personID: UUID) -> [VoiceExample] {
@@ -590,24 +1097,30 @@ final class VoiceLibraryStore: ObservableObject {
         return ids.compactMap { id in exampleIndices[id].map { examples[$0] } }
     }
 
+    private func appendingUndo(_ entry: VoiceLibraryUndo) -> [VoiceLibraryUndo] {
+        var history = VoiceLibraryDocument()
+        history.undo = document.undo
+        history.appendUndo(entry)
+        return history.undo
+    }
+
     /// Excerpt decisions update selected evidence and compatible exact aliases.
     /// Whole-speaker edits use assign(meetingID:speakerID:personID:) explicitly.
-    private func edit(ids: Set<UUID>, _ change: (inout VoiceExample) -> Void) -> Bool {
-        guard !ids.isEmpty else { return false }
-        var next = document
-        next.undo.append(
-            .init(
-                examples: document.examples.filter { ids.contains($0.id) }.map(VoiceExampleReviewSnapshot.init),
-                decisions: document.decisions))
-        next.undo = Array(next.undo.suffix(20))
-        var changed = Set<UUID>()
-        for index in next.examples.indices where ids.contains(next.examples[index].id) {
-            next.examples[index].transcriptAssociation = nil
-            change(&next.examples[index])
-            changed.insert(next.examples[index].meetingID)
+    private func excerptEdit(ids: Set<UUID>, _ change: (inout VoiceExample) -> Void) -> VoiceEdit? {
+        let indices = ids.compactMap { exampleIndices[$0] }.sorted()
+        guard !indices.isEmpty else { return nil }
+        var edit = VoiceEdit()
+        // Excerpt decisions leave speaker decisions unchanged, so the entry stores none.
+        edit.undo = appendingUndo(
+            .init(examples: indices.map { VoiceExampleReviewSnapshot(document.examples[$0]) }, decisions: nil))
+        for index in indices {
+            var value = document.examples[index]
+            value.transcriptAssociation = nil
+            change(&value)
+            edit.examples.append(value)
+            edit.reviewedMeetings.insert(value.meetingID)
         }
-        guard !changed.isEmpty else { return false }
-        return commit(next, changed: changed)
+        return edit
     }
 
     /// Equivalent records retain provider provenance, but one excerpt decision
@@ -615,38 +1128,117 @@ final class VoiceLibraryStore: ObservableObject {
     /// A different explicit identity remains a visible conflict for review.
     private func exactReviewIDs(_ ids: Set<UUID>) -> Set<UUID> {
         var identities: [VoiceExactReviewDecisions.Key: Set<UUID?>] = [:]
-        for example in document.examples where ids.contains(example.id) {
-            if let key = VoiceExactReviewDecisions.Key(example) {
-                identities[key, default: []].insert(example.personID ?? example.namedPersonID)
-            }
+        for id in ids {
+            guard let index = exampleIndices[id], let key = VoiceExactReviewDecisions.Key(document.examples[index])
+            else { continue }
+            identities[key, default: []].insert(
+                document.examples[index].personID ?? document.examples[index].namedPersonID)
         }
         var result = ids
-        for example in document.examples {
-            guard let key = VoiceExactReviewDecisions.Key(example), let selected = identities[key] else { continue }
-            let identity = example.personID ?? example.namedPersonID
-            if identity == nil || selected.contains(identity) { result.insert(example.id) }
+        for (key, selected) in identities {
+            for id in exactExampleIDs[key] ?? [] {
+                guard let index = exampleIndices[id] else { continue }
+                let identity = document.examples[index].personID ?? document.examples[index].namedPersonID
+                if identity == nil || selected.contains(identity) { result.insert(id) }
+            }
         }
         return result
     }
 
+    /// The edit an excerpt review action makes against the current document.
+    private func reviewEdit(_ action: VoiceReviewAction, expectedUndoID: UUID?) -> VoiceEdit? {
+        switch action {
+        case .confirm(let ids, let personID):
+            guard !document.deletedPersonIDs.contains(personID) else { return nil }
+            return excerptEdit(ids: exactReviewIDs(ids)) {
+                if let previous = $0.personID ?? $0.namedPersonID ?? $0.suggestedPersonID,
+                    previous != personID, !$0.rejectedPersonIDs.contains(previous)
+                {
+                    $0.rejectedPersonIDs.append(previous)
+                }
+                $0.personID = personID
+                $0.selectedReference = nil
+                $0.namedPersonID = nil
+                $0.suggestedPersonID = nil
+                $0.review = .confirmed
+                $0.rejectedPersonIDs.removeAll { $0 == personID }
+                $0.excluded = false
+                $0.manuallyCleared = false
+            }
+        case .reject(let ids, let personID, let restoreExcluded):
+            return excerptEdit(ids: exactReviewIDs(ids)) {
+                // Correcting Ignore to an identity rejection restores the excerpt for
+                // other people in the same atomic, reversible decision.
+                if restoreExcluded { $0.excluded = false }
+                if !$0.rejectedPersonIDs.contains(personID) { $0.rejectedPersonIDs.append(personID) }
+                if $0.personID == personID {
+                    $0.personID = nil
+                    $0.selectedReference = nil
+                }
+                if $0.namedPersonID == personID { $0.namedPersonID = nil }
+                if $0.suggestedPersonID == personID { $0.suggestedPersonID = nil }
+                $0.review = $0.personID == nil ? .rejected : .confirmed
+            }
+        case .clear(let ids):
+            // Removing an association applies to compatible records of the same audio,
+            // so profile evidence and review presentation retain the same decision.
+            return excerptEdit(ids: exactReviewIDs(ids)) {
+                $0.personID = nil
+                $0.selectedReference = nil
+                $0.namedPersonID = nil
+                $0.suggestedPersonID = nil
+                $0.review = .unassigned
+                $0.manuallyCleared = true
+            }
+        case .exclude(let ids, let excluded):
+            return excerptEdit(ids: exactReviewIDs(ids)) { $0.excluded = excluded }
+        case .merge(let ids), .split(let ids):
+            let group = UUID()
+            return excerptEdit(ids: ids) {
+                $0.groupID = group
+                $0.manuallyGrouped = true
+            }
+        case .undo:
+            // Undoing a created person also removes it; MeetingStore stages that with the directory.
+            guard document.undo.last?.createdPerson == nil else { return nil }
+            return undoEdit(expectedUndoID: expectedUndoID)
+        }
+    }
+
+    /// Saves an excerpt review decision with the file work off the main actor.
+    /// Callers in the canonical queue keep decision and Undo order.
+    func review(_ action: VoiceReviewAction, expectedUndoID: UUID? = nil) async -> Bool {
+        await perform { [self] in
+            guard !Task.isCancelled, admitVoiceWrite(),
+                let edit = reviewEdit(action, expectedUndoID: expectedUndoID)
+            else { return false }
+            return await commitInBackground(edit)
+        }
+    }
+
     @discardableResult
     func confirm(ids: Set<UUID>, personID: UUID) -> Bool {
-        guard !document.deletedPersonIDs.contains(personID) else { return false }
-        return edit(ids: exactReviewIDs(ids)) {
-            if let previous = $0.personID ?? $0.namedPersonID ?? $0.suggestedPersonID,
-                previous != personID, !$0.rejectedPersonIDs.contains(previous)
-            {
-                $0.rejectedPersonIDs.append(previous)
+        reviewEdit(.confirm(ids: ids, personID: personID), expectedUndoID: nil).map { commit($0) } ?? false
+    }
+
+    /// Converts an edit to the whole-document form a canonical save expects.
+    private func stage(_ edit: VoiceEdit) {
+        var next = document
+        var indices = exampleIndices
+        for value in edit.examples {
+            if let index = indices[value.id] {
+                next.examples[index] = value
             }
-            $0.personID = personID
-            $0.selectedReference = nil
-            $0.namedPersonID = nil
-            $0.suggestedPersonID = nil
-            $0.review = .confirmed
-            $0.rejectedPersonIDs.removeAll { $0 == personID }
-            $0.excluded = false
-            $0.manuallyCleared = false
+            else {
+                indices[value.id] = next.examples.count
+                next.examples.append(value)
+            }
         }
+        if let decisions = edit.decisions { next.decisions = decisions }
+        if let undo = edit.undo { next.undo = undo }
+        if let jobs = edit.jobs { next.jobs = jobs }
+        pendingDocument = next
+        pendingChangedExampleIDs = edit.decisions == nil ? Set(edit.examples.map(\.id)) : nil
     }
 
     /// Naming a proposed group is one reversible action. Only an explicitly
@@ -664,9 +1256,9 @@ final class VoiceLibraryStore: ObservableObject {
         // as Confirm. Naming a proposed group still respects other exclusions.
         let namesSingleSample = confirmedExampleID.map { ids == Set([$0]) } ?? false
         let associatedIDs = ids.union(anchorIDs)
-        let indices = document.examples.indices.filter { associatedIDs.contains(document.examples[$0].id) }
+        let indices = associatedIDs.compactMap { exampleIndices[$0] }.sorted()
         guard indices.count == associatedIDs.count else { return false }
-        let exactDecisions = VoiceExactReviewDecisions(document.examples)
+        let exactDecisions = VoiceExactReviewDecisions(reviewEvidence(for: associatedIDs))
         let eligible = indices.filter {
             let original = document.examples[$0]
             let example = exactDecisions.applying(to: original)
@@ -679,114 +1271,87 @@ final class VoiceLibraryStore: ObservableObject {
         guard !eligible.isEmpty,
             confirmedExampleID.map({ id in eligible.contains { document.examples[$0].id == id } }) ?? true
         else { return false }
-        var next = document
-        next.undo.append(
+        var edit = VoiceEdit()
+        edit.undo = appendingUndo(
             .init(
                 createdPerson: createdPerson,
-                examples: eligible.map { VoiceExampleReviewSnapshot(document.examples[$0]) },
-                decisions: document.decisions))
-        next.undo = Array(next.undo.suffix(20))
+                examples: eligible.map { VoiceExampleReviewSnapshot(document.examples[$0]) }, decisions: nil))
         let groupID = eligible.map { document.examples[$0].groupID }.min { $0.uuidString < $1.uuidString }!
         for index in eligible {
-            next.examples[index].transcriptAssociation = nil
-            next.examples[index].groupID = groupID
-            next.examples[index].manuallyGrouped = true
-            if anchorIDs.contains(next.examples[index].id) {
-                let previous =
-                    next.examples[index].personID ?? next.examples[index].namedPersonID
-                    ?? next.examples[index].suggestedPersonID
-                if let previous, previous != personID, !next.examples[index].rejectedPersonIDs.contains(previous) {
-                    next.examples[index].rejectedPersonIDs.append(previous)
+            var value = document.examples[index]
+            value.transcriptAssociation = nil
+            value.groupID = groupID
+            value.manuallyGrouped = true
+            if anchorIDs.contains(value.id) {
+                let previous = value.personID ?? value.namedPersonID ?? value.suggestedPersonID
+                if let previous, previous != personID, !value.rejectedPersonIDs.contains(previous) {
+                    value.rejectedPersonIDs.append(previous)
                 }
-                next.examples[index].rejectedPersonIDs.removeAll { $0 == personID }
-                next.examples[index].personID = personID
-                next.examples[index].namedPersonID = nil
-                next.examples[index].suggestedPersonID = nil
-                next.examples[index].review = .confirmed
-                next.examples[index].selectedReference = nil
-                next.examples[index].excluded = false
-                next.examples[index].manuallyCleared = false
+                value.rejectedPersonIDs.removeAll { $0 == personID }
+                value.personID = personID
+                value.namedPersonID = nil
+                value.suggestedPersonID = nil
+                value.review = .confirmed
+                value.selectedReference = nil
+                value.excluded = false
+                value.manuallyCleared = false
             }
-            else if next.examples[index].review != .confirmed {
-                next.examples[index].namedPersonID = personID
-                next.examples[index].suggestedPersonID = personID
-                next.examples[index].review = .suggested
+            else if value.review != .confirmed {
+                value.namedPersonID = personID
+                value.suggestedPersonID = personID
+                value.review = .suggested
             }
+            edit.examples.append(value)
+            edit.reviewedMeetings.insert(value.meetingID)
         }
         if staged {
-            pendingDocument = next
+            stage(edit)
             return true
         }
-        return commit(next, changed: Set(eligible.map { document.examples[$0].meetingID }))
+        return commit(edit)
     }
 
     @discardableResult
     func reject(ids: Set<UUID>, personID: UUID, restoreExcluded: Bool = false) -> Bool {
-        edit(ids: exactReviewIDs(ids)) {
-            // Correcting Ignore to an identity rejection restores the excerpt for
-            // other people in the same atomic, reversible decision.
-            if restoreExcluded { $0.excluded = false }
-            if !$0.rejectedPersonIDs.contains(personID) { $0.rejectedPersonIDs.append(personID) }
-            if $0.personID == personID {
-                $0.personID = nil
-                $0.selectedReference = nil
-            }
-            if $0.namedPersonID == personID { $0.namedPersonID = nil }
-            if $0.suggestedPersonID == personID { $0.suggestedPersonID = nil }
-            $0.review = $0.personID == nil ? .rejected : .confirmed
-        }
+        reviewEdit(.reject(ids: ids, personID: personID, restoreExcluded: restoreExcluded), expectedUndoID: nil)
+            .map { commit($0) } ?? false
     }
 
     @discardableResult
-    // Removing an association applies to compatible records of the same audio,
-    // so profile evidence and review presentation retain the same decision.
     func clear(ids: Set<UUID>) -> Bool {
-        edit(ids: exactReviewIDs(ids)) {
-            $0.personID = nil
-            $0.selectedReference = nil
-            $0.namedPersonID = nil
-            $0.suggestedPersonID = nil
-            $0.review = .unassigned
-            $0.manuallyCleared = true
-        }
+        reviewEdit(.clear(ids: ids), expectedUndoID: nil).map { commit($0) } ?? false
     }
 
     @discardableResult
     func exclude(ids: Set<UUID>, excluded: Bool = true) -> Bool {
-        edit(ids: exactReviewIDs(ids)) {
-            $0.excluded = excluded
-        }
+        reviewEdit(.exclude(ids: ids, excluded: excluded), expectedUndoID: nil).map { commit($0) } ?? false
     }
 
     @discardableResult
     func merge(ids: Set<UUID>) -> Bool {
-        let group = UUID()
-        return edit(ids: ids) {
-            $0.groupID = group
-            $0.manuallyGrouped = true
-        }
+        reviewEdit(.merge(ids: ids), expectedUndoID: nil).map { commit($0) } ?? false
     }
 
     @discardableResult
     func split(ids: Set<UUID>) -> Bool {
-        let group = UUID()
-        return edit(ids: ids) {
-            $0.groupID = group
-            $0.manuallyGrouped = true
-        }
+        reviewEdit(.split(ids: ids), expectedUndoID: nil).map { commit($0) } ?? false
     }
 
     @discardableResult
     func groupSuggestions(ids: Set<UUID>) -> Bool {
         let group = UUID()
-        var next = document
-        let eligible = next.examples.indices.filter {
-            ids.contains(next.examples[$0].id) && !next.examples[$0].manuallyGrouped
-                && !next.examples[$0].isReviewed && next.examples[$0].rejectedPersonIDs.isEmpty
+        let eligible = ids.compactMap { exampleIndices[$0] }.sorted().filter {
+            !document.examples[$0].manuallyGrouped && !document.examples[$0].isReviewed
+                && document.examples[$0].rejectedPersonIDs.isEmpty
         }
         guard eligible.count > 1 else { return true }
-        for index in eligible { next.examples[index].groupID = group }
-        return commit(next)
+        var edit = VoiceEdit()
+        for index in eligible {
+            var value = document.examples[index]
+            value.groupID = group
+            edit.examples.append(value)
+        }
+        return commit(edit)
     }
 
     /// Estimates are presentation state. Updating one must not write a recovery checkpoint.
@@ -819,7 +1384,8 @@ final class VoiceLibraryStore: ObservableObject {
         guard isLoaded else { return false }
         guard jobs != document.jobs else { return true }
         guard admitVoiceWrite() else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), let persistence else {
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), let persistence
+        else {
             errorMessage = "The voice library is read-only. Check the data folder before saving changes."
             return false
         }
@@ -842,55 +1408,85 @@ final class VoiceLibraryStore: ObservableObject {
         }
     }
 
+    /// Restores the latest Undo entry. Keeps newly discovered evidence and
+    /// embeddings from background work.
+    private func undoEdit(expectedUndoID: UUID?) -> VoiceEdit? {
+        guard let previous = document.undo.last,
+            expectedUndoID == nil || previous.id == expectedUndoID
+        else { return nil }
+        var edit = VoiceEdit()
+        edit.undo = Array(document.undo.dropLast())
+        for state in previous.examples {
+            guard let index = exampleIndices[state.id] else { continue }
+            var value = document.examples[index]
+            state.restore(&value)
+            edit.set(value)
+            edit.reviewedMeetings.insert(value.meetingID)
+        }
+        if previous.decisions != nil {
+            var restored = previous.restoringDecisions(document.decisions)
+            // Undo owns human decisions. A later recognition outcome for the same
+            // assignment generation survives an unrelated review action's snapshot.
+            for index in restored.indices {
+                let decision = restored[index]
+                guard let personID = decision.personID,
+                    let current = referenceDecision(
+                        meetingID: decision.meetingID, speakerID: decision.speakerID, personID: personID),
+                    current.referenceSelectionID == decision.referenceSelectionID,
+                    decision.referenceSelectionID != nil || current.referenceSelectionResult != nil
+                else { continue }
+                restored[index].referenceSelectionPending = current.referenceSelectionPending
+                restored[index].referenceSelectionResult = current.referenceSelectionResult
+            }
+            edit.decisions = restored
+        }
+        return edit
+    }
+
     @discardableResult
     func undo(expectedUndoID: UUID? = nil, staged: Bool = false) -> Bool {
         guard let previous = document.undo.last,
             expectedUndoID == nil || previous.id == expectedUndoID
         else { return false }
         if staged, !admitVoiceWrite() { return false }
-        var next = document
-        next.undo.removeLast()
-        // Keep newly discovered evidence and embeddings from background work.
-        for state in previous.examples {
-            if let index = next.examples.firstIndex(where: { $0.id == state.id }) {
-                state.restore(&next.examples[index])
-            }
+        guard previous.createdPerson == nil else {
+            // Removing a created person touches every example that refers to it.
+            return undoPersonCreation(previous, staged: staged)
         }
-        next.decisions = previous.decisions
-        // Undo owns human decisions. A later recognition outcome for the same
-        // assignment generation survives an unrelated review action's snapshot.
-        for index in next.decisions.indices {
-            let restored = next.decisions[index]
-            guard let personID = restored.personID,
-                let current = referenceDecision(
-                    meetingID: restored.meetingID, speakerID: restored.speakerID,
-                    personID: personID),
-                current.referenceSelectionID == restored.referenceSelectionID,
-                restored.referenceSelectionID != nil || current.referenceSelectionResult != nil
-            else { continue }
-            next.decisions[index].referenceSelectionPending = current.referenceSelectionPending
-            next.decisions[index].referenceSelectionResult = current.referenceSelectionResult
-        }
-        if let created = previous.createdPerson {
-            if !next.deletedPersonIDs.contains(created.id) { next.deletedPersonIDs.append(created.id) }
-            for index in next.examples.indices {
-                if next.examples[index].transcriptAssociation?.personID == created.id {
-                    next.examples[index].transcriptAssociation = nil
-                }
-                if next.examples[index].suggestedPersonID == created.id {
-                    next.examples[index].suggestedPersonID = nil
-                }
-            }
-        }
-        let changedDecisions = Set(document.decisions).symmetricDifference(Set(next.decisions))
-        let restoredIDs = Set(previous.examples.map(\.id))
-        let changedMeetings = Set(next.examples.filter { restoredIDs.contains($0.id) }.map(\.meetingID))
-            .union(changedDecisions.map(\.meetingID))
+        guard let edit = undoEdit(expectedUndoID: expectedUndoID) else { return false }
         if staged {
-            pendingDocument = next
+            stage(edit)
             return true
         }
-        return commit(next, changed: changedMeetings)
+        return commit(edit)
+    }
+
+    private func undoPersonCreation(_ previous: VoiceLibraryUndo, staged: Bool) -> Bool {
+        guard let created = previous.createdPerson, var edit = undoEdit(expectedUndoID: previous.id) else {
+            return false
+        }
+        var next = document
+        for value in edit.examples {
+            if let index = exampleIndices[value.id] { next.examples[index] = value }
+        }
+        if let decisions = edit.decisions { next.decisions = decisions }
+        next.undo = edit.undo ?? next.undo
+        if !next.deletedPersonIDs.contains(created.id) { next.deletedPersonIDs.append(created.id) }
+        for index in next.examples.indices {
+            if next.examples[index].transcriptAssociation?.personID == created.id {
+                next.examples[index].transcriptAssociation = nil
+            }
+            if next.examples[index].suggestedPersonID == created.id {
+                next.examples[index].suggestedPersonID = nil
+            }
+        }
+        edit.examples = []
+        if staged {
+            pendingDocument = next
+            pendingChangedExampleIDs = nil
+            return true
+        }
+        return commit(next, changed: edit.reviewedMeetings)
     }
 
     /// Confirmed samples are usable with the model that produced them, even
@@ -1104,10 +1700,16 @@ final class VoiceLibraryStore: ObservableObject {
             guard await awaitReady(), let persistence else {
                 throw ServiceError(errorMessage ?? "The voice library is unavailable. Try again.")
             }
-            // A canonical save owns its pending document until publication.
-            // Waiting keeps an expected write race out of persistent UI errors.
+            // A save owns its pending document until publication. Waiting keeps
+            // an expected write race out of persistent UI errors.
             if canonicalCommitInFlight || pendingDocument != nil {
-                try await Task.sleep(for: .milliseconds(20))
+                if queuedWriteCommands > 0, !isInsideWriteCommand {
+                    await awaitPendingWrites()
+                }
+                else {
+                    // A change staged outside a command clears when its save finishes.
+                    try await Task.sleep(for: .milliseconds(20))
+                }
                 continue
             }
             if let reviewEvidence { return reviewEvidence }
@@ -1118,11 +1720,13 @@ final class VoiceLibraryStore: ObservableObject {
                 let directory = url.deletingLastPathComponent()
                 let beforeRead = beforeReviewRead
                 let beforeValidation = beforeReviewValidation
+                let cachedVectors = reviewVectors
                 reviewRead = ReviewRead(
                     revision: revision,
                     task: Task.detached(priority: .utility) {
                         let backend = try VoiceLibraryPersistence(directory: directory, writable: false)
                         backend.adopt(snapshot)
+                        let reusable = cachedVectors
                         let exactDecisions = VoiceExactReviewDecisions(metadata)
                         let active = metadata.map { exactDecisions.applying(to: $0) }.filter {
                             !$0.excluded && !$0.manuallyCleared
@@ -1132,6 +1736,7 @@ final class VoiceLibraryStore: ObservableObject {
                         try beforeRead?()
                         var hydrated: [VoiceExample] = []
                         var playable = Set<UUID>()
+                        var vectors: [UUID: ReviewVector] = [:]
                         for original in active {
                             try Task.checkCancellation()
                             var example = original
@@ -1146,14 +1751,22 @@ final class VoiceLibraryStore: ObservableObject {
                             // Confirmed evidence can still identify other excerpts
                             // when its original recording is unavailable.
                             guard example.review == .confirmed || playable.contains(example.id) else { continue }
-                            example.embeddings =
-                                try backend.loadReviewRepresentations(
-                                    exampleID: example.id, dependencies: dependencies)?.embeddings ?? []
+                            let fileRevision = try backend.currentRepresentationRevision(exampleID: example.id)
+                            if let cached = reusable[example.id], cached.revision == fileRevision {
+                                example.embeddings = cached.embeddings
+                            }
+                            else {
+                                example.embeddings =
+                                    try backend.loadReviewRepresentations(
+                                        exampleID: example.id, dependencies: dependencies)?.embeddings ?? []
+                            }
+                            vectors[example.id] = .init(revision: fileRevision, embeddings: example.embeddings)
                             hydrated.append(example)
                         }
                         try beforeValidation?()
                         try backend.validateProfileDependencies(dependencies)
-                        return ReviewEvidence(metadata: metadata, hydrated: hydrated, playableIDs: playable)
+                        return ReviewEvidence(
+                            metadata: metadata, hydrated: hydrated, playableIDs: playable, vectors: vectors)
                     })
             }
             let operation = reviewRead!
@@ -1165,6 +1778,7 @@ final class VoiceLibraryStore: ObservableObject {
                 else { continue }
                 reviewRead = nil
                 reviewEvidence = result
+                reviewVectors = result.vectors
                 return result
             }
             catch {
@@ -1186,6 +1800,9 @@ final class VoiceLibraryStore: ObservableObject {
         async throws
         -> VoiceMatchingWorker.Output
     {
+        try Task.checkCancellation()
+        // Background saves are short; matching reads the state they publish.
+        await awaitPendingWrites()
         try Task.checkCancellation()
         guard readable, isLoaded, !canonicalCommitInFlight, pendingDocument == nil, let persistence else {
             throw ServiceError("The voice library is unavailable for matching.")
@@ -1400,47 +2017,63 @@ final class VoiceLibraryStore: ObservableObject {
     }
 
     func suggestReviewedPeopleResult(from people: [Person], policy: VoiceMatchingPolicy = .default) async throws {
-        let result = try await matchingResult(from: people, includeSuggestions: true, policy: policy)
-        try Task.checkCancellation()
-        var next = document
+        // Matching reads a snapshot; a write queued meanwhile makes it stale, so
+        // the command publishes only when the library is still at that revision.
+        for _ in 0..<3 {
+            let result = try await matchingResult(from: people, includeSuggestions: true, policy: policy)
+            try Task.checkCancellation()
+            let revision = persistence?.snapshot().revision
+            let outcome: Bool? = await perform { [self] in
+                guard !Task.isCancelled else { return false }
+                guard persistence?.snapshot().revision == revision else { return nil }
+                return await applySuggestions(result)
+            }
+            try Task.checkCancellation()
+            switch outcome {
+            case true?: return
+            case false?: throw ServiceError(errorMessage ?? "Couldn’t save voice matches.")
+            case nil: continue
+            }
+        }
+        // Writes kept arriving; the next matching request applies current suggestions.
+    }
+
+    private func applySuggestions(_ result: VoiceMatchingWorker.Output) async -> Bool {
+        var edit = VoiceEdit()
         for suggestion in result.suggestions {
-            guard let index = exampleIndices[suggestion.exampleID], next.examples[index].acceptsSuggestions else {
+            guard let index = exampleIndices[suggestion.exampleID], document.examples[index].acceptsSuggestions else {
                 continue
             }
-            let personID = next.examples[index].namedPersonID ?? suggestion.personID
-            next.examples[index].suggestedPersonID = personID
+            var value = document.examples[index]
+            let personID = value.namedPersonID ?? suggestion.personID
+            value.suggestedPersonID = personID
             let association = suggestion.transcriptAssociation
-            next.examples[index].transcriptAssociation =
+            value.transcriptAssociation =
                 association?.isValid == true
-                    && (next.examples[index].namedPersonID == nil
-                        || next.examples[index].namedPersonID == association?.personID)
+                    && (value.namedPersonID == nil || value.namedPersonID == association?.personID)
                 ? association : nil
-            next.examples[index].review = personID == nil ? .unassigned : .suggested
+            value.review = personID == nil ? .unassigned : .suggested
+            if value != document.examples[index] { edit.set(value) }
         }
-        if next.examples != document.examples, !commit(next) {
-            throw ServiceError(errorMessage ?? "Couldn’t save voice matches.")
-        }
+        return edit.isEmpty ? true : await commitInBackground(edit)
     }
 
     @discardableResult
     func suggest(exampleID: UUID, personID: UUID?) -> Bool {
         defer { releaseRepresentations() }
-        guard let index = document.examples.firstIndex(where: { $0.id == exampleID }),
-            document.examples[index].acceptsSuggestions
-        else { return true }
+        guard let index = exampleIndices[exampleID], document.examples[index].acceptsSuggestions else { return true }
         let candidate = allowedSuggestion(
             for: document.examples[index], personID: document.examples[index].namedPersonID ?? personID)
-        var next = document
-        guard next.examples[index].suggestedPersonID != candidate || next.examples[index].transcriptAssociation != nil
-        else { return true }
-        next.examples[index].transcriptAssociation = nil
-        next.examples[index].suggestedPersonID = candidate
-        next.examples[index].review = candidate == nil ? .unassigned : .suggested
-        return commit(next)
+        var value = document.examples[index]
+        guard value.suggestedPersonID != candidate || value.transcriptAssociation != nil else { return true }
+        value.transcriptAssociation = nil
+        value.suggestedPersonID = candidate
+        value.review = candidate == nil ? .unassigned : .suggested
+        return commit(VoiceEdit(examples: [value]))
     }
 
     private func allowedSuggestion(for example: VoiceExample, personID: UUID?) -> UUID? {
-        let effective = VoiceExactReviewDecisions(document.examples).applying(to: example)
+        let effective = VoiceExactReviewDecisions(reviewEvidence(for: [example.id])).applying(to: example)
         guard let personID, !document.deletedPersonIDs.contains(personID),
             effective.acceptsSuggestions, !effective.rejectedPersonIDs.contains(personID)
         else { return nil }
@@ -1449,32 +2082,57 @@ final class VoiceLibraryStore: ObservableObject {
 
     @discardableResult
     func ingest(meeting: Meeting, directory: URL) -> Bool {
-        for example in examples
-        where example.meetingID == meeting.id && example.range == nil {
+        guard let additions = ingestAdditions(meeting: meeting, directory: directory) else { return false }
+        return upsert(additions)
+    }
+
+    /// Stages a diarization result's new examples for the canonical save that
+    /// writes the meeting, so their files are written off the main actor in the
+    /// same transaction. Rare repairs of older examples still commit first, as
+    /// `ingest` does, because the transcript projection depends on them.
+    func stageDiarizationExamples(meeting: Meeting, directory: URL, turnExamples: [VoiceExample]) -> Bool {
+        guard let additions = ingestAdditions(meeting: meeting, directory: directory) else { return false }
+        return upsert(additions + turnExamples, staged: true)
+    }
+
+    /// Withdraws a staged change that will not reach a canonical save.
+    func cancelStagedChanges() {
+        guard !canonicalCommitInFlight, pendingDocument != nil, mayWriteNow else { return }
+        pendingDocument = nil
+        pendingChangedExampleIDs = nil
+        releaseRepresentations()
+    }
+
+    /// Saved-speaker examples a meeting adds. Nil when a needed repair failed.
+    private func ingestAdditions(meeting: Meeting, directory: URL) -> [VoiceExample]? {
+        // One pass collects the meeting's examples; repairs below refresh it.
+        var meetingExamples = examples.filter { $0.meetingID == meeting.id }
+        for example in meetingExamples where example.range == nil {
             _ = resolveLegacyExample(exampleID: example.id, meeting: meeting, directory: directory, reportError: false)
         }
+        meetingExamples = examples.filter { $0.meetingID == meeting.id }
         var additions: [VoiceExample] = []
         for speaker in meeting.speakers
         where speaker.canAssignPerson && speaker.voiceReviewOrigin == nil && speaker.independentTurnAttribution != true
         {
-            if examples.contains(where: {
-                $0.meetingID == meeting.id && $0.speakerID == speaker.id && audioIsCurrent($0)
-            }) {
+            if meetingExamples.contains(where: { $0.speakerID == speaker.id && audioIsCurrent($0) }) {
                 continue
             }
-            let pending = examples.filter {
-                $0.meetingID == meeting.id && $0.speakerID == speaker.id && $0.isPlayable && $0.audioRevision == nil
+            let pending = meetingExamples.filter {
+                $0.speakerID == speaker.id && $0.isPlayable && $0.audioRevision == nil
             }
             if !pending.isEmpty {
-                for value in pending { guard hydratedExample(id: value.id) != nil else { return false } }
-                var next = document
+                for value in pending { guard hydratedExample(id: value.id) != nil else { return nil } }
+                var edit = VoiceEdit()
                 for value in pending {
-                    guard let index = next.examples.firstIndex(where: { $0.id == value.id }), let file = value.audioFile
-                    else { continue }
-                    next.examples[index].transcriptAssociation = nil
-                    next.examples[index].audioRevision = Self.revision(url: directory.appendingPathComponent(file))
+                    guard let index = exampleIndices[value.id], let file = value.audioFile else { continue }
+                    var repaired = document.examples[index]
+                    repaired.transcriptAssociation = nil
+                    repaired.audioRevision = Self.revision(url: directory.appendingPathComponent(file))
+                    edit.examples.append(repaired)
                 }
-                guard commit(next) else { return false }
+                guard commit(edit) else { return nil }
+                meetingExamples = examples.filter { $0.meetingID == meeting.id }
                 continue
             }
             let embedding = speaker.resolvedVoiceEmbedding.flatMap {
@@ -1490,7 +2148,7 @@ final class VoiceLibraryStore: ObservableObject {
             let resolved = sourceChanged ? nil : VoiceExampleResolution.resolve(reference, meeting: meeting)
             let range = sourceChanged ? nil : (speaker.voiceSampleRange ?? resolved?.range)
             guard range?.isValid == true || embedding != nil else { continue }
-            let prior = examples.first { $0.meetingID == meeting.id && $0.speakerID == speaker.id }
+            let prior = meetingExamples.first { $0.speakerID == speaker.id }
             if range == nil, let embedding, let prior,
                 hydratedExample(id: prior.id)?.embeddings.contains(embedding) == true
             {
@@ -1512,7 +2170,7 @@ final class VoiceLibraryStore: ObservableObject {
                     detectedSpeakerSpans: meeting.transcript.filter { $0.speakerID == speaker.id && $0.end > $0.start }
                         .map { .init(start: $0.start, end: $0.end) }))
         }
-        return upsert(additions)
+        return additions
     }
 
     @discardableResult
@@ -1523,72 +2181,75 @@ final class VoiceLibraryStore: ObservableObject {
         relatedExampleID: UUID? = nil
     ) -> Bool {
         guard admitVoiceWrite() else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), persistence != nil else {
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), persistence != nil
+        else {
             return false
         }
-        var next = document
         var relatedIDs = Set<UUID>()
-        if let relatedExampleID,
-            let related = document.examples.first(where: {
-                $0.id == relatedExampleID && $0.meetingID == meetingID
-            })
+        if let relatedExampleID, let index = exampleIndices[relatedExampleID],
+            document.examples[index].meetingID == meetingID
         {
-            relatedIDs.insert(related.id)
-            if let key = VoiceExactReviewDecisions.Key(related) {
+            relatedIDs.insert(relatedExampleID)
+            if let key = VoiceExactReviewDecisions.Key(document.examples[index]) {
                 relatedIDs.formUnion(exactExampleIDs[key] ?? [])
             }
         }
-        var previousDecisions = document.decisions
-        if exampleID == nil, preservePreviousSpeakerDecision,
-            !previousDecisions.contains(where: { $0.meetingID == meetingID && $0.speakerID == speakerID })
-        {
-            previousDecisions.append(.init(meetingID: meetingID, speakerID: speakerID, personID: previousPersonID))
+        // Whole-speaker choices touch every example of that speaker in the meeting.
+        let indices = document.examples.indices.filter { index in
+            let example = document.examples[index]
+            return example.id == exampleID || relatedIDs.contains(example.id)
+                || (exampleID == nil && example.meetingID == meetingID && example.speakerID == speakerID)
         }
-        next.undo.append(
-            .init(
-                examples: document.examples.filter { example in
-                    example.id == exampleID || relatedIDs.contains(example.id)
-                        || (exampleID == nil && example.meetingID == meetingID && example.speakerID == speakerID)
-                }.map(VoiceExampleReviewSnapshot.init), decisions: previousDecisions))
-        next.undo = Array(next.undo.suffix(20))
+        var edit = VoiceEdit()
+        let key = VoiceSpeakerDecisionKey(meetingID: meetingID, speakerID: speakerID)
+        var undoDecisions: [VoiceSpeakerDecision]?
         if exampleID == nil {
-            next.decisions.removeAll { $0.meetingID == meetingID && $0.speakerID == speakerID }
-            next.decisions.append(
+            // Undo restores only this speaker's decision, including a recorded
+            // earlier identity when the speaker had no decision of its own.
+            undoDecisions = document.decisions.filter { VoiceSpeakerDecisionKey($0) == key }
+            if preservePreviousSpeakerDecision, undoDecisions?.isEmpty == true {
+                undoDecisions = [.init(meetingID: meetingID, speakerID: speakerID, personID: previousPersonID)]
+            }
+            var decisions = document.decisions.filter { VoiceSpeakerDecisionKey($0) != key }
+            decisions.append(
                 .init(
                     meetingID: meetingID, speakerID: speakerID, personID: personID,
                     referenceSelectionPending: !updateReferenceEvidence && personID != nil ? true : nil,
                     referenceSelectionID: !updateReferenceEvidence && personID != nil ? UUID() : nil))
+            edit.decisions = decisions
         }
-        for index in next.examples.indices
-        where next.examples[index].id == exampleID || relatedIDs.contains(next.examples[index].id)
-            || (exampleID == nil && next.examples[index].meetingID == meetingID
-                && next.examples[index].speakerID == speakerID)
-        {
+        edit.undo = appendingUndo(
+            .init(
+                examples: indices.map { VoiceExampleReviewSnapshot(document.examples[$0]) },
+                decisions: undoDecisions, decisionKeys: undoDecisions == nil ? nil : [key]))
+        for index in indices {
+            var value = document.examples[index]
+            defer { edit.examples.append(value) }
             if !updateReferenceEvidence {
                 // Transcript identity and reference-audio review have separate
                 // purposes. Keep explicit evidence and pending reviews intact.
-                next.examples[index].transcriptAssociation = nil
-                next.examples[index].suggestedPersonID = nil
+                value.transcriptAssociation = nil
+                value.suggestedPersonID = nil
                 continue
             }
-            if let rejected = next.examples[index].personID ?? next.examples[index].suggestedPersonID
-                ?? next.examples[index].transcriptAssociation?.personID,
-                rejected != personID, !next.examples[index].rejectedPersonIDs.contains(rejected)
+            if let rejected = value.personID ?? value.suggestedPersonID ?? value.transcriptAssociation?.personID,
+                rejected != personID, !value.rejectedPersonIDs.contains(rejected)
             {
-                next.examples[index].rejectedPersonIDs.append(rejected)
+                value.rejectedPersonIDs.append(rejected)
             }
-            next.examples[index].transcriptAssociation = nil
-            next.examples[index].personID = personID
-            next.examples[index].namedPersonID = nil
-            next.examples[index].suggestedPersonID = nil
-            next.examples[index].review = personID == nil ? .rejected : .confirmed
-            if let personID { next.examples[index].rejectedPersonIDs.removeAll { $0 == personID } }
+            value.transcriptAssociation = nil
+            value.personID = personID
+            value.namedPersonID = nil
+            value.suggestedPersonID = nil
+            value.review = personID == nil ? .rejected : .confirmed
+            if let personID { value.rejectedPersonIDs.removeAll { $0 == personID } }
         }
+        edit.reviewedMeetings = [meetingID]
         if staged {
-            pendingDocument = next
+            stage(edit)
             return true
         }
-        return commit(next, changed: [meetingID])
+        return commit(edit)
     }
 
     func hasManualIdentity(meetingID: UUID, speakerID: UUID, personID: UUID) -> Bool {
@@ -1599,7 +2260,8 @@ final class VoiceLibraryStore: ObservableObject {
     }
 
     private var canSaveSelectedReference: Bool {
-        isLoaded && !canonicalCommitInFlight && pendingDocument == nil && readable && canWrite() && persistence != nil
+        isLoaded && mayWriteNow && !canonicalCommitInFlight && pendingDocument == nil && readable && canWrite()
+            && persistence != nil
     }
 
     @discardableResult
@@ -1622,10 +2284,10 @@ final class VoiceLibraryStore: ObservableObject {
             document.decisions[index].referenceSelectionPending != pending
                 || (result != nil && document.decisions[index].referenceSelectionResult != result)
         else { return true }
-        var next = document
-        next.decisions[index].referenceSelectionPending = pending
-        if let result { next.decisions[index].referenceSelectionResult = result }
-        return commit(next)
+        var decisions = document.decisions
+        decisions[index].referenceSelectionPending = pending
+        if let result { decisions[index].referenceSelectionResult = result }
+        return commit(VoiceEdit(decisions: decisions))
     }
 
     func referenceDecision(meetingID: UUID, speakerID: UUID, personID: UUID) -> VoiceSpeakerDecision? {
@@ -1642,12 +2304,9 @@ final class VoiceLibraryStore: ObservableObject {
     /// Publication already has metadata and persisted file revisions in memory.
     /// Resolve cross-person conflicts once here; a view lookup never reads files
     /// or scans all examples to discover whether its profile changed.
-    private func updateReferenceFeedbackProfiles(metadata: [VoiceExample], metadataChanged: Bool) {
+    /// `confirmed` lists confirmed, included examples in document order.
+    private func updateReferenceFeedbackProfiles(confirmed: [VoiceExample]) {
         let deleted = Set(document.deletedPersonIDs)
-        let confirmed =
-            metadataChanged
-            ? metadata.filter { $0.review == .confirmed && !$0.excluded }
-            : referenceFeedbackConfirmedMetadata
         let groups: [UUID: [VoiceExample]]
         if confirmed != referenceFeedbackConfirmedMetadata || deleted != referenceFeedbackDeletedPeople {
             let conflicts = VoiceReviewConflicts.confirmedExampleIDs(in: confirmed)
@@ -1745,11 +2404,11 @@ final class VoiceLibraryStore: ObservableObject {
                 $0.meetingID == meetingID && $0.speakerID == speakerID && $0.personID == personID
             })
         else { return false }
-        var next = document
-        next.decisions[index].referenceSelectionPending = true
-        next.decisions[index].referenceSelectionID = UUID()
-        next.decisions[index].referenceSelectionResult = nil
-        return commit(next)
+        var decisions = document.decisions
+        decisions[index].referenceSelectionPending = true
+        decisions[index].referenceSelectionID = UUID()
+        decisions[index].referenceSelectionResult = nil
+        return commit(VoiceEdit(decisions: decisions))
     }
 
     /// The worker cannot promote stale identity or replace an explicit excerpt review.
@@ -1768,28 +2427,28 @@ final class VoiceLibraryStore: ObservableObject {
         selected.personID = personID
         selected.review = .confirmed
         selected.selectedReference = .init(meetingID: example.meetingID, speakerID: speakerID, personID: personID)
-        var next = document
-        if let index = next.examples.firstIndex(where: { $0.id == selected.id }) {
-            guard next.examples[index].selectedReference != nil else { return false }
-            next.examples[index] = selected
+        if let index = exampleIndices[selected.id] {
+            guard document.examples[index].selectedReference != nil else { return false }
         }
-        else {
-            next.examples.append(selected)
-        }
-        if let decision = next.decisions.firstIndex(where: {
+        var edit = VoiceEdit(examples: [selected])
+        if let decision = document.decisions.firstIndex(where: {
             $0.meetingID == example.meetingID && $0.speakerID == speakerID && $0.personID == personID
         }) {
-            next.decisions[decision].referenceSelectionPending = false
-            next.decisions[decision].referenceSelectionResult = .init(
+            var decisions = document.decisions
+            decisions[decision].referenceSelectionPending = false
+            decisions[decision].referenceSelectionResult = .init(
                 outcome: .sampleAdded, sampleID: selected.id, audioRevision: selected.audioRevision)
+            edit.decisions = decisions
         }
-        return commit(next)
+        return commit(edit)
     }
 
     struct CanonicalCommit: Sendable {
         var previous: VoiceLibraryDocument
         var next: VoiceLibraryDocument
         var persistence: VoiceLibraryPersistence.Snapshot
+        /// Examples the staged write replaced or appended, when known.
+        var changedExampleIDs: Set<UUID>? = nil
     }
     private func admitVoiceWrite() -> Bool {
         guard isLoaded else {
@@ -1797,18 +2456,39 @@ final class VoiceLibraryStore: ObservableObject {
             return false
         }
         guard readable else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil else {
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil else {
             errorMessage = "Voice changes are still saving. Wait for them to finish, then try again."
             return false
         }
         return true
     }
     func beginCanonicalCommit() throws -> CanonicalCommit? {
-        guard var pendingDocument else { return nil }
+        // Only the command that staged the change, or an unqueued caller, saves it.
+        guard var pendingDocument, currentWriteCommand == nil || isInsideWriteCommand else { return nil }
         pendingDocument.withdrawInvalidSelectedReferences()
         guard !canonicalCommitInFlight, let persistence else { throw ServiceError("The voice library is unavailable.") }
         canonicalCommitInFlight = true
-        return CanonicalCommit(previous: document, next: pendingDocument, persistence: persistence.snapshot())
+        return CanonicalCommit(
+            previous: document, next: pendingDocument, persistence: persistence.snapshot(),
+            changedExampleIDs: pendingChangedExampleIDs)
+    }
+
+    /// The edit a staged write made, when it named its examples and the
+    /// document has not changed since staging.
+    private func canonicalEdit(_ commit: CanonicalCommit) -> VoiceEdit? {
+        guard let ids = commit.changedExampleIDs, commit.previous.decisions == commit.next.decisions,
+            commit.previous.deletedPersonIDs == commit.next.deletedPersonIDs,
+            commit.previous.examples.count == document.examples.count,
+            commit.next.examples.count >= document.examples.count
+        else { return nil }
+        var edit = VoiceEdit()
+        for id in ids.compactMap({ exampleIndices[$0] }).sorted() { edit.examples.append(commit.next.examples[id]) }
+        let appended = commit.next.examples[document.examples.count...]
+        guard appended.allSatisfy({ ids.contains($0.id) }) else { return nil }
+        edit.examples += appended
+        if commit.next.undo != document.undo { edit.undo = commit.next.undo }
+        if commit.next.jobs != document.jobs { edit.jobs = commit.next.jobs }
+        return edit
     }
     func finishCanonicalCommit(
         _ commit: CanonicalCommit?, state: VoiceLibraryPersistence.Snapshot?, committed: Bool,
@@ -1816,10 +2496,11 @@ final class VoiceLibraryStore: ObservableObject {
     ) {
         guard let commit else { return }
         var affected = Set<UUID>()
-        let reviewed = Self.reviewChangeMeetingIDs(previous: commit.previous, next: commit.next)
+        var reviewed = Set<UUID>()
         defer {
             canonicalCommitInFlight = false
             pendingDocument = nil
+            pendingChangedExampleIDs = nil
             if committed { notifyProjectionChanges(affected: affected, reviewed: reviewed) }
         }
         if refreshFailed {
@@ -1831,10 +2512,16 @@ final class VoiceLibraryStore: ObservableObject {
             persistence?.adopt(state)
         }
         if committed {
+            if let edit = canonicalEdit(commit) {
+                (affected, reviewed) = apply(edit, warning: errorMessage)
+                return
+            }
+            reviewed = Self.reviewChangeMeetingIDs(previous: commit.previous, next: commit.next)
             let changedRepresentations = commit.next.examples.contains { value in
                 guard let index = exampleIndices[value.id] else { return !value.embeddings.isEmpty }
                 return commit.previous.examples[index].embeddings != value.embeddings
             }
+            if changedRepresentations { reviewVectors.removeAll() }
             document = commit.next
             if changedRepresentations { representationsRevision += 1 }
             affected = publish()
@@ -1843,12 +2530,50 @@ final class VoiceLibraryStore: ObservableObject {
         }
     }
 
+    private static func isProjectionEvidence(_ example: VoiceExample) -> Bool {
+        example.review == .confirmed || example.transcriptAssociation != nil || !example.rejectedPersonIDs.isEmpty
+            || example.manuallyCleared
+    }
+
+    /// Incremental form of `updateProjectionEvidence(metadata:)` for the
+    /// meetings of changed examples, and for decisions when they changed.
+    private func updateProjectionEvidence(
+        changes: [(old: VoiceExample?, new: VoiceExample)], decisionsChanged: Bool
+    ) -> Set<UUID> {
+        var meetings = Set<UUID>()
+        for change in changes {
+            if let old = change.old, Self.isProjectionEvidence(old) { meetings.insert(old.meetingID) }
+            if Self.isProjectionEvidence(change.new) { meetings.insert(change.new.meetingID) }
+        }
+        let changedIDs = Set(changes.map(\.new.id))
+        var affected = Set<UUID>()
+        for id in meetings {
+            var values = (projectionExamples[id] ?? []).filter { !changedIDs.contains($0.id) }
+            values += changes.map(\.new).filter { $0.meetingID == id && Self.isProjectionEvidence($0) }
+            values.sort { exampleIndices[$0.id]! < exampleIndices[$1.id]! }
+            let evidence = values.isEmpty ? nil : values.map(ProjectionEvidence.init)
+            if projectionEvidence[id] != evidence { affected.insert(id) }
+            projectionExamples[id] = values.isEmpty ? nil : values
+            projectionEvidence[id] = evidence
+            projectionAudioFiles[id] = values.isEmpty ? nil : Set(values.compactMap { $0.range?.audioFile })
+        }
+        if decisionsChanged {
+            let nextDecisions = Dictionary(grouping: document.decisions, by: \.meetingID)
+            for id in Set(projectionDecisions.keys).union(nextDecisions.keys)
+            where projectionDecisions[id] != nextDecisions[id] {
+                affected.insert(id)
+            }
+            projectionDecisions = nextDecisions
+        }
+        for id in affected {
+            projectionRevisions[id, default: 0] += 1
+            projectionCache[id] = nil
+        }
+        return affected
+    }
+
     private func updateProjectionEvidence(metadata: [VoiceExample]) -> Set<UUID> {
-        let nextExamples = Dictionary(
-            grouping: metadata.filter {
-                $0.review == .confirmed || $0.transcriptAssociation != nil || !$0.rejectedPersonIDs.isEmpty
-                    || $0.manuallyCleared
-            }, by: \.meetingID)
+        let nextExamples = Dictionary(grouping: metadata.filter(Self.isProjectionEvidence), by: \.meetingID)
         let nextEvidence = nextExamples.mapValues { $0.map(ProjectionEvidence.init) }
         let nextDecisions = Dictionary(grouping: document.decisions, by: \.meetingID)
         let ids = Set(projectionExamples.keys).union(nextExamples.keys)
@@ -2030,7 +2755,8 @@ final class VoiceLibraryStore: ObservableObject {
     @discardableResult
     func mergePeople(ids: Set<UUID>, into targetID: UUID, staged: Bool = false) -> Bool {
         guard admitVoiceWrite() else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil, !ids.isEmpty, !ids.contains(targetID), readable,
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil, !ids.isEmpty, !ids.contains(targetID),
+            readable,
             canWrite(), persistence != nil,
             !document.deletedPersonIDs.contains(targetID)
         else { return false }
@@ -2078,7 +2804,8 @@ final class VoiceLibraryStore: ObservableObject {
     @discardableResult
     func removePerson(id: UUID, staged: Bool = false) -> Bool {
         guard admitVoiceWrite() else { return false }
-        guard !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), persistence != nil else {
+        guard mayWriteNow, !canonicalCommitInFlight, pendingDocument == nil, readable, canWrite(), persistence != nil
+        else {
             return false
         }
         var next = document

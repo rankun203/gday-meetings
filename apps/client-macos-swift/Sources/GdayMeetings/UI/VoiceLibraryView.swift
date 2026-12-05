@@ -223,7 +223,7 @@ private struct PeopleScanHost: View, Equatable {
             store.libraryWritable, store.recordingID == nil, !store.isStartingRecording,
             !store.isFinalizingRecording
         else { return }
-        store.voicePreparation.start(
+        await store.voicePreparation.start(
             provider: provider, meetings: meetings, directory: { store.directory(for: $0) }, discover: true)
     }
 }

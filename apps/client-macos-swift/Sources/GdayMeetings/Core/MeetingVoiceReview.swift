@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Captures the user's selection at click time, before any queued capture write.
 enum VoiceReviewAction: Sendable {
@@ -44,19 +45,20 @@ extension MeetingStore {
         guard await library.awaitReady(), libraryWritable, voiceLibrary === library else { return nil }
         var undoMeetings = Set<UUID>()
         var receipt: VoiceReviewReceipt?
-        let result = await enqueueCanonical { [self] in
-            guard libraryWritable, voiceLibrary === library else { return false }
-            if let ids = action.exampleIDs,
-                ids.isEmpty || !ids.isSubset(of: Set(library.examples.map(\.id)))
+        // The meeting queue position comes first, then the voice command, which
+        // checks the selection against the library as it is when the command runs.
+        let result = await enqueueVoiceCanonical { [self] in
+            guard !Task.isCancelled, libraryWritable, voiceLibrary === library else { return false }
+            // Index lookups keep these checks proportional to the selection.
+            if let ids = action.exampleIDs, ids.isEmpty || !ids.allSatisfy({ library.referenceExample(id: $0) != nil })
             {
                 errorMessage = "This voice example changed while saving. Select an example again."
                 return false
             }
             if let expectedExamples, let ids = action.exampleIDs {
-                let current = Dictionary(uniqueKeysWithValues: library.examples.map { ($0.id, $0) })
                 guard Set(expectedExamples.map(\.id)) == ids,
                     expectedExamples.allSatisfy({ expected in
-                        current[expected.id]?.hasSameReviewEvidence(as: expected) == true
+                        library.referenceExample(id: expected.id)?.hasSameReviewEvidence(as: expected) == true
                     })
                 else {
                     errorMessage = "This sample changed during review. Close review and open it again."
@@ -68,30 +70,20 @@ extension MeetingStore {
                 return false
             }
             let previousUndoID = library.reviewUndoID
-            let succeeded: Bool
-            switch action {
-            case .confirm(let ids, let personID):
-                guard people.contains(where: { $0.id == personID }) else {
-                    errorMessage = "This person is no longer available. Choose another person."
-                    return false
-                }
-                succeeded = voiceLibrary.confirm(ids: ids, personID: personID)
-            case .reject(let ids, let personID, let restoreExcluded):
-                succeeded = voiceLibrary.reject(ids: ids, personID: personID, restoreExcluded: restoreExcluded)
-            case .clear(let ids): succeeded = voiceLibrary.clear(ids: ids)
-            case .exclude(let ids, let excluded): succeeded = voiceLibrary.exclude(ids: ids, excluded: excluded)
-            case .split(let ids): succeeded = voiceLibrary.split(ids: ids)
-            case .merge(let ids): succeeded = voiceLibrary.merge(ids: ids)
-            case .undo:
-                if let created = library.reviewUndoCreatedPerson {
-                    undoMeetings = Set(
-                        library.examples.filter { library.reviewUndoExampleIDs.contains($0.id) }.map(\.meetingID))
-                    let saved = await undoVoicePersonCreation(created, expectedUndoID: expectedUndoID)
-                    if saved { receipt = .init(personID: nil, undoID: nil) }
-                    return saved
-                }
-                succeeded = voiceLibrary.undo(expectedUndoID: expectedUndoID)
+            if case .confirm(_, let personID) = action, !people.contains(where: { $0.id == personID }) {
+                errorMessage = "This person is no longer available. Choose another person."
+                return false
             }
+            if case .undo = action, let created = library.reviewUndoCreatedPerson {
+                undoMeetings = Set(
+                    library.reviewUndoExampleIDs.compactMap { library.referenceExample(id: $0)?.meetingID })
+                let saved = await undoVoicePersonCreation(created, expectedUndoID: expectedUndoID)
+                if saved { receipt = .init(personID: nil, undoID: nil) }
+                return saved
+            }
+            // Runs inside this command; the file work is off the main actor and
+            // completes before the next queued action.
+            let succeeded = await library.review(action, expectedUndoID: expectedUndoID)
             if !succeeded { errorMessage = voiceLibrary.errorMessage ?? "Couldn’t save the voice review. Try again." }
             if succeeded {
                 let undoID: UUID?
@@ -140,13 +132,14 @@ extension MeetingStore {
         let created = cleanName.flatMap { $0.isEmpty ? nil : Person(name: $0) }
         let chosenID = personID ?? created!.id
         var receipt: VoiceReviewReceipt?
-        let saved = await enqueueCanonical { [self] in
-            guard libraryWritable, voiceLibrary === library,
+        let saved = await enqueueVoiceCanonical { [self] in
+            guard !Task.isCancelled, libraryWritable, voiceLibrary === library,
                 created != nil || people.contains(where: { $0.id == chosenID })
             else { return false }
-            let current = Dictionary(uniqueKeysWithValues: library.examples.map { ($0.id, $0) })
             guard Set(expectedExamples.map(\.id)) == exampleIDs,
-                expectedExamples.allSatisfy({ current[$0.id]?.hasSameReviewEvidence(as: $0) == true })
+                expectedExamples.allSatisfy({
+                    library.referenceExample(id: $0.id)?.hasSameReviewEvidence(as: $0) == true
+                })
             else {
                 errorMessage = "These samples changed during identification. Refresh the list and try again."
                 return false
@@ -181,6 +174,30 @@ extension MeetingStore {
         return saved ? receipt : nil
     }
 
+    /// Meeting operations that stage voice changes take their meeting-queue
+    /// position first and then a voice command, the one order both queues use,
+    /// so a staged change is always saved by the operation that staged it.
+    ///
+    /// The meeting queue runs operations in its own task, so the caller's
+    /// cancellation is carried across both queues in a flag checked at
+    /// admission, before anything is staged. An admitted operation finishes and
+    /// reports what it saved, because its durable commit may have started.
+    func enqueueVoiceCanonical(_ operation: @escaping @MainActor () async -> Bool) async -> Bool {
+        let cancelled = Mutex(Task.isCancelled)
+        return await withTaskCancellationHandler {
+            await enqueueCanonical { [self] in
+                await voiceLibrary.perform {
+                    guard !cancelled.withLock({ $0 }) else { return false }
+                    return await operation()
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    /// Runs inside the review command, so its checks and the staged Undo see
+    /// one library state.
     private func undoVoicePersonCreation(_ created: Person, expectedUndoID: UUID?) async -> Bool {
         let library = voiceLibrary
         let ids = library.reviewUndoExampleIDs

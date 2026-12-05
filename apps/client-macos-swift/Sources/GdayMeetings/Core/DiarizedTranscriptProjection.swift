@@ -18,10 +18,22 @@ enum DiarizedTranscriptProjection {
     }
 
     static func applying(_ result: LocalDiarizationResult, to meeting: Meeting, fileCount: Int) -> Meeting {
+        applying(result, to: meeting, fileCount: fileCount, lookup: DiarizedTurnIndex.init)
+    }
+
+    /// Long transcripts make one query per timed word, so turn lookups use a
+    /// per-track index. Tests substitute exhaustive scans to prove equivalence.
+    static func applying<Lookup: DiarizedTurnLookup>(
+        _ result: LocalDiarizationResult, to meeting: Meeting, fileCount: Int,
+        lookup makeLookup: ([AcousticSpeakerTurn]) -> Lookup
+    ) -> Meeting {
         let speakers = Dictionary(uniqueKeysWithValues: meeting.speakers.map { ($0.id, $0) })
         let turns = result.acousticAnalysis.turns.sorted {
             ($0.trackID, $0.start, $0.end, $0.speakerID) < ($1.trackID, $1.start, $1.end, $1.speakerID)
         }
+        let lookup = makeLookup(turns)
+        let ranges = DiarizationRangeIndex(result.ranges)
+        let resultSpeakers = ResultSpeakers(result.speakers)
         var pieces: [Piece] = []
         for row in meeting.transcript {
             let old = row.speakerID.flatMap { speakers[$0] }
@@ -42,7 +54,7 @@ enum DiarizedTranscriptProjection {
                 let retained =
                     row.timing == nil
                     ? LocalDiarizationAssignment.assigningWholePassage(
-                        row, oldSpeaker: old, result: result, fileCount: fileCount)
+                        row, oldSpeaker: old, result: result, fileCount: fileCount, ranges: ranges)
                     : row
                 pieces.append(.init(row: retained, track: track ?? ""))
                 continue
@@ -60,7 +72,7 @@ enum DiarizedTranscriptProjection {
                         piece(
                             row, range: NSRange(location: cursor, length: prefix.utf16.count),
                             start: index > 0 ? timing.spans[index - 1].end : row.start, end: span.start, track: track,
-                            turn: nil, result: result))
+                            turn: nil, result: result, speakers: resultSpeakers))
                 }
                 let startOffset = prefixIsDecoration ? cursor : span.range.location
                 var endOffset = span.range.location + span.range.length
@@ -72,22 +84,21 @@ enum DiarizedTranscriptProjection {
                         endOffset = text.length
                     }
                 }
-                let overlapping = turns.indices.filter {
-                    turns[$0].trackID == track && turns[$0].start < span.end && turns[$0].end > span.start
-                }
-                let assignment = assignedTurn(for: span, track: track, overlapping: overlapping, turns: turns)
+                let overlapping = lookup.overlapping(track: track, start: span.start, end: span.end)
+                let assignment = assignedTurn(
+                    for: span, track: track, overlapping: overlapping, turns: turns, lookup: lookup)
                 let turn = assignment.index
                 var part = piece(
                     row, range: NSRange(location: startOffset, length: endOffset - startOffset),
-                    start: span.start, end: span.end, track: track, turn: turn.map { turns[$0] }, result: result)
+                    start: span.start, end: span.end, track: track, turn: turn.map { turns[$0] }, result: result,
+                    speakers: resultSpeakers)
                 part.turn = turn
                 if assignment.inferred { part.row.associationUncertain = true }
                 if turn == nil {
                     // Interval identities distinguish separate occurrences of the same voice.
                     // Empty support also needs a gap identity so silence cannot bridge speech.
                     let gapCell =
-                        overlapping.isEmpty
-                        ? turns.filter { $0.trackID == track && $0.end <= span.start }.count : nil
+                        overlapping.isEmpty ? lookup.countEnding(track: track, atOrBefore: span.start) : nil
                     part.unresolvedKey = .init(overlappingTurns: overlapping, gapCell: gapCell)
                 }
                 part.row.timing = .init(
@@ -105,7 +116,7 @@ enum DiarizedTranscriptProjection {
                     piece(
                         row, range: NSRange(location: cursor, length: text.length - cursor),
                         start: timing.spans.last?.end ?? row.start, end: row.end,
-                        track: track, turn: nil, result: result))
+                        track: track, turn: nil, result: result, speakers: resultSpeakers))
             }
         }
         for index in pieces.indices { pieces[index].order = index }
@@ -121,7 +132,7 @@ enum DiarizedTranscriptProjection {
                     previous.row.associationUncertain == part.row.associationUncertain,
                     contiguousOriginalPassage(previous.row, part.row),
                     (part.turn != nil && previous.turn == part.turn)
-                        || canGroupUnresolved(previous, part, turns: turns),
+                        || canGroupUnresolved(previous, part, lookup: lookup),
                     previous.row.end <= part.row.start, previous.row.timing != nil, part.row.timing != nil
                 {
                     let sameSource = previous.row.sourceSpans?.last?.rowID == part.row.sourceSpans?.first?.rowID
@@ -170,8 +181,9 @@ enum DiarizedTranscriptProjection {
     /// Small alignment offsets at an adjacent turn boundary must not discard a
     /// clearly supported word. Never choose a winner during simultaneous speech,
     /// or subdivide a coarse native run into fabricated word timestamps.
-    private static func assignedTurn(
-        for span: TranscriptTimedSpan, track: String, overlapping: [Int], turns: [AcousticSpeakerTurn]
+    private static func assignedTurn<Lookup: DiarizedTurnLookup>(
+        for span: TranscriptTimedSpan, track: String, overlapping: [Int], turns: [AcousticSpeakerTurn],
+        lookup: Lookup
     ) -> (index: Int?, inferred: Bool) {
         let identities = Set(overlapping.map { turns[$0].speakerID })
         let midpoint = (span.start + span.end) / 2
@@ -218,10 +230,8 @@ enum DiarizedTranscriptProjection {
         // Only fill a short hole bracketed by the same voice on this track.
         // No nearest-speaker extension at the beginning/end or across long silence.
         else if span.end - span.start <= 0.2 {
-            let before = turns.indices.filter { turns[$0].trackID == track && turns[$0].end <= span.start }
-                .max { turns[$0].end < turns[$1].end }
-            let after = turns.indices.filter { turns[$0].trackID == track && turns[$0].start >= span.end }
-                .min { turns[$0].start < turns[$1].start }
+            let before = lookup.latestEnding(track: track, atOrBefore: span.start)
+            let after = lookup.earliestStarting(track: track, atOrAfter: span.end)
             if let before, let after, turns[before].speakerID == turns[after].speakerID,
                 turns[after].start - turns[before].end <= 0.2
             {
@@ -241,7 +251,9 @@ enum DiarizedTranscriptProjection {
         return true
     }
 
-    private static func canGroupUnresolved(_ previous: Piece, _ next: Piece, turns: [AcousticSpeakerTurn]) -> Bool {
+    private static func canGroupUnresolved<Lookup: DiarizedTurnLookup>(
+        _ previous: Piece, _ next: Piece, lookup: Lookup
+    ) -> Bool {
         guard previous.turn == nil, next.turn == nil,
             let key = previous.unresolvedKey, key == next.unresolvedKey,
             previous.row.source == next.row.source, previous.row.session == next.row.session,
@@ -254,16 +266,12 @@ enum DiarizedTranscriptProjection {
             last.range.location + last.range.length == first.range.location
         else { return false }
         // Keep acoustic boundaries even when they fall between recognized tokens.
-        return !turns.contains { turn in
-            turn.trackID == next.track
-                && ((turn.start >= previous.row.end && turn.start <= next.row.start)
-                    || (turn.end >= previous.row.end && turn.end <= next.row.start))
-        }
+        return !lookup.hasBoundary(track: next.track, from: previous.row.end, through: next.row.start)
     }
 
     private static func piece(
         _ original: TranscriptSegment, range: NSRange, start: Double, end: Double,
-        track: String, turn: AcousticSpeakerTurn?, result: LocalDiarizationResult
+        track: String, turn: AcousticSpeakerTurn?, result: LocalDiarizationResult, speakers: ResultSpeakers
     ) -> Piece {
         var row = original
         row.text = (original.text as NSString).substring(with: range)
@@ -272,7 +280,7 @@ enum DiarizedTranscriptProjection {
         row.timing = nil
         row.sourceSpans = sourceSpans(original, range: range)
         row.id = identity(row.sourceSpans ?? [], resultID: result.id)
-        if let turn, let speaker = result.speakers.first(where: { $0.track == track && $0.label == turn.speakerID }) {
+        if let turn, let speaker = speakers.first(track: track, label: turn.speakerID) {
             row.speakerID = speaker.id
             row.speaker = speaker.label
             row.sourcePlaceholder = false
@@ -338,5 +346,132 @@ enum DiarizedTranscriptProjection {
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
             ))
+    }
+}
+
+/// The first result speaker for each track and label, as a linear search finds it.
+struct ResultSpeakers {
+    private struct Key: Hashable {
+        var track: String
+        var label: String
+    }
+    private let speakers: [Key: MeetingSpeaker]
+
+    init(_ values: [MeetingSpeaker]) {
+        speakers = Dictionary(
+            values.map { (Key(track: $0.track, label: $0.label), $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    func first(track: String, label: String) -> MeetingSpeaker? { speakers[Key(track: track, label: label)] }
+}
+
+/// Turn queries made by the transcript projection. Indices refer to turns
+/// sorted by track, start, end, and speaker.
+protocol DiarizedTurnLookup {
+    /// Turns on the track that overlap the open interval, in ascending order.
+    func overlapping(track: String, start: Double, end: Double) -> [Int]
+    /// Number of turns on the track that end at or before the time.
+    func countEnding(track: String, atOrBefore time: Double) -> Int
+    /// Lowest index among the latest-ending turns that end at or before the time.
+    func latestEnding(track: String, atOrBefore time: Double) -> Int?
+    /// Lowest index among the earliest-starting turns that start at or after the time.
+    func earliestStarting(track: String, atOrAfter time: Double) -> Int?
+    /// Whether a turn on the track starts or ends within the closed interval.
+    func hasBoundary(track: String, from lower: Double, through upper: Double) -> Bool
+}
+
+/// Sorted per-track turn index. Each query costs a binary search plus the
+/// turns that could overlap, instead of a scan of every turn in the result.
+struct DiarizedTurnIndex: DiarizedTurnLookup {
+    private struct Track {
+        var range: Range<Int>
+        /// Running maximum of turn ends in start order, so a backward scan can stop
+        /// once no earlier turn can reach the queried start.
+        var maximumEnds: [Double]
+        /// Turn ends with their indices, ascending by end and then index.
+        var ends: [(end: Double, index: Int)]
+    }
+    private let turns: [AcousticSpeakerTurn]
+    private let tracks: [String: Track]
+
+    init(_ turns: [AcousticSpeakerTurn]) {
+        self.turns = turns
+        var tracks: [String: Track] = [:]
+        var start = 0
+        while start < turns.count {
+            let trackID = turns[start].trackID
+            var end = start + 1
+            while end < turns.count, turns[end].trackID == trackID { end += 1 }
+            var maximum = -Double.infinity
+            var maximumEnds: [Double] = []
+            maximumEnds.reserveCapacity(end - start)
+            for index in start..<end {
+                maximum = max(maximum, turns[index].end)
+                maximumEnds.append(maximum)
+            }
+            var ends: [(end: Double, index: Int)] = []
+            ends.reserveCapacity(end - start)
+            for index in start..<end { ends.append((end: turns[index].end, index: index)) }
+            ends.sort { lhs, rhs in lhs.end == rhs.end ? lhs.index < rhs.index : lhs.end < rhs.end }
+            tracks[trackID] = .init(range: start..<end, maximumEnds: maximumEnds, ends: ends)
+            start = end
+        }
+        self.tracks = tracks
+    }
+
+    /// First position in `range` where a monotonic predicate becomes true.
+    private static func partition(_ range: Range<Int>, _ isAfter: (Int) -> Bool) -> Int {
+        var low = range.lowerBound
+        var high = range.upperBound
+        while low < high {
+            let middle = low + (high - low) / 2
+            if isAfter(middle) {
+                high = middle
+            }
+            else {
+                low = middle + 1
+            }
+        }
+        return low
+    }
+
+    func overlapping(track: String, start: Double, end: Double) -> [Int] {
+        guard let value = tracks[track] else { return [] }
+        let range = value.range
+        let limit = Self.partition(range) { turns[$0].start >= end }
+        var result: [Int] = []
+        var index = limit - 1
+        while index >= range.lowerBound, value.maximumEnds[index - range.lowerBound] > start {
+            if turns[index].end > start { result.append(index) }
+            index -= 1
+        }
+        return result.reversed()
+    }
+
+    func countEnding(track: String, atOrBefore time: Double) -> Int {
+        guard let ends = tracks[track]?.ends else { return 0 }
+        return Self.partition(ends.indices) { ends[$0].end > time }
+    }
+
+    func latestEnding(track: String, atOrBefore time: Double) -> Int? {
+        guard let ends = tracks[track]?.ends else { return nil }
+        let count = Self.partition(ends.indices) { ends[$0].end > time }
+        guard count > 0 else { return nil }
+        let latest = ends[count - 1].end
+        return ends[Self.partition(0..<count) { ends[$0].end >= latest }].index
+    }
+
+    func earliestStarting(track: String, atOrAfter time: Double) -> Int? {
+        guard let range = tracks[track]?.range else { return nil }
+        let index = Self.partition(range) { turns[$0].start >= time }
+        return index < range.upperBound ? index : nil
+    }
+
+    func hasBoundary(track: String, from lower: Double, through upper: Double) -> Bool {
+        guard lower <= upper, let value = tracks[track] else { return false }
+        let start = Self.partition(value.range) { turns[$0].start >= lower }
+        if start < value.range.upperBound, turns[start].start <= upper { return true }
+        let end = Self.partition(value.ends.indices) { value.ends[$0].end >= lower }
+        return end < value.ends.count && value.ends[end].end <= upper
     }
 }

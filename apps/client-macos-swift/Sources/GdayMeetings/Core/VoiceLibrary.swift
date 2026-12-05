@@ -261,22 +261,84 @@ struct VoiceExampleReviewSnapshot: Codable, Equatable {
     }
 }
 
+struct VoiceSpeakerDecisionKey: Codable, Hashable, Sendable {
+    var meetingID: UUID
+    var speakerID: UUID
+
+    init(meetingID: UUID, speakerID: UUID) {
+        self.meetingID = meetingID
+        self.speakerID = speakerID
+    }
+
+    init(_ decision: VoiceSpeakerDecision) {
+        self.init(meetingID: decision.meetingID, speakerID: decision.speakerID)
+    }
+}
+
 struct VoiceLibraryUndo: Codable, Equatable {
     // Optional so pre-existing undo records remain readable. New actions always
     // have a token; sessions never claim an older unidentifiable action.
     var id: UUID? = UUID()
     var createdPerson: Person? = nil
     var examples: [VoiceExampleReviewSnapshot]
-    var decisions: [VoiceSpeakerDecision]
+    /// Speaker decisions before the action. Nil when the action changed none.
+    /// With `decisionKeys`, holds only those keys' earlier values; without
+    /// them (older records), holds the complete earlier list.
+    var decisions: [VoiceSpeakerDecision]?
+    var decisionKeys: [VoiceSpeakerDecisionKey]? = nil
+    /// Stable, increasing storage identity. Each entry keeps its own file, so
+    /// appending writes one file and trimming the history removes one.
+    var sequence: Int? = nil
+    /// Index of an older record still stored under its positional filename.
+    var legacyPosition: Int? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, createdPerson, examples, decisions, decisionKeys, sequence
+    }
+
+    init(
+        id: UUID? = UUID(), createdPerson: Person? = nil, examples: [VoiceExampleReviewSnapshot],
+        decisions: [VoiceSpeakerDecision]?, decisionKeys: [VoiceSpeakerDecisionKey]? = nil
+    ) {
+        self.id = id
+        self.createdPerson = createdPerson
+        self.examples = examples
+        self.decisions = decisions
+        self.decisionKeys = decisionKeys
+    }
+
+    /// Storage bookkeeping (the legacy filename) is not part of the entry's value.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.createdPerson == rhs.createdPerson && lhs.examples == rhs.examples
+            && lhs.decisions == rhs.decisions && lhs.decisionKeys == rhs.decisionKeys && lhs.sequence == rhs.sequence
+    }
+
+    /// Restores this entry's speaker decisions into `current`.
+    func restoringDecisions(_ current: [VoiceSpeakerDecision]) -> [VoiceSpeakerDecision] {
+        guard let decisions else { return current }
+        guard let decisionKeys else { return decisions }
+        let keys = Set(decisionKeys)
+        return current.filter { !keys.contains(VoiceSpeakerDecisionKey($0)) } + decisions
+    }
 }
 
 struct VoiceLibraryDocument: Codable, Equatable {
+    static let undoLimit = 20
     var version = 1
     var examples: [VoiceExample] = []
     var decisions: [VoiceSpeakerDecision] = []
     var undo: [VoiceLibraryUndo] = []
     var jobs: [VoicePreparationJob] = []
     var deletedPersonIDs: [UUID] = []
+
+    /// Appends a reversible action and keeps the most recent entries.
+    mutating func appendUndo(_ entry: VoiceLibraryUndo) {
+        var value = entry
+        value.sequence = (undo.compactMap(\.sequence).max() ?? 0) + 1
+        value.legacyPosition = nil
+        undo.append(value)
+        if undo.count > Self.undoLimit { undo.removeFirst(undo.count - Self.undoLimit) }
+    }
 }
 
 /// Provenance of a bounded, local selection after the user names a detected speaker.

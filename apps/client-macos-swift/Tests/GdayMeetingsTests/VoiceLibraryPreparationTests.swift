@@ -603,7 +603,7 @@ struct VoiceLibraryPreparationTests {
         #expect(await extractor.finishes == 1)
     }
 
-    @Test func largeInventoryStartsAsDescriptorsAndCanPauseBeforeReadingAnyAudio() throws {
+    @Test func largeInventoryStartsAsDescriptorsAndCanPauseBeforeReadingAnyAudio() async throws {
         let directory = try directory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let library = VoiceLibraryStore(loading: .immediate, directory: directory)
@@ -615,7 +615,7 @@ struct VoiceLibraryPreparationTests {
             return meeting
         }
         let jobID = try #require(
-            preparation.start(
+            await preparation.start(
                 provider: ServiceProvider(kind: .speakerLabeling), meetings: meetings,
                 directory: { _ in directory }, discover: true))
         preparation.pause(jobID: jobID)

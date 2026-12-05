@@ -221,7 +221,9 @@ extension MeetingStore {
         setJobProgress(.speakerAssociation, .meeting(id), "Preparing speaker examples…")
         await voiceLibrary.awaitLoaded()
         guard let meeting = meeting(id: id) else { throw MissingManagedTaskMeeting() }
-        guard voiceLibrary.ingest(meeting: meeting, directory: directory(for: id)) else {
+        let folder = directory(for: id)
+        guard await voiceLibrary.perform({ [voiceLibrary] in voiceLibrary.ingest(meeting: meeting, directory: folder) })
+        else {
             throw ServiceError(voiceLibrary.errorMessage ?? "Couldn’t prepare speaker examples.")
         }
         setJobProgress(.speakerAssociation, .meeting(id), "Comparing voices with the People Library…")

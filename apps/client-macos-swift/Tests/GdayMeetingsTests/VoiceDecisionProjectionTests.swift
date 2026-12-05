@@ -595,7 +595,8 @@ struct VoiceDecisionProjectionTests {
         #expect(library.examples[0].review == example.review)
         #expect(library.examples[0].personID == example.personID)
         #expect(store.people.allSatisfy { $0.voiceSamples.isEmpty })
-        #expect(library.undo())
+        // Ordered after the reference selection the assignment started.
+        #expect(await library.review(.undo))
         await store.refreshVoiceAssignments(meetingIDs: [meeting.id], recomputeSuggestions: false)
         let restored = try #require(store.meeting(id: meeting.id))
         #expect(restored.speakers[0].personID == first)
@@ -898,7 +899,8 @@ struct VoiceDecisionProjectionTests {
         #expect(corrected.associatedPersonIDs == [secondPerson])
         #expect(store.voiceLibrary.examples.allSatisfy { $0.review != .confirmed && $0.personID == nil })
         #expect(store.people.allSatisfy { $0.voiceSamples.isEmpty })
-        #expect(store.voiceLibrary.undo())
+        // Ordered after the reference selection the assignment started.
+        #expect(await store.voiceLibrary.review(.undo))
         await store.refreshVoiceAssignments(meetingIDs: [meeting.id], recomputeSuggestions: false)
         let restored = try #require(store.meeting(id: meeting.id))
         #expect(restored.transcript.map(\.speakerID) == projected.transcript.map(\.speakerID))
