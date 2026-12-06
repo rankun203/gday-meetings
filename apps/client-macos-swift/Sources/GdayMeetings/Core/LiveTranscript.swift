@@ -324,7 +324,7 @@ struct LiveTranscriptDraft: Codable, Equatable, Sendable {
             do {
                 try transaction.remember(directory.appendingPathComponent(TranscriptStorage.filename))
                 try transaction.remember(directory.appendingPathComponent(LiveTranscriptProjection.checkpointName))
-                try PrivateTranscriptFile.write(data, name: TranscriptStorage.filename, at: directory)
+                try PrivateTranscriptFile.write(data, path: TranscriptStorage.filename, at: directory)
                 var metadata = self
                 metadata.phrases = []
                 metadata.effectivePhrases = nil
@@ -335,7 +335,7 @@ struct LiveTranscriptDraft: Codable, Equatable, Sendable {
                     bytes: UInt64(data.count), rows: rows.count,
                     draft: metadata, segments: [], finished: true)
                 try PrivateTranscriptFile.write(
-                    try JSONEncoder().encode(checkpoint), name: LiveTranscriptProjection.checkpointName, at: directory)
+                    try JSONEncoder().encode(checkpoint), path: LiveTranscriptProjection.checkpointName, at: directory)
                 try transaction.commit()
             }
             catch {

@@ -293,6 +293,7 @@ extension MeetingStore {
         await managedTaskCommands.drain()
         for operation in operations { await operation.value }
         await managedTaskCommands.drain()
+        await saveManagedTaskAwakeTime()
         return managedTaskShutdownError == nil
     }
 

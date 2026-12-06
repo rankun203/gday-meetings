@@ -153,7 +153,7 @@ struct MeetingPrefetchTests {
                 Meeting(title: "Meeting \(number)", createdAt: Date(timeIntervalSince1970: Double(1600 - number))))
         }
         for entry in values { try index.upsert(entry) }
-        try JSONEncoder().encode(UInt64.max).write(to: root.appendingPathComponent(".index-events.json"))
+        try JSONEncoder().encode(UInt64.max).write(to: LibraryPaths(root).index.events)
         let store = MeetingStore(dataDirectory: root)
         store.libraryMonitor = nil
         store.libraryIndex = index
@@ -207,7 +207,7 @@ struct MeetingPrefetchTests {
                     title: "Paging fixture \(number)", createdAt: Date(timeIntervalSince1970: Double(1000 - number))))
         }
         for entry in values { try index.upsert(entry) }
-        try JSONEncoder().encode(UInt64.max).write(to: root.appendingPathComponent(".index-events.json"))
+        try JSONEncoder().encode(UInt64.max).write(to: LibraryPaths(root).index.events)
         let store = MeetingStore(dataDirectory: root)
         store.libraryMonitor = nil
         store.libraryIndex = index

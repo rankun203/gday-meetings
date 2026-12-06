@@ -8,10 +8,8 @@ struct ExternalLibraryChanges: OptionSet, Sendable {
     static let tasks = Self(rawValue: 8)
     static let all: Self = [.meetings, .people, .tags, .tasks]
 
-    static let meetingDocuments: Set<String> = [
-        "metadata.json", "content.json", "notes.md", "summary.md", TranscriptStorage.filename,
-        LiveTranscriptProjection.checkpointName,
-    ]
+    static let meetingDocuments = Set(
+        [MeetingFile.metadata, .content, .notes, .summary, .transcript, .transcriptCheckpoint].map(\.relativePath))
 
     init(rawValue: Int) { self.rawValue = rawValue }
     init(paths: [URL], root: URL, rebuild: Bool) {
@@ -95,13 +93,12 @@ struct ExternalMeetingSnapshot: Sendable {
         ids: Set<UUID>, directory: URL,
         reader: @Sendable (UUID, URL) throws -> Meeting
     ) -> Self? {
-        let marker = directory.appendingPathComponent(".document-transaction").path
+        let marker = LibraryPaths(directory).documentTransaction.path
         guard !FileManager.default.fileExists(atPath: marker) else { return nil }
         var snapshot = Self()
         for id in ids {
             do {
-                let metadata = try MeetingFolderLocation.resolve(id: id, directory: directory)
-                    .appendingPathComponent("metadata.json")
+                let metadata = try MeetingPaths(MeetingFolderLocation.resolve(id: id, directory: directory)).metadata
                 do { _ = try metadata.resourceValues(forKeys: [.isRegularFileKey]) }
                 catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
                     snapshot.removed.insert(id)
@@ -121,14 +118,14 @@ struct ExternalCatalogSnapshot: Sendable {
     let tags: [MeetingTag]?
 
     static func read(changes: ExternalLibraryChanges, directory: URL) throws -> Self? {
-        let transaction = directory.appendingPathComponent(".document-transaction").path
+        let transaction = LibraryPaths(directory).documentTransaction.path
         guard !FileManager.default.fileExists(atPath: transaction) else { return nil }
         let people =
             changes.contains(.people)
-            ? try FileEntityStorage.load(Person.self, kind: "people", directory: directory) : nil
+            ? try FileEntityStorage.load(Person.self, kind: .people, directory: directory) : nil
         let tags =
             changes.contains(.tags)
-            ? try FileEntityStorage.load(MeetingTag.self, kind: "tags", directory: directory) : nil
+            ? try FileEntityStorage.load(MeetingTag.self, kind: .tags, directory: directory) : nil
         guard !FileManager.default.fileExists(atPath: transaction) else { return nil }
         return Self(people: people, tags: tags)
     }

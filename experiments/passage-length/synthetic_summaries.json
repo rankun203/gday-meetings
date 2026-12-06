@@ -1,0 +1,119 @@
+{
+  "description": "Synthetic meeting summaries and queries for the passage-length experiment. All projects, people and facts are invented. Each query names one evidence sentence that must appear in the plain text of its meeting's summary.",
+  "meetings": [
+    {
+      "id": "A1", "language": "en", "title": "Billing migration kickoff",
+      "summary": "## Overview\nThe team started the move from the legacy invoicing service to the new billing platform. The goal is to switch all monthly subscriptions before the end of the second quarter.\n\n## Discussion\nAlex walked through the current invoice pipeline, which still runs as a nightly batch job on a single server. Priya pointed out that refunds are calculated in a spreadsheet that finance updates by hand every Friday. The group agreed that the new platform must produce identical totals for at least one full billing cycle before anyone turns off the old job. Sam asked whether annual plans could wait, since only a small share of customers use them.\n\n## Decisions\n- Annual plans will move in a second phase after monthly plans are stable.\n- Both systems will run in parallel for one billing cycle and totals will be compared daily.\n- Tax rules stay in the existing tax service; the new platform calls it through the current API.\n\n## Action items\n- Alex will export six months of invoices as a reference data set by next Wednesday.\n- Priya will document the manual refund steps that finance follows on Fridays.\n- Sam will request a staging account from the billing vendor.\n\n## Risks and open questions\n- Currency rounding differs between the two systems for amounts below one cent.\n- Nobody owns the nightly batch server after the infrastructure team reorganizes."
+    },
+    {
+      "id": "A2", "language": "en", "title": "Billing migration: data mapping review",
+      "summary": "## Overview\nThe team reviewed how customer and invoice fields map from the legacy service to the new billing platform.\n\n## Discussion\nAlex shared the reference export, which contains about forty thousand invoices. Most fields map directly, but discount codes are stored as free text in the old system and as structured coupons in the new one. Priya found that roughly two hundred customers have duplicate accounts because they signed up again after a failed payment. The vendor confirmed that its import tool can merge accounts if a matching email address is supplied.\n\n## Decisions\n- Free-text discount codes will be converted into coupons with a one-time script before import.\n- Duplicate accounts will be merged by email address, keeping the oldest account number.\n- Invoices older than three years will not be imported; they stay in the archive bucket.\n\n## Action items\n- Alex will write the coupon conversion script and share sample output on Monday.\n- Priya will send the list of duplicate accounts to customer support for a final check.\n- Sam will confirm the archive retention period with the legal team.\n\n## Risks and open questions\n- Some discount codes combine two promotions, and the new platform allows only one coupon per invoice.\n- The vendor import tool times out on files larger than one hundred megabytes."
+    },
+    {
+      "id": "A3", "language": "en", "title": "Billing migration: parallel run results",
+      "summary": "## Overview\nThe team looked at the first two weeks of running the old and new billing systems side by side.\n\n## Discussion\nDaily comparisons matched for most invoices, but forty-two invoices differed by small amounts. Alex traced most differences to the rounding rule for amounts below one cent, which the new platform applies per line instead of per invoice. Three differences came from customers who changed plans in the middle of the month, where proration started one day earlier in the new system. Priya noted that finance would accept differences under one cent if they are listed in the monthly report.\n\n## Decisions\n- The new platform will round per invoice to match the legacy totals.\n- Proration will start on the day after the plan change, as in the old system.\n- Differences under one cent will be accepted and listed in the monthly finance report.\n\n## Action items\n- Alex will change the rounding setting in staging and rerun last week's comparison.\n- Sam will open a vendor ticket about the proration start date.\n- Priya will add a section for small differences to the finance report template.\n\n## Risks and open questions\n- The parallel run may need a second cycle if the proration fix arrives late.\n- Comparison jobs currently take four hours and delay the morning report."
+    },
+    {
+      "id": "A4", "language": "en", "title": "Billing migration: cutover plan",
+      "summary": "## Overview\nThe team agreed on the cutover plan for monthly subscriptions and the communication to customers.\n\n## Discussion\nThe second parallel cycle matched within the accepted tolerance. Sam proposed switching on the first Tuesday of the month, when invoice volume is lowest. Priya asked for a rollback path, and Alex explained that the legacy job can be restarted within an hour because its database stays read-only but intact for thirty days. Support wants customers to receive an email one week before the change, because invoice numbers will use a new format.\n\n## Decisions\n- Cutover happens on the first Tuesday of next month at six in the morning.\n- The legacy database stays read-only for thirty days to allow a rollback.\n- Customers receive a notice one week before cutover explaining the new invoice number format.\n\n## Action items\n- Sam will draft the customer email and send it to support for review by Thursday.\n- Alex will prepare the rollback runbook and test it in staging.\n- Priya will arrange for finance to be on call during the first morning after cutover.\n\n## Risks and open questions\n- Payment retries scheduled for the cutover night could be processed twice.\n- The new invoice format may break an integration that a large customer built on the old numbers."
+    },
+    {
+      "id": "B1", "language": "en", "title": "Mobile release planning",
+      "summary": "## Overview\nThe group planned the next release of the mobile app, which adds offline mode and a redesigned settings screen.\n\n## Discussion\nJordan reported that offline mode works for reading saved articles but not yet for editing. Mei showed the settings redesign, which groups notifications, privacy and storage into three sections. Chris raised that the app store review currently takes up to five days, so the release date must allow for a rejection and resubmission. The team discussed whether to ship editing in offline mode later as a separate update.\n\n## Decisions\n- Offline editing moves to the following release; this release ships read-only offline mode.\n- The release candidate must be ready ten days before the planned launch to allow for store review.\n- The settings redesign ships behind a feature flag for the first week.\n\n## Action items\n- Jordan will finish the offline storage limits and the warning shown when the device is full.\n- Mei will prepare screenshots of the new settings screen for the store listing.\n- Chris will book the internal beta group of fifty testers.\n\n## Risks and open questions\n- Older Android devices may run out of memory when caching large images offline.\n- The privacy section needs legal review of its wording before launch."
+    },
+    {
+      "id": "B2", "language": "en", "title": "Mobile release: beta feedback",
+      "summary": "## Overview\nThe group reviewed feedback from the first week of the internal beta.\n\n## Discussion\nChris summarized thirty-eight reports from beta testers. The most common complaint was that offline articles disappeared after the app was updated, because the cache folder name changed between builds. Several testers could not find the storage section in the new settings screen and asked for a search field. Battery use was higher than in the current release when offline sync ran in the background on mobile data.\n\n## Decisions\n- The cache folder keeps its old name so updates do not remove saved articles.\n- Background sync runs only on Wi-Fi unless the person enables mobile data in settings.\n- A search field for settings is out of scope for this release.\n\n## Action items\n- Jordan will fix the cache folder name and add a migration test for app updates.\n- Mei will move storage to the top of the settings screen and rerun the hallway test.\n- Chris will send a second beta build to testers on Friday.\n\n## Risks and open questions\n- The Wi-Fi-only default may confuse people who expect articles to sync everywhere.\n- Crash reports from one tablet model have not been reproduced yet."
+    },
+    {
+      "id": "B3", "language": "en", "title": "Mobile release: store review",
+      "summary": "## Overview\nThe group discussed the app store rejection and the resubmission plan.\n\n## Discussion\nThe store rejected the release candidate because the privacy section did not explain why the app requests access to the photo library. Mei noted that photo access is only used for profile pictures and could be requested later, at the moment a person chooses a picture. Jordan confirmed that the fix is small and does not affect offline mode. Chris estimated that a resubmission would still meet the launch date if it goes out within two days.\n\n## Decisions\n- Photo library access will be requested only when a person chooses a profile picture.\n- The privacy text will describe each permission in one sentence.\n- The resubmission goes out by Wednesday evening.\n\n## Action items\n- Jordan will move the photo permission request and build a new candidate.\n- Mei will rewrite the permission descriptions with legal and update the store notes.\n- Chris will reply to the store reviewer with a short explanation of the change.\n\n## Risks and open questions\n- A second rejection would push the launch past the marketing campaign start.\n- The legal team is out on Tuesday, which shortens the review window."
+    },
+    {
+      "id": "B4", "language": "en", "title": "Mobile release: launch retrospective",
+      "summary": "## Overview\nThe group held a retrospective two weeks after the mobile release launched.\n\n## Discussion\nThe launch went out one day late after the resubmission was approved. Crash-free sessions stayed above ninety-nine percent, except on the tablet model from the beta reports, where a layout issue caused crashes in landscape mode. Offline mode was used by about a fifth of active people in the first week. Mei reported that support tickets about settings dropped after storage moved to the top of the screen.\n\n## Decisions\n- Permission requests will be reviewed with legal before the release candidate, not after.\n- The tablet landscape crash gets a hotfix release this week.\n- Offline editing stays planned for the next release.\n\n## Action items\n- Jordan will ship the tablet hotfix and add a landscape test to the automated suite.\n- Chris will add a permission checklist to the release template.\n- Mei will interview five people who use offline mode daily.\n\n## Risks and open questions\n- The automated suite has no tablets in landscape orientation today.\n- Usage data for offline mode may undercount people who never connect to Wi-Fi."
+    },
+    {
+      "id": "C1", "language": "zh-cn", "title": "仓储系统升级启动会",
+      "summary": "## 概述\n团队启动了仓储管理系统的升级项目，目标是在年底前用新系统替换旧的库存软件，并支持三个新仓库上线。\n\n## 讨论\n李明介绍了现有系统的情况：库存数据每天凌晨同步一次，白天的出入库只能靠人工登记，导致下午经常出现账实不符。王芳提到拣货员目前使用纸质拣货单，一张单子平均要走四百米。张伟希望新系统先支持扫码入库，再考虑自动补货。大家同意先在一个试点仓库验证流程。\n\n## 决定\n- 第一阶段只做扫码入库和实时库存，自动补货放到第二阶段。\n- 选择东区仓库作为试点，试点期为六周。\n- 旧系统在试点期间继续运行，作为对账依据。\n\n## 待办事项\n- 李明在下周三前整理旧系统的库存表结构。\n- 王芳统计试点仓库每天的出入库单量。\n- 张伟联系供应商确认扫码枪的采购周期。\n\n## 风险与问题\n- 试点仓库的无线网络在货架深处信号很弱。\n- 部分老员工不熟悉手持终端，需要额外培训。"
+    },
+    {
+      "id": "C2", "language": "zh-cn", "title": "仓储系统升级：试点准备",
+      "summary": "## 概述\n团队检查了东区试点仓库的准备情况，包括网络、设备和人员培训。\n\n## 讨论\n张伟反馈扫码枪的采购需要三周，比预期多一周。网络测试显示最里面两排货架几乎没有信号，供应商建议加装两个无线接入点。王芳统计出试点仓库平均每天两千三百单，高峰期集中在上午十点到十二点。李明发现旧系统的商品编码有一部分带有字母前缀，新系统的扫码规则需要兼容。\n\n## 决定\n- 在最里面两排货架加装两个无线接入点。\n- 新系统的扫码规则兼容带字母前缀的旧商品编码。\n- 培训分两批进行，避开上午的高峰时段。\n\n## 待办事项\n- 张伟跟进扫码枪到货，并安排接入点的安装时间。\n- 李明修改编码解析规则，并用一千条历史数据做测试。\n- 王芳制定培训排班表，下周一发给仓库主管。\n\n## 风险与问题\n- 扫码枪到货延迟可能让试点推迟一周。\n- 培训期间人手不足，可能影响当天的发货时效。"
+    },
+    {
+      "id": "C3", "language": "zh-cn", "title": "仓储系统升级：试点中期复盘",
+      "summary": "## 概述\n团队对试点前三周的运行情况进行了复盘。\n\n## 讨论\n实时库存的准确率从原来的百分之九十二提高到百分之九十八。主要问题是退货入库：退货商品经常被直接放回货架，没有扫码，导致系统库存偏少。王芳提到拣货路线还是按旧习惯走，新系统给出的路线没有被采用。李明发现夜间批量对账任务有时会和白天的扫码写入冲突，造成少量记录重复。\n\n## 决定\n- 退货商品必须先放到退货暂存区，扫码后才能上架。\n- 从下周开始强制使用系统推荐的拣货路线，并统计每单步行距离。\n- 夜间对账任务改到凌晨三点运行，避开交接班时的扫码高峰。\n\n## 待办事项\n- 王芳在退货区张贴新的操作流程，并培训退货组。\n- 李明修复对账任务的重复写入问题，并补充去重检查。\n- 张伟导出每单步行距离的报表，下次会议展示。\n\n## 风险与问题\n- 强制使用推荐路线后，前几天的拣货效率可能下降。\n- 退货暂存区面积有限，促销期间可能放不下。"
+    },
+    {
+      "id": "C4", "language": "zh-cn", "title": "仓储系统升级：推广计划",
+      "summary": "## 概述\n团队根据试点结果，制定了向另外两个仓库推广的计划。\n\n## 讨论\n试点结束时，每单平均步行距离从四百米降到二百六十米，库存准确率稳定在百分之九十八以上。张伟建议先推广到南区仓库，因为它的布局和东区最接近。王芳提醒北区仓库有冷链区域，扫码枪需要能在零下环境工作。李明估计每个仓库的数据迁移需要两个周末。\n\n## 决定\n- 先推广南区仓库，北区仓库在冷链设备验证后再推广。\n- 每个仓库的数据迁移安排在两个周末完成。\n- 东区试点的培训材料作为标准教材，由仓库主管负责培训。\n\n## 待办事项\n- 张伟采购三台耐低温扫码枪，在北区冷库测试一周。\n- 李明编写迁移检查清单，包括库存盘点和编码核对。\n- 王芳把培训材料整理成十分钟的视频。\n\n## 风险与问题\n- 年底促销与南区推广时间重叠，可能需要推迟。\n- 耐低温扫码枪的电池续航还没有经过整班测试。"
+    },
+    {
+      "id": "D1", "language": "zh-cn", "title": "客服知识库建设讨论",
+      "summary": "## 概述\n客服团队讨论建设统一的知识库，替代分散在聊天群和共享文档里的答案。\n\n## 讨论\n陈静说新客服入职后要花两周时间才能熟悉常见问题，很多答案只存在老员工的聊天记录里。刘洋统计了上个月的工单，发现退款、发票和账号找回三类问题占了六成。赵磊担心知识库内容过期，建议每篇文章都写明负责人和复核日期。大家讨论了先用现有的文档工具，还是采购专门的知识库系统。\n\n## 决定\n- 先用现有文档工具搭建知识库，三个月后再评估是否采购专门系统。\n- 第一批文章覆盖退款、发票和账号找回三类问题。\n- 每篇文章都标注负责人和下次复核日期。\n\n## 待办事项\n- 刘洋整理三类问题的前二十个高频提问。\n- 陈静制定文章模板，包括适用范围和处理步骤。\n- 赵磊收集老员工聊天记录中的常用回复。\n\n## 风险与问题\n- 老员工时间紧张，可能无法按时提供内容。\n- 现有文档工具的搜索不支持同义词。"
+    },
+    {
+      "id": "D2", "language": "zh-cn", "title": "客服知识库：内容评审",
+      "summary": "## 概述\n团队评审了知识库第一批二十篇文章的内容。\n\n## 讨论\n陈静发现退款类文章对不同支付方式的到账时间写法不一致，有的写三天，有的写五个工作日。赵磊建议在文章开头先给结论，再写详细步骤，方便客服在通话中快速查找。刘洋提到账号找回流程上个月刚改过，有两篇文章还是旧流程。评审中还发现部分文章引用了内部系统截图，外包客服看不到这些系统。\n\n## 决定\n- 到账时间统一写成工作日，并按支付方式列成表格。\n- 每篇文章开头用一句话写结论，后面再写步骤。\n- 涉及内部系统的截图改为文字说明，确保外包客服也能使用。\n\n## 待办事项\n- 刘洋更新两篇账号找回文章，按新流程重写。\n- 陈静修改退款文章中的到账时间表格。\n- 赵磊检查所有文章中的内部截图并替换。\n\n## 风险与问题\n- 支付渠道调整后，到账时间可能再次变化。\n- 文章数量增加后，评审工作量会超过现有人力。"
+    },
+    {
+      "id": "D3", "language": "zh-cn", "title": "客服知识库：试运行反馈",
+      "summary": "## 概述\n团队收集了知识库试运行两周的使用反馈。\n\n## 讨论\n试运行期间，新客服的平均处理时长缩短了约一分钟。刘洋反馈搜索效果是最大的问题：客服输入“退钱”找不到“退款”文章。陈静发现有客服直接把文章内容复制给顾客，其中包含内部备注。赵磊统计显示，发票类文章的访问量最高，但用户评分最低，主要原因是开票规则说明太长。\n\n## 决定\n- 为常见口语说法建立同义词表，先覆盖前五十个搜索词。\n- 内部备注统一放在文章末尾的单独区域，并标注不可外发。\n- 发票类文章拆成按场景的短文章，每篇只讲一种开票情况。\n\n## 待办事项\n- 刘洋整理搜索日志中没有结果的查询，建立同义词表。\n- 赵磊把发票长文拆分成至少五篇短文章。\n- 陈静在培训中强调内部备注不能发给顾客。\n\n## 风险与问题\n- 现有文档工具不支持同义词，可能需要用标签变通实现。\n- 拆分文章后，旧链接可能失效。"
+    },
+    {
+      "id": "D4", "language": "zh-cn", "title": "客服知识库：工具选型",
+      "summary": "## 概述\n团队根据三个月的使用情况，讨论是否采购专门的知识库系统。\n\n## 讨论\n知识库已有一百二十篇文章，每周访问量超过三千次。现有文档工具的问题集中在搜索不支持同义词、无法统计文章是否解决了问题，以及权限只能按文件夹设置。赵磊对比了两家供应商，其中一家支持按客服组设置权限，另一家价格低三成但没有中文分词。陈静要求新系统能导入现有文章并保留复核日期。\n\n## 决定\n- 采购支持按客服组设置权限和中文分词的系统。\n- 迁移时保留每篇文章的负责人和复核日期。\n- 新系统上线后，旧文档设为只读，保留六个月。\n\n## 待办事项\n- 赵磊向两家供应商索取试用账号，并安排演示。\n- 刘洋整理迁移字段清单，包括标签和同义词表。\n- 陈静准备采购申请，说明预算和上线时间。\n\n## 风险与问题\n- 采购审批可能需要一个月，影响年底上线。\n- 同义词表的格式在新系统中可能无法直接导入。"
+    }
+  ],
+  "queries": [
+    {"id": "SQ01", "meeting": "A1", "text": "when do annual subscriptions get migrated", "evidence": "Annual plans will move in a second phase after monthly plans are stable."},
+    {"id": "SQ02", "meeting": "A1", "text": "who writes down the refund process finance does by hand", "evidence": "Priya will document the manual refund steps that finance follows on Fridays."},
+    {"id": "SQ03", "meeting": "A1", "text": "sub-cent rounding mismatch between old and new billing", "evidence": "Currency rounding differs between the two systems for amounts below one cent."},
+    {"id": "SQ04", "meeting": "A2", "text": "how are duplicate customer accounts merged", "evidence": "Duplicate accounts will be merged by email address, keeping the oldest account number."},
+    {"id": "SQ05", "meeting": "A2", "text": "old invoices left in the archive instead of imported", "evidence": "Invoices older than three years will not be imported; they stay in the archive bucket."},
+    {"id": "SQ06", "meeting": "A2", "text": "vendor import fails on big files", "evidence": "The vendor import tool times out on files larger than one hundred megabytes."},
+    {"id": "SQ07", "meeting": "A3", "text": "plan change mid month prorated from the wrong day", "evidence": "Three differences came from customers who changed plans in the middle of the month, where proration started one day earlier in the new system."},
+    {"id": "SQ08", "meeting": "A3", "text": "finance report should list tiny differences", "evidence": "Priya will add a section for small differences to the finance report template."},
+    {"id": "SQ09", "meeting": "A3", "text": "comparison job is too slow and delays reporting", "evidence": "Comparison jobs currently take four hours and delay the morning report."},
+    {"id": "SQ10", "meeting": "A4", "text": "how long can we roll back to the legacy billing database", "evidence": "The legacy database stays read-only for thirty days to allow a rollback."},
+    {"id": "SQ11", "meeting": "A4", "text": "risk of charging failed payments twice on switch night", "evidence": "Payment retries scheduled for the cutover night could be processed twice."},
+    {"id": "SQ12", "meeting": "A4", "text": "who keeps finance available after go-live", "evidence": "Priya will arrange for finance to be on call during the first morning after cutover."},
+    {"id": "SQ13", "meeting": "B1", "text": "is offline editing in this version", "evidence": "Offline editing moves to the following release; this release ships read-only offline mode."},
+    {"id": "SQ14", "meeting": "B1", "text": "how early must the release candidate be done for app review", "evidence": "The release candidate must be ready ten days before the planned launch to allow for store review."},
+    {"id": "SQ15", "meeting": "B1", "text": "image caching memory problems on old phones", "evidence": "Older Android devices may run out of memory when caching large images offline."},
+    {"id": "SQ16", "meeting": "B2", "text": "why saved articles vanished after updating the app", "evidence": "The most common complaint was that offline articles disappeared after the app was updated, because the cache folder name changed between builds."},
+    {"id": "SQ17", "meeting": "B2", "text": "background sync over cellular data", "evidence": "Background sync runs only on Wi-Fi unless the person enables mobile data in settings."},
+    {"id": "SQ18", "meeting": "B2", "text": "unreproduced tablet crashes", "evidence": "Crash reports from one tablet model have not been reproduced yet."},
+    {"id": "SQ19", "meeting": "B3", "text": "why the store rejected the build", "evidence": "The store rejected the release candidate because the privacy section did not explain why the app requests access to the photo library."},
+    {"id": "SQ20", "meeting": "B3", "text": "when to ask for photo permission", "evidence": "Photo library access will be requested only when a person chooses a profile picture."},
+    {"id": "SQ21", "meeting": "B3", "text": "legal is unavailable which shortens review time", "evidence": "The legal team is out on Tuesday, which shortens the review window."},
+    {"id": "SQ22", "meeting": "B4", "text": "how many people used offline mode after launch", "evidence": "Offline mode was used by about a fifth of active people in the first week."},
+    {"id": "SQ23", "meeting": "B4", "text": "checklist for permissions in the release process", "evidence": "Chris will add a permission checklist to the release template."},
+    {"id": "SQ24", "meeting": "B4", "text": "no landscape tablet coverage in automated tests", "evidence": "The automated suite has no tablets in landscape orientation today."},
+    {"id": "SQ25", "meeting": "C1", "text": "自动补货什么时候做", "evidence": "第一阶段只做扫码入库和实时库存，自动补货放到第二阶段。"},
+    {"id": "SQ26", "meeting": "C1", "text": "货架里面没有网络信号", "evidence": "试点仓库的无线网络在货架深处信号很弱。"},
+    {"id": "SQ27", "meeting": "C1", "text": "扫码设备采购要多久，谁去问", "evidence": "张伟联系供应商确认扫码枪的采购周期。"},
+    {"id": "SQ28", "meeting": "C2", "text": "旧编码有字母开头怎么处理", "evidence": "新系统的扫码规则兼容带字母前缀的旧商品编码。"},
+    {"id": "SQ29", "meeting": "C2", "text": "试点仓库每天多少单，高峰在什么时候", "evidence": "王芳统计出试点仓库平均每天两千三百单，高峰期集中在上午十点到十二点。"},
+    {"id": "SQ30", "meeting": "C2", "text": "培训会不会影响发货", "evidence": "培训期间人手不足，可能影响当天的发货时效。"},
+    {"id": "SQ31", "meeting": "C3", "text": "退货没扫码直接上架导致库存不准", "evidence": "主要问题是退货入库：退货商品经常被直接放回货架，没有扫码，导致系统库存偏少。"},
+    {"id": "SQ32", "meeting": "C3", "text": "对账任务调整到几点跑", "evidence": "夜间对账任务改到凌晨三点运行，避开交接班时的扫码高峰。"},
+    {"id": "SQ33", "meeting": "C3", "text": "大促时退货区放不下", "evidence": "退货暂存区面积有限，促销期间可能放不下。"},
+    {"id": "SQ34", "meeting": "C4", "text": "冷库里扫码枪能不能用", "evidence": "王芳提醒北区仓库有冷链区域，扫码枪需要能在零下环境工作。"},
+    {"id": "SQ35", "meeting": "C4", "text": "数据迁移需要多长时间", "evidence": "每个仓库的数据迁移安排在两个周末完成。"},
+    {"id": "SQ36", "meeting": "C4", "text": "培训视频谁来做", "evidence": "王芳把培训材料整理成十分钟的视频。"},
+    {"id": "SQ37", "meeting": "D1", "text": "知识库文章要写负责人吗", "evidence": "每篇文章都标注负责人和下次复核日期。"},
+    {"id": "SQ38", "meeting": "D1", "text": "哪几类问题工单最多", "evidence": "刘洋统计了上个月的工单，发现退款、发票和账号找回三类问题占了六成。"},
+    {"id": "SQ39", "meeting": "D1", "text": "文档搜索不认近义词", "evidence": "现有文档工具的搜索不支持同义词。"},
+    {"id": "SQ40", "meeting": "D2", "text": "退款到账时间写法统一", "evidence": "到账时间统一写成工作日，并按支付方式列成表格。"},
+    {"id": "SQ41", "meeting": "D2", "text": "外包客服看不到内部系统截图怎么办", "evidence": "涉及内部系统的截图改为文字说明，确保外包客服也能使用。"},
+    {"id": "SQ42", "meeting": "D2", "text": "文章多了评审人手不够", "evidence": "文章数量增加后，评审工作量会超过现有人力。"},
+    {"id": "SQ43", "meeting": "D3", "text": "搜退钱找不到退款文章", "evidence": "刘洋反馈搜索效果是最大的问题：客服输入“退钱”找不到“退款”文章。"},
+    {"id": "SQ44", "meeting": "D3", "text": "内部备注被发给了顾客", "evidence": "陈静发现有客服直接把文章内容复制给顾客，其中包含内部备注。"},
+    {"id": "SQ45", "meeting": "D3", "text": "发票长文章怎么拆", "evidence": "发票类文章拆成按场景的短文章，每篇只讲一种开票情况。"},
+    {"id": "SQ46", "meeting": "D4", "text": "两家供应商的区别", "evidence": "赵磊对比了两家供应商，其中一家支持按客服组设置权限，另一家价格低三成但没有中文分词。"},
+    {"id": "SQ47", "meeting": "D4", "text": "旧文档上线后保留多久", "evidence": "新系统上线后，旧文档设为只读，保留六个月。"},
+    {"id": "SQ48", "meeting": "D4", "text": "采购审批慢影响上线", "evidence": "采购审批可能需要一个月，影响年底上线。"}
+  ]
+}

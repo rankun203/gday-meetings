@@ -23,6 +23,8 @@ struct SemanticMeetingArtifact: Codable, Sendable {
 }
 
 enum SemanticSource {
+    /// The content files a meeting's search projection reads.
+    static let sourceFiles: [MeetingFile] = [.metadata, .content, .transcript, .notes, .summary, .transcriptCheckpoint]
     static func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
     static func fingerprint(folder: URL) throws -> String {
         try fingerprint(read(folder: folder))
@@ -32,11 +34,8 @@ enum SemanticSource {
         try MeetingFolderLocation.validate(
             folder, directory: folder.deletingLastPathComponent().deletingLastPathComponent())
         // Preserve the source-file boundary before loading the canonical snapshot.
-        for name in [
-            "metadata.json", "content.json", "transcript.jsonl", "transcript.json",
-            "live-transcript.json", "notes.md", "summary.md", LiveTranscriptProjection.checkpointName,
-        ] {
-            let url = folder.appendingPathComponent(name)
+        for file in sourceFiles {
+            let url = MeetingPaths(folder).url(file)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                 throw SearchProviderError.invalidResponse
@@ -160,9 +159,6 @@ actor SemanticSearchIndex {
             "CREATE INDEX IF NOT EXISTS provider_semantic_windows_meeting ON provider_semantic_windows(space,meeting); CREATE INDEX IF NOT EXISTS provider_semantic_people_key ON provider_semantic_people(key); CREATE INDEX IF NOT EXISTS provider_semantic_journal_space ON provider_semantic_journal(space,sequence)",
         initialValues: "")
     let connection: IndexDatabase.Connection
-    /// BM25 lookups on their own connection, outside this actor's queue.
-    nonisolated let terms: SemanticTermIndex
-    let tokenizer = SearchTermTokenizer()
     let directory: URL
     let cacheDirectory: URL
     let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -175,17 +171,20 @@ actor SemanticSearchIndex {
     var lastCheckpoint = ContinuousClock.now
     var checkpointTask: Task<Void, Never>?
 
-    init(directory: URL, indexDirectory: URL) throws {
+    /// Names the folder of this provider's embeddings in each meeting.
+    let providerKey: String
+
+    init(directory: URL, indexDirectory: URL, providerKey: String) throws {
         self.directory = directory
-        cacheDirectory = indexDirectory.appendingPathComponent(".index-search-graphs", isDirectory: true)
+        self.providerKey = providerKey
+        let index = IndexPaths(indexDirectory)
+        cacheDirectory = index.searchGraphs
         guard
             cacheDirectory.resolvingSymlinksInPath().deletingLastPathComponent().resolvingSymlinksInPath().path
                 == indexDirectory.resolvingSymlinksInPath().path
         else { throw SearchProviderError.invalidResponse }
-        connection = try IndexDatabase.open(at: indexDirectory.appendingPathComponent("index.db"))
+        connection = try IndexDatabase.open(at: index.database)
         try connection.register(Self.module)
-        try connection.register(SemanticTermIndex.module)
-        terms = try SemanticTermIndex(indexDirectory: indexDirectory)
     }
     func bind(_ text: String, _ column: Int32, _ statement: OpaquePointer) {
         sqlite3_bind_text(statement, column, text, -1, transient)
@@ -246,11 +245,9 @@ actor SemanticSearchIndex {
             throw SearchProviderError.sourceChanged
         }
         let packed = try PackedSemanticArtifact(artifact)
-        let entryData = try Data(contentsOf: folder.appendingPathComponent("metadata.json"))
+        let entryData = try Data(contentsOf: MeetingPaths(folder).metadata)
         let entry = try JSONDecoder().decode(MeetingListEntry.self, from: entryData)
-        try packed.save(folder: folder)
-        // Tokenize before the write transaction so the writer lock covers only the inserts.
-        let windowTerms = packed.metadata.windows.map { tokenizer.terms($0.text).joined(separator: " ") }
+        try packed.save(folder: folder, providerKey: providerKey)
         do {
             try connection.write(module: Self.module) {
                 let dimensions =
@@ -307,7 +304,6 @@ actor SemanticSearchIndex {
                     let done = sqlite3_step(statement)
                     connection.release(statement)
                     guard done == SQLITE_DONE else { throw connection.failure() }
-                    try writeTerms(key: key, terms: windowTerms[position])
                     try execute("DELETE FROM provider_semantic_people WHERE key=?", strings: [String(key)])
                     for person in window.people {
                         let relation = try connection.prepare("INSERT INTO provider_semantic_people VALUES(?,?,?)")
@@ -363,37 +359,18 @@ actor SemanticSearchIndex {
             }
         }
         for key in removed {
-            try deleteTerms(key: key)
             try execute("DELETE FROM provider_semantic_people WHERE key=?", strings: [String(key)])
             try execute("DELETE FROM provider_semantic_windows WHERE key=?", strings: [String(key)])
             try journal(space: artifact.space, key: key, vector: nil)
         }
         return retained
     }
-    /// Replaces a window's lexical row inside the caller's write transaction.
-    func writeTerms(key: Int64, terms: String) throws {
-        try deleteTerms(key: key)
-        let statement = try connection.prepare("INSERT INTO provider_semantic_terms_windows(rowid,terms) VALUES(?,?)")
-        defer { connection.release(statement) }
-        sqlite3_bind_int64(statement, 1, key)
-        bind(terms, 2, statement)
-        guard sqlite3_step(statement) == SQLITE_DONE else { throw connection.failure() }
-    }
-    /// Removes a window's lexical row inside the caller's write transaction.
-    func deleteTerms(key: Int64) throws {
-        let statement = try connection.prepare("DELETE FROM provider_semantic_terms_windows WHERE rowid=?")
-        defer { connection.release(statement) }
-        sqlite3_bind_int64(statement, 1, key)
-        guard sqlite3_step(statement) == SQLITE_DONE else { throw connection.failure() }
-    }
     func deleteMeetingRows(_ id: UUID, space: String) throws {
         let removed = try keys(
             "SELECT key FROM provider_semantic_windows WHERE space=? AND meeting=?", strings: [space, id.uuidString])
-        for table in ["provider_semantic_people WHERE key", "provider_semantic_terms_windows WHERE rowid"] {
-            try execute(
-                "DELETE FROM \(table) IN (SELECT key FROM provider_semantic_windows WHERE space=? AND meeting=?)",
-                strings: [space, id.uuidString])
-        }
+        try execute(
+            "DELETE FROM provider_semantic_people WHERE key IN (SELECT key FROM provider_semantic_windows WHERE space=? AND meeting=?)",
+            strings: [space, id.uuidString])
         for table in ["windows", "tags", "meetings"] {
             try execute(
                 "DELETE FROM provider_semantic_\(table) WHERE space=? AND meeting=?", strings: [space, id.uuidString])
@@ -402,9 +379,6 @@ actor SemanticSearchIndex {
     }
     func reset(space: String) throws {
         try connection.write(module: Self.module) {
-            try execute(
-                "DELETE FROM provider_semantic_terms_windows WHERE rowid IN (SELECT key FROM provider_semantic_windows WHERE space=?)",
-                strings: [space])
             for table in ["people", "tags", "windows", "meetings", "journal", "state"] {
                 try execute("DELETE FROM provider_semantic_\(table) WHERE space=?", strings: [space])
             }

@@ -26,7 +26,7 @@ private actor DelayedTranscriptHistoryRead {
         let firstKey = key
         let earlier = Task { await reader.load(firstKey) }
         while await gate.started == false { await Task.yield() }
-        key.source = .init(id: UUID(), providerName: "Example", generatedAt: Date())
+        key.source = .init(id: UUID(), providerKey: ProviderKey.thisMac, providerName: "Example", generatedAt: Date())
         let current = await reader.load(key)
         #expect(current?.failure == "Current result")
         await gate.release()

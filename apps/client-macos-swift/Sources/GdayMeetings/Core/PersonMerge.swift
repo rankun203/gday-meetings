@@ -66,8 +66,8 @@ struct PersonMerge {
         guard MeetingFolderLocation.identity(folder.lastPathComponent) == id else {
             throw MeetingFolderLocation.AccessError.invalidPath
         }
-        let metadataURL = folder.appendingPathComponent("metadata.json")
-        let contentURL = folder.appendingPathComponent("content.json")
+        let metadataURL = MeetingPaths(folder).metadata
+        let contentURL = MeetingPaths(folder).content
         let metadataBytes = try Data(contentsOf: metadataURL)
         let contentBytes =
             FileManager.default.fileExists(atPath: contentURL.path) ? try Data(contentsOf: contentURL) : nil

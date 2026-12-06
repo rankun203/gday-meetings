@@ -8,7 +8,8 @@ import Testing
         var meeting = Meeting(title: "Synthetic meeting")
         meeting.transcript = [.init(text: "First sentence."), .init(text: "Second sentence.")]
         let receipt = UUID()
-        meeting.transcriptSource = .init(id: receipt, providerName: "Fixture", generatedAt: Date())
+        meeting.transcriptSource = .init(
+            id: receipt, providerKey: ProviderKey.thisMac, providerName: "Fixture", generatedAt: Date())
         let original = MeetingStore.automaticTaskSource(meeting, kind: .summary)
         meeting.title = "Renamed meeting"
         meeting.transcript[0].speaker = "Speaker 2"

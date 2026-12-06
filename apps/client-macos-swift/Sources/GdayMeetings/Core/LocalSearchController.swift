@@ -25,6 +25,10 @@ final class LocalSearchController: ObservableObject {
     private var retirements: [UUID: Task<Void, Never>] = [:]
     private var indexingRelease: Task<Void, Never>?
     var deferredRecordingChanges = false
+    /// Index tasks cancelled because a newer saved revision replaced them.
+    var restartedIndexTasks: Set<UUID> = []
+    /// Meetings with a pending check for whether their last content writer settled.
+    var contentSettlementChecks: Set<UUID> = []
     fileprivate var scanGeneration = UUID()
     var scanTask: Task<Void, Never>? {
         didSet { scanActivityChanged(scanTask != nil) }
@@ -63,7 +67,7 @@ final class LocalSearchController: ObservableObject {
         self.modelReady = modelReady
         self.directory = directory
         self.indexDirectory = indexDirectory
-        rebuildURL = directory.appendingPathComponent("search-index-rebuild.json")
+        rebuildURL = IndexPaths(indexDirectory).searchRebuild
         if FileManager.default.fileExists(atPath: rebuildURL.path) {
             do {
                 rebuildRequest = try JSONDecoder().decode(SearchIndexRebuild.self, from: Data(contentsOf: rebuildURL))
@@ -109,8 +113,9 @@ final class LocalSearchController: ObservableObject {
         let configuration = provider.localSearch ?? .init()
         let directory = directory
         let indexDirectory = indexDirectory
+        let providerKey = provider.key
         let index = try await Task.detached(priority: .utility) {
-            try SemanticSearchIndex(directory: directory, indexDirectory: indexDirectory)
+            try SemanticSearchIndex(directory: directory, indexDirectory: indexDirectory, providerKey: providerKey)
         }.value
         guard generation == request else { throw CancellationError() }
         let result = SemanticSearchProvider(
@@ -224,8 +229,9 @@ final class LocalSearchController: ObservableObject {
         let cache = indexDirectory
         let pending = Task {
             await old?.unload()
+            let providerKey = provider.key
             let index = try await Task.detached(priority: .utility) {
-                try SemanticSearchIndex(directory: root, indexDirectory: cache)
+                try SemanticSearchIndex(directory: root, indexDirectory: cache, providerKey: providerKey)
             }.value
             guard request == indexingGeneration, !Task.isCancelled else { throw CancellationError() }
             let result = SemanticSearchProvider(
@@ -325,8 +331,11 @@ final class LocalSearchController: ObservableObject {
                 index = current.index
             }
             else {
+                // Removal touches only index rows, so any provider key opens the index.
+                let providerKey = configured?.key ?? ProviderKey.localSearch
                 index = try await Task.detached(priority: .utility) {
-                    try SemanticSearchIndex(directory: directory, indexDirectory: indexDirectory)
+                    try SemanticSearchIndex(
+                        directory: directory, indexDirectory: indexDirectory, providerKey: providerKey)
                 }.value
             }
             try await index.remove(id)
@@ -464,6 +473,9 @@ extension MeetingStore {
                     }
                     var cursor: MeetingListEntry?
                     var pending = 0
+                    // Meetings that changed but still have processing to finish. The settlement of
+                    // their last content writer requests another scan.
+                    var awaitingContent = 0
                     // Children are recoverable from the task journal (`refreshSearchIndexRebuild`), so
                     // the request records them once per page and writes them every 200 children.
                     var queuedChildren: [(batch: UUID, meeting: UUID, task: UUID)] = []
@@ -497,6 +509,7 @@ extension MeetingStore {
                             try libraryIndex.page(after: after, limit: 20)
                         }.value
                         if entries.isEmpty { break }
+                        let producing = try await self.meetingsAwaitingContent(entries.map(\.id))
                         for entry in entries {
                             try Task.checkCancellation()
                             guard self.recordingID == nil, !self.isStartingRecording, !self.isFinalizingRecording else {
@@ -523,6 +536,10 @@ extension MeetingStore {
                             if try await !provider.index.isCurrent(
                                 entry.id, space: model.space, fingerprint: fingerprint) || batch != nil
                             {
+                                if producing[entry.id] != nil {
+                                    awaitingContent += 1
+                                    continue
+                                }
                                 pending += 1
                                 // The index entry supplies the title, so enqueueing never loads the meeting.
                                 let taskID = await self.queueSearchIndex(
@@ -545,10 +562,7 @@ extension MeetingStore {
                         controller.status = request.progress
                     }
                     else {
-                        controller.status =
-                            pending > 0
-                            ? "\(pending) meetings need indexing. See Tasks for progress."
-                            : "Search index is up to date."
+                        controller.status = Self.searchIndexStatus(pending: pending, awaitingContent: awaitingContent)
                     }
                     controller.error = nil
                 }
@@ -562,6 +576,14 @@ extension MeetingStore {
                 if unscheduledTasks { await self.startManagedTasks() }
             }
         }
+    }
+    static func searchIndexStatus(pending: Int, awaitingContent: Int) -> String {
+        if pending > 0 {
+            return "\(pending + awaitingContent) meetings need indexing. See Tasks for progress."
+        }
+        if awaitingContent == 1 { return "1 meeting will be indexed after its processing finishes." }
+        if awaitingContent > 1 { return "\(awaitingContent) meetings will be indexed after their processing finishes." }
+        return "Search index is up to date."
     }
     func performSearchIndex(id: UUID, providerID: UUID?) async throws {
         guard let selected = selectedSearchProvider, selected.id == providerID else { throw CancellationError() }

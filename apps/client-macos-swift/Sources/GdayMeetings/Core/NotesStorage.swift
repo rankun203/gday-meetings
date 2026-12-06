@@ -24,7 +24,7 @@ actor NotesFileWorker {
     }
     func read(_ id: UUID) throws -> String? {
         try beforeRead?(id)
-        let file = try folder(id).appendingPathComponent("notes.md")
+        let file = try MeetingPaths(folder(id)).notes
         guard FileManager.default.fileExists(atPath: file.path) else { return nil }
         return try String(contentsOf: file, encoding: .utf8)
     }
@@ -42,7 +42,7 @@ actor NotesFileWorker {
     }
     func write(_ id: UUID, text: String, previous: String?) async throws -> WriteResult {
         try beforeWrite?(id, text)
-        let file = try folder(id).appendingPathComponent("notes.md")
+        let file = try MeetingPaths(folder(id)).notes
         let previousBytes = try? Data(contentsOf: file)
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
@@ -51,13 +51,10 @@ actor NotesFileWorker {
             let external = try String(contentsOf: file, encoding: .utf8)
             if let previous, external != previous, external != text {
                 // Keep every conflicting external copy, including repeated edits.
-                var backup = file.deletingLastPathComponent().appendingPathComponent("notes (changed on disk).md")
-                var number = 2
-                while FileManager.default.fileExists(atPath: backup.path) {
-                    backup = file.deletingLastPathComponent().appendingPathComponent(
-                        "notes (changed on disk \(number)).md")
-                    number += 1
-                }
+                let paths = MeetingPaths(file.deletingLastPathComponent())
+                var number = 1
+                while FileManager.default.fileExists(atPath: paths.notesConflictCopy(number).path) { number += 1 }
+                let backup = paths.notesConflictCopy(number)
                 try Data(external.utf8).write(to: backup, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
                 DataEventJournal.recordCreatedFile(backup, directory: file.deletingLastPathComponent())
@@ -135,7 +132,7 @@ final class NotesStorage {
     }
 
     func url(_ id: UUID) -> URL {
-        MeetingFolderStorage.folder(id: id, directory: directory).appendingPathComponent("notes.md")
+        MeetingPaths(MeetingFolderStorage.folder(id: id, directory: directory)).notes
     }
     func revision(_ id: UUID) -> UInt64 { revisions[id, default: 0] }
     func isEditing(_ id: UUID) -> Bool { !(editingSessions[id]?.isEmpty ?? true) }

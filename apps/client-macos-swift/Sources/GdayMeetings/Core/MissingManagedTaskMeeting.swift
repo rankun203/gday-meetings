@@ -11,7 +11,7 @@ extension MeetingStore {
         let root = dataDirectory
         let missing = await Task.detached(priority: .utility) {
             do {
-                let meetings = root.appendingPathComponent("meetings")
+                let meetings = LibraryPaths(root).meetings
                 try MeetingFolderLocation.validate(
                     meetings.appendingPathComponent(MeetingIdentity.string(id)), directory: root)
                 let entries = try FileManager.default.contentsOfDirectory(

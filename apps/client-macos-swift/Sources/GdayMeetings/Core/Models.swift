@@ -97,7 +97,11 @@ struct MicrophoneDeviceChoice: Codable, Equatable {
 struct AppSettings: Codable, Equatable {
     private static let defaultSearchProvider = ServiceProvider(kind: .localSearch)
     private static let defaultSpeakerProvider = ServiceProvider(kind: .speakerLabeling)
-    var serviceProviders: [ServiceProvider] = [Self.defaultSearchProvider, Self.defaultSpeakerProvider]
+    var serviceProviders: [ServiceProvider] = [Self.defaultSearchProvider, Self.defaultSpeakerProvider] {
+        didSet { retireRemovedKeys(oldValue) }
+    }
+    /// Keys of deleted providers. Their records keep the folder names, so new providers never reuse them.
+    private(set) var retiredProviderKeys: [String] = []
     var searchDefaultsVersion = 1
     var transcriptionProviderID: UUID?
     var summaryProviderID: UUID?
@@ -148,12 +152,23 @@ struct AppSettings: Codable, Equatable {
     var automaticVoiceProcessing = true
     /// `nil` records from the macOS default input.
     var microphoneDevice: MicrophoneDeviceChoice?
+    /// A new provider of this kind, with a key unused by current and deleted providers.
+    func newProvider(kind: ServiceProviderKind) -> ServiceProvider {
+        ServiceProvider(kind: kind, among: serviceProviders, retired: retiredProviderKeys)
+    }
+
+    private mutating func retireRemovedKeys(_ previous: [ServiceProvider]) {
+        let current = Set(serviceProviders.map(\.key))
+        let retired = Set(retiredProviderKeys).union(previous.map(\.key)).subtracting(current)
+        if retired != Set(retiredProviderKeys) { retiredProviderKeys = retired.sorted() }
+    }
+
     enum CodingKeys: String, CodingKey {
         // The single switch's key keeps its saved value for the power adapter.
         case autoDiarizeOnPowerAdapter = "autoDiarize"
         case autoDiarizeOnBattery
         case diarizationProviderID = "speakerDiarizationProviderID"
-        case serviceProviders, transcriptionProviderID, summaryProviderID, searchProviderID,
+        case serviceProviders, retiredProviderKeys, transcriptionProviderID, summaryProviderID, searchProviderID,
             searchDefaultsVersion,
             recognizeSpeakers,
             initializedProviderCapabilities, explicitlyDisabledFeatures,
@@ -287,13 +302,25 @@ extension AppSettings {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
         serviceProviders = try values.decodeIfPresent([ServiceProvider].self, forKey: .serviceProviders) ?? []
+        // Provider keys name library folders, so two providers can never share one.
+        let keys = serviceProviders.map(\.key)
+        guard Set(keys).count == keys.count, ProviderKey.builtIn.isDisjoint(with: keys) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .serviceProviders, in: values, debugDescription: "Each provider needs its own key.")
+        }
+        let retired = try values.decodeIfPresent([String].self, forKey: .retiredProviderKeys) ?? []
+        guard retired.allSatisfy(ProviderKey.isValid) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .retiredProviderKeys, in: values, debugDescription: "Retired provider keys must be valid keys.")
+        }
+        retiredProviderKeys = Array(Set(retired).subtracting(keys)).sorted()
         transcriptionProviderID = try values.decodeIfPresent(UUID.self, forKey: .transcriptionProviderID)
         summaryProviderID = try values.decodeIfPresent(UUID.self, forKey: .summaryProviderID)
         searchProviderID = try values.decodeIfPresent(UUID.self, forKey: .searchProviderID)
         searchDefaultsVersion = try values.decodeIfPresent(Int.self, forKey: .searchDefaultsVersion) ?? 0
         if searchDefaultsVersion < 1 {
             if !serviceProviders.contains(where: { $0.kind == .localSearch }) {
-                serviceProviders.append(ServiceProvider(kind: .localSearch))
+                serviceProviders.append(newProvider(kind: .localSearch))
             }
             searchDefaultsVersion = 1
         }
@@ -363,7 +390,7 @@ extension AppSettings {
         {
             let local =
                 serviceProviders.first { $0.kind == .speakerLabeling }
-                ?? ServiceProvider(kind: .speakerLabeling)
+                ?? newProvider(kind: .speakerLabeling)
             if !serviceProviders.contains(where: { $0.id == local.id }) { serviceProviders.append(local) }
             diarizationProviderID = local.id
             initializedProviderCapabilities.insert(.diarization)

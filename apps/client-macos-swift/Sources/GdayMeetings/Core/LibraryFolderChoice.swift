@@ -69,7 +69,7 @@ enum LibraryFolderChoice {
         var isDirectory: ObjCBool = false
         guard
             FileManager.default.fileExists(
-                atPath: target.appendingPathComponent("meetings").path, isDirectory: &isDirectory),
+                atPath: LibraryPaths(target).meetings.path, isDirectory: &isDirectory),
             isDirectory.boolValue
         else { throw MeetingError.message("Choose an empty folder or an existing Gday Meetings data folder.") }
         return .library
@@ -95,12 +95,8 @@ enum LibraryFolderChoice {
         try manager.createDirectory(
             at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? manager.removeItem(at: staging) }
-        let excluded = [
-            "index.db", "index.db-wal", "index.db-shm", "index.db.md", "index.db.needs-recovery", ".directory-index.db",
-            ".directory-index.db-wal",
-            ".directory-index.db-shm", "tasks-index.sqlite", "tasks-index.sqlite-wal", "tasks-index.sqlite-shm",
-            "cache", "caches", "staging", ".index-events.json", ".DS_Store",
-        ]
+        // The disposable index is rebuilt in the new location; everything else is library data.
+        let excluded = [LibraryPaths(source).index.directory.lastPathComponent, ".DS_Store"]
         let children = try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
             .filter { !excludedRootEntry($0.lastPathComponent, excluding: excluded) }
         let initialManifest = try manifest(source, excluding: excluded)
@@ -116,7 +112,7 @@ enum LibraryFolderChoice {
             throw MeetingError.message(
                 "The data folder changed during copying. Wait for edits and syncing to finish, then try again.")
         }
-        try manager.createDirectory(at: staging.appendingPathComponent("meetings"), withIntermediateDirectories: true)
+        try manager.createDirectory(at: LibraryPaths(staging).meetings, withIntermediateDirectories: true)
         progress(count)
         try Task.checkCancellation()
         // rmdir refuses a destination populated by another process; never recursively remove it.
@@ -134,10 +130,7 @@ enum LibraryFolderChoice {
     }
 
     private static func excludedRootEntry(_ name: String, excluding: [String]) -> Bool {
-        let recoveryCopy = ["index.db", ".directory-index.db", "tasks-index.sqlite"].contains { base in
-            ["", "-wal", "-shm"].contains { name.hasPrefix(base + $0 + ".corrupt-") }
-        }
-        return excluding.contains(name) || name.hasPrefix(".index") || recoveryCopy
+        excluding.contains(name)
     }
 
     private static func copyAndVerify(original: URL, copy: URL, count: inout Int, progress: @Sendable (Int) -> Void)

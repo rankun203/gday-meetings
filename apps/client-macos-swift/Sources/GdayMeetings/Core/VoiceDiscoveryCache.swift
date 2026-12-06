@@ -65,7 +65,6 @@ struct VoiceDiscoveryConfiguration: Codable, Equatable, Sendable {
 /// Derived recording results survive removal of task history. Human decisions
 /// remain in the canonical voice library and are never restored from this cache.
 actor VoiceDiscoveryCache {
-    static let directoryName = "voice-analysis"
     private struct Entry: Codable {
         var version = 4
         var input: VoiceDiscoveryInput
@@ -105,9 +104,9 @@ actor VoiceDiscoveryCache {
         }
     }
 
-    private func url(
-        input: VoiceDiscoveryInput, configuration: VoiceDiscoveryConfiguration, directory: URL
-    ) throws -> URL {
+    private func file(
+        input: VoiceDiscoveryInput, configuration: VoiceDiscoveryConfiguration, providerKey: String
+    ) throws -> MeetingFile {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // The key excludes generated result identifiers and times.
@@ -117,24 +116,16 @@ actor VoiceDiscoveryCache {
         }
         let key = try encoder.encode(Key(input: input, configuration: configuration))
         let hash = SHA256.hash(data: key).map { String(format: "%02x", $0) }.joined()
-        let root = directory.standardizedFileURL.resolvingSymlinksInPath()
-        let cache = root.appendingPathComponent(Self.directoryName, isDirectory: true)
-        guard cache.resolvingSymlinksInPath().path == cache.path else {
-            throw ServiceError("The voice analysis cache points outside its recording folder.")
-        }
-        let path = cache.appendingPathComponent(hash + ".json")
-        guard path.resolvingSymlinksInPath().path == path.path else {
-            throw ServiceError("The voice analysis cache points outside its recording folder.")
-        }
-        return path
+        return .voiceAnalysis(providerKey: providerKey, fingerprint: hash)
     }
 
     func read(
-        input: VoiceDiscoveryInput, configuration: VoiceDiscoveryConfiguration, directory: URL
+        input: VoiceDiscoveryInput, configuration: VoiceDiscoveryConfiguration, providerKey: String, directory: URL
     ) throws -> LocalDiarizationResult? {
         try Task.checkCancellation()
-        let path = try url(input: input, configuration: configuration, directory: directory)
-        guard let data = try? Data(contentsOf: path), let entry = try? JSONDecoder().decode(Entry.self, from: data),
+        let file = try file(input: input, configuration: configuration, providerKey: providerKey)
+        guard let data = try PrivateTranscriptFile.read(file, at: directory),
+            let entry = try? JSONDecoder().decode(Entry.self, from: data),
             entry.version == 4, entry.input == input, entry.configuration == configuration
         else { return nil }
         try Task.checkCancellation()
@@ -146,11 +137,10 @@ actor VoiceDiscoveryCache {
 
     func save(
         _ result: LocalDiarizationResult, input: VoiceDiscoveryInput,
-        configuration: VoiceDiscoveryConfiguration, directory: URL
+        configuration: VoiceDiscoveryConfiguration, providerKey: String, directory: URL
     ) throws {
         try Task.checkCancellation()
-        let path = try url(input: input, configuration: configuration, directory: directory)
-        try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let file = try file(input: input, configuration: configuration, providerKey: providerKey)
         let data = try JSONEncoder().encode(
             Entry(
                 input: input, configuration: configuration,
@@ -158,6 +148,7 @@ actor VoiceDiscoveryCache {
                 ranges: result.ranges, unresolvedRanges: result.unresolvedRanges,
                 sampleQualities: result.sampleQualities, turnSamples: result.turnSamples))
         try Task.checkCancellation()
-        try data.write(to: path, options: .atomic)
+        // Derived analysis is not a data event; the voice library records adopted examples.
+        try PrivateTranscriptFile.write(data, file: file, at: directory, recordEvent: false)
     }
 }

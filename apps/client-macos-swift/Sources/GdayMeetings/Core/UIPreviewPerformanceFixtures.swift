@@ -83,7 +83,7 @@ enum UIPreviewPerformanceFixtures {
     ) async throws {
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("Gday-Preview-Fixtures-\(UUID())")
         defer { try? FileManager.default.removeItem(at: staging) }
-        let destination = directory.appendingPathComponent("meetings")
+        let destination = LibraryPaths(directory).meetings
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let referenceDate = Date()
         for index in 0..<count {
@@ -99,7 +99,7 @@ enum UIPreviewPerformanceFixtures {
                 let folder = try MeetingFolderLocation.newFolder(
                     id: meeting.id, date: meeting.createdAt, directory: staging)
                 try MeetingFolderStorage.write(meeting, directory: staging)
-                try Data(meeting.notes.utf8).write(to: folder.appendingPathComponent("notes.md"), options: .atomic)
+                try Data(meeting.notes.utf8).write(to: MeetingPaths(folder).notes, options: .atomic)
                 // A monitored folder is visible only after every fixture file is complete.
                 try FileManager.default.moveItem(
                     at: folder, to: destination.appendingPathComponent(folder.lastPathComponent))

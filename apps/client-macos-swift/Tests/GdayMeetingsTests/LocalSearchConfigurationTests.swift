@@ -53,7 +53,7 @@ struct LocalSearchConfigurationTests {
     @Test(arguments: ["text", "fusion", "semantic"])
     func obsoleteModeCannotOverrideGeneralProviderSelection(_ mode: String) throws {
         let first = ServiceProvider(kind: .localSearch)
-        let selected = ServiceProvider(kind: .localSearch)
+        let selected = ServiceProvider(kind: .localSearch, among: [first])
         var settings = AppSettings()
         settings.serviceProviders = [first, selected]
         settings.selectProvider(selected.id, for: .search)

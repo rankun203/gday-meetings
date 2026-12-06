@@ -63,12 +63,12 @@ enum LocalModelError: LocalizedError {
 @MainActor
 final class LocalModelManager: ObservableObject {
     static private(set) var shared = LocalModelManager(
-        root: LibraryLocation.directory().appendingPathComponent("LocalModels", isDirectory: true),
+        root: LibraryPaths(LibraryLocation.directory()).models,
         storageAvailable: false)
 
     static func configureShared(dataDirectory: URL, available: Bool, migrateLegacy: Bool) {
         shared = LocalModelManager(
-            root: dataDirectory.appendingPathComponent("LocalModels", isDirectory: true),
+            root: LibraryPaths(dataDirectory).models,
             storageAvailable: available,
             legacyRoot: migrateLegacy
                 ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -100,7 +100,6 @@ final class LocalModelManager: ObservableObject {
         defer { storageOperations -= 1 }
         try await worker.importLegacyStorage(from: legacyRoot)
         try await worker.consolidateCommunityAssets(descriptor(.community1))
-        try await worker.retireLegacyModels()
     }
 
     func openableDirectory(for id: LocalModelID) async throws -> URL {
@@ -145,8 +144,6 @@ final class LocalModelManager: ObservableObject {
             states[id] = .init(totalBytes: descriptor(id).downloadBytes)
         }
     }
-
-    func retireLegacyModels() async throws { try await worker.retireLegacyModels() }
 
     func lifecycleMetrics() async -> LocalModelLifecycleMetrics { await worker.metrics }
 
@@ -266,15 +263,17 @@ final class LocalModelManager: ObservableObject {
         }
     }
 
-    /// The owning query lease keeps the assets resident while its additional execution plan loads.
-    func prepareSemanticPassage(for lease: LocalModelLease) async throws -> MLModel {
+    /// The owning lease keeps the assets resident while an additional semantic function's execution plan loads.
+    func prepareSemanticFunction(
+        _ function: String, for lease: LocalModelLease, priority: ProcessingCoordinator.Priority
+    ) async throws -> MLModel {
         guard leases[lease.token] == lease.id else { throw LocalModelError.unavailable }
         let descriptor = descriptor(lease.id)
         let worker = worker
-        return try await ProcessingCoordinator.shared.withPermit(for: .modelPreparation, priority: .interactive) {
+        return try await ProcessingCoordinator.shared.withPermit(for: .modelPreparation, priority: priority) {
             try await worker.verify(descriptor, directory: lease.directory)
             let models = try await worker.prepare(
-                descriptor, directory: lease.directory, semanticFunction: "passage512")
+                descriptor, directory: lease.directory, semanticFunction: function)
             try Task.checkCancellation()
             try await worker.assertUnchanged(descriptor, directory: lease.directory)
             guard let model = models["SemanticEncoder"] else { throw LocalModelError.unavailable }
@@ -622,8 +621,6 @@ actor LocalModelFiles {
         if try fm.contentsOfDirectory(atPath: retired.path).isEmpty { try fm.removeItem(at: retired) }
         try refreshLinkReceipts()
     }
-
-    func retireLegacyModels() throws { try RetiredVoiceSearchMigration.removeModels(root: root) }
 
     /// Publish a complete copy only when this library has no model folder yet.
     /// Existing library installations and the legacy source are never overwritten.

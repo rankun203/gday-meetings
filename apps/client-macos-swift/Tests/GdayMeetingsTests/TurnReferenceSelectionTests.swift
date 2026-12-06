@@ -103,7 +103,8 @@ private actor TurnReferenceExtractor: VoiceExampleEmbeddingExtracting {
         let input = VoiceDiscoveryInput(
             meetingID: meeting.id, audioFiles: meeting.audioFiles,
             audioRevisions: ["system.wav": revision])
-        try await VoiceDiscoveryCache().save(analysis, input: input, configuration: .community, directory: folder)
+        try await VoiceDiscoveryCache().save(
+            analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
         let library = store.voiceLibrary
         library.didChange = nil
         library.didChangeProjection = nil

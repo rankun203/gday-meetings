@@ -35,7 +35,7 @@ enum MeetingArchiveStatus: Equatable {
 
 extension MeetingStore {
     func archiveCheckpointURL(for id: UUID) -> URL {
-        directory(for: id).appendingPathComponent("server-archive.json")
+        MeetingPaths(directory(for: id)).url(.serverArchive)
     }
     /// Reads the checkpoint again; an unreadable one counts as incomplete only
     /// when present, so a damaged file still prompts a resume.
@@ -221,7 +221,7 @@ extension MeetingStore {
             setJobProgress(.archive, .meeting(id), "Saving the archive to the server…")
             let imported = try await server.importArchive(body, provider: provider)
             var archiveFlow = imported.dataFlow
-            archiveFlow.filePaths = ["server-archive.json"] + checkpoint.audio.map(\.path)
+            archiveFlow.filePaths = [MeetingFile.serverArchive.relativePath] + checkpoint.audio.map(\.path)
             recordDataFlow(archiveFlow, meetingID: id)
             setJobProgress(.archive, .meeting(id), "Verifying the archived meeting and audio…")
             let verification = try await server.verifyArchive(externalID: checkpoint.externalID, provider: provider)

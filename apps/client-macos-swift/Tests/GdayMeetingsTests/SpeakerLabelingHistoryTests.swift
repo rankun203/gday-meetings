@@ -6,9 +6,15 @@ import Testing
 struct SpeakerLabelingHistoryTests {
     private func writeResult(at directory: URL, id: UUID = UUID(), revision: String = "synthetic-r1") throws -> UUID {
         let result = LocalDiarizationResult(id: id, modelRevision: revision, ranges: [], speakers: [])
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try JSONEncoder().encode(result).write(to: directory.appendingPathComponent("speaker-labels-\(id).json"))
+        try JSONEncoder().encode(result).write(to: receipt(at: directory, id: id))
         return id
+    }
+
+    /// A speaker label record location in the provider folder, with its parents created.
+    private func receipt(at directory: URL, id: UUID) throws -> URL {
+        let url = MeetingPaths(directory).url(.speakerLabels(providerKey: "speaker-diarization", resultID: id))
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        return url
     }
 
     @Test func includesLegacyResultsAndDeduplicatesOnlyExactTaskBinding() async throws {
@@ -34,8 +40,7 @@ struct SpeakerLabelingHistoryTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var result = LocalDiarizationResult(modelRevision: "synthetic", ranges: [], speakers: [])
         result.detail = "2 voice groups. 3 seconds of speaker activity need review."
-        try JSONEncoder().encode(result).write(
-            to: directory.appendingPathComponent("speaker-labels-\(result.id).json"))
+        try JSONEncoder().encode(result).write(to: receipt(at: directory, id: result.id))
         var task = ManagedTaskRecord(kind: .diarization, meetingID: UUID(), meetingTitle: "Synthetic meeting")
         task.state = .completed
         task.progress = "Consolidating speakers…"
@@ -67,10 +72,10 @@ struct SpeakerLabelingHistoryTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         _ = try writeResult(at: directory)
-        try Data("invalid".utf8).write(to: directory.appendingPathComponent("speaker-labels-bad.json"))
+        let malformed = try receipt(at: directory, id: UUID())
+        try Data("invalid".utf8).write(to: malformed)
         try FileManager.default.createSymbolicLink(
-            at: directory.appendingPathComponent("speaker-labels-link.json"),
-            withDestinationURL: directory.appendingPathComponent("speaker-labels-bad.json"))
+            at: try receipt(at: directory, id: UUID()), withDestinationURL: malformed)
         let history = await SpeakerLabelingHistory.load(directory: directory, tasks: [])
         #expect(history.entries.count == 1)
         #expect(history.warning != nil)

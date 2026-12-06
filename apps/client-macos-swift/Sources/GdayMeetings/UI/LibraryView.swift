@@ -618,7 +618,9 @@ struct LibraryView: View {
         searchSession.submit(
             query, mode: .semantic,
             log: store.libraryWritable
-                ? store.selectedSearchProvider.map { SearchLog(directory: store.dataDirectory, providerID: $0.id) }
+                ? store.selectedSearchProvider.map {
+                    SearchLog(directory: store.dataDirectory, providerKey: $0.key, providerID: $0.id)
+                }
                 : nil,
             excludingTagIDs: store.excludedTagIDs
         ) { [store] in

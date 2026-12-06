@@ -7,9 +7,9 @@ import Testing
 @Suite struct LibraryFileMonitorTests {
     @Test func excludesIndexButIncludesAllAuthoritativeKinds() {
         for path in [
-            "meetings/example/voice-analysis", "meetings/example/voice-analysis/result.json",
-            "index.db", "index.db-wal", ".index-events.json", "cache/audio", "tasks-index.sqlite",
-            "tasks-index.sqlite-wal", "tasks-index.sqlite-shm", "tasks-index.sqlite-journal",
+            "meetings/example/providers/speaker-diarization/voice-analysis/result.json",
+            "meetings/example/history/data-events.jsonl", ".index/index.db", ".index/index.db-wal",
+            ".index/events.json", "providers/openai/models.json", "history/task-performance.json", "models/objects",
         ] {
             #expect(!LibraryFileMonitor.isRelevant(relativePath: path))
         }
@@ -52,7 +52,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         let finishedInitialScan = try await waitForMainActorTestCondition(timeout: .seconds(5)) {
-            FileManager.default.fileExists(atPath: root.appendingPathComponent(".index-events.json").path)
+            FileManager.default.fileExists(atPath: LibraryPaths(root).index.events.path)
                 && !store.libraryDataStatus.isBuilding
         }
         #expect(finishedInitialScan)

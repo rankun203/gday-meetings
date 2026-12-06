@@ -13,7 +13,7 @@ extension UIPreview {
     @MainActor static func configureGeneralScenario(_ store: MeetingStore, scenario: Int? = generalScenario) {
         guard enabled, let scenario, (1...10).contains(scenario) else { return }
         var settings = syntheticProviderSettings(AppSettings())
-        let speakers = ServiceProvider(kind: .speakerLabeling)
+        let speakers = settings.newProvider(kind: .speakerLabeling)
         settings.serviceProviders.append(speakers)
         settings.liveTranscriptionProviderID = ThisMacProvider.id
         settings.diarizationProviderID = speakers.id

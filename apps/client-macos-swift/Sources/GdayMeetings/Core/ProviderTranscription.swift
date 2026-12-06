@@ -3,6 +3,8 @@ import Foundation
 
 struct ProviderTranscriptionAttempt: Codable, Equatable {
     let providerID: UUID
+    /// Names the folder of the transcription record this attempt produces.
+    let providerKey: String
     let endpoint: String
     let kind: ServiceProviderKind
     let title: String
@@ -35,7 +37,8 @@ struct ProviderTranscriptionAttempt: Codable, Equatable {
 extension ProviderTranscriptionAttempt {
     init(provider: ServiceProvider, meeting: Meeting) {
         self.init(
-            providerID: provider.id, endpoint: provider.endpoint, kind: provider.kind, title: meeting.title,
+            providerID: provider.id, providerKey: provider.key, endpoint: provider.endpoint, kind: provider.kind,
+            title: meeting.title,
             originalTranscript: meeting.transcript, originalSpeakers: meeting.speakers,
             diarize: provider.enabledCapabilities.contains(.diarization),
             language: meeting.language)
@@ -501,7 +504,7 @@ extension MeetingStore {
 
     private func transcriptSource(_ attempt: ProviderTranscriptionAttempt) -> TranscriptSource {
         TranscriptSource(
-            id: UUID(uuidString: attempt.idempotencyKey) ?? UUID(),
+            id: UUID(uuidString: attempt.idempotencyKey) ?? UUID(), providerKey: attempt.providerKey,
             providerName: attempt.providerDisplayName ?? attempt.kind.title,
             generatedAt: attempt.admittedAt ?? Date())
     }

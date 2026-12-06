@@ -31,18 +31,16 @@ enum AudioAnalysisArtifacts {
     }
 
     static func immutable<T: Encodable>(
-        _ value: T, name: String, meetingID: UUID, directory: URL
+        _ value: T, file: MeetingFile, meetingID: UUID, directory: URL
     ) throws -> CanonicalMeetingArtifact {
-        try PrivateTranscriptFile.validatePath(name: name, at: directory)
-        let url = directory.appendingPathComponent(name)
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let data = try encoder.encode(value)
-        let previous = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        let previous = try PrivateTranscriptFile.read(file, at: directory)
         if let previous, previous != data {
             throw ServiceError("The saved analysis has different content. Run the analysis again.")
         }
-        return .init(meetingID: meetingID, name: name, data: data, previous: previous)
+        return .init(meetingID: meetingID, path: file.relativePath, data: data, previous: previous)
     }
 
     static func source(
@@ -50,13 +48,9 @@ enum AudioAnalysisArtifacts {
         binding: TranscriptionAudioBinding = .observedSnapshot, request: TranscriptionAnalysisRequest? = nil
     ) throws -> CanonicalMeetingArtifact? {
         let source =
-            meeting.transcriptSource
-            ?? TranscriptSource(id: meeting.id, providerName: "Transcript", generatedAt: meeting.createdAt)
-        let name = "transcription-source-\(source.id).json"
-        try PrivateTranscriptFile.validatePath(name: name, at: directory)
-        let url = directory.appendingPathComponent(name)
-        if FileManager.default.fileExists(atPath: url.path) {
-            let bytes = try Data(contentsOf: url)
+            meeting.transcriptSource ?? .unattributed(id: meeting.id, generatedAt: meeting.createdAt)
+        let file = MeetingFile.transcription(providerKey: source.providerKey, sourceID: source.id)
+        if let bytes = try PrivateTranscriptFile.read(file, at: directory) {
             let saved = try JSONDecoder().decode(TranscriptionAnalysisArtifact.self, from: bytes)
             try validate(saved)
             guard saved.version == 1, saved.source.id == source.id,
@@ -70,12 +64,12 @@ enum AudioAnalysisArtifacts {
                 throw ServiceError(
                     "The source audio changed. Transcribe the current recording before labeling speakers.")
             }
-            return .init(meetingID: meeting.id, name: name, data: bytes, previous: bytes)
+            return .init(meetingID: meeting.id, path: file.relativePath, data: bytes, previous: bytes)
         }
         let value = TranscriptionAnalysisArtifact(
             source: source, audio: audio, request: request, binding: binding, segments: meeting.transcript)
         try validate(value)
-        return try immutable(value, name: name, meetingID: meeting.id, directory: directory)
+        return try immutable(value, file: file, meetingID: meeting.id, directory: directory)
     }
 
     static func validate(_ value: TranscriptionAnalysisArtifact) throws {
@@ -96,11 +90,9 @@ enum AudioAnalysisArtifacts {
     }
 
     static func history(meeting: Meeting, directory: URL) throws -> CanonicalMeetingArtifact? {
-        let name = "transcript-revisions.json"
-        try PrivateTranscriptFile.validatePath(name: name, at: directory)
-        let url = directory.appendingPathComponent(name)
-        let previous = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
+        let previous = try PrivateTranscriptFile.read(.transcriptRevisions, at: directory)
         guard let data = try TranscriptRevisions.preserving(meeting, previous: previous) else { return nil }
-        return .init(meetingID: meeting.id, name: name, data: data, previous: previous)
+        return .init(
+            meetingID: meeting.id, path: MeetingFile.transcriptRevisions.relativePath, data: data, previous: previous)
     }
 }

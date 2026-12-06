@@ -2,25 +2,22 @@ import Foundation
 
 /// A failed metadata save must not leave finalized capture information only in memory.
 struct RecordingFinalizationRecovery: Codable {
-    static let filename = "recording-finalization-recovery.json"
     var baseline: Meeting
     var proposed: Meeting
 
     func write(at folder: URL) throws {
-        try PrivateTranscriptFile.write(JSONEncoder().encode(self), name: Self.filename, at: folder)
+        try PrivateTranscriptFile.write(JSONEncoder().encode(self), file: .recordingFinalizationRecovery, at: folder)
     }
 
     static func read(at folder: URL) throws -> Self? {
-        let file = folder.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: file.path) else { return nil }
-        try PrivateTranscriptFile.validatePath(name: filename, at: folder)
-        return try JSONDecoder().decode(Self.self, from: Data(contentsOf: file))
+        guard let bytes = try PrivateTranscriptFile.read(.recordingFinalizationRecovery, at: folder) else { return nil }
+        return try JSONDecoder().decode(Self.self, from: bytes)
     }
 
     static func remove(at folder: URL) throws {
-        let file = folder.appendingPathComponent(filename)
+        let file = MeetingPaths(folder).url(.recordingFinalizationRecovery)
         if FileManager.default.fileExists(atPath: file.path) {
-            try PrivateTranscriptFile.validatePath(name: filename, at: folder)
+            try PrivateTranscriptFile.validate(.recordingFinalizationRecovery, at: folder)
             try FileManager.default.removeItem(at: file)
         }
     }

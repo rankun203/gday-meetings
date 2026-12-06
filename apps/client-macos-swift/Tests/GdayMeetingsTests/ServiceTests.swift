@@ -85,7 +85,8 @@ struct ServiceTests {
     }
     @Test func transcriptionCheckpointSurvivesRestart() throws {
         let attempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://server.example", kind: .gdayWebsite, title: "Original title",
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://server.example", kind: .gdayWebsite,
+            title: "Original title",
             idempotencyKey: "stable-attempt",
             inputs: [
                 ServerTrackInput(

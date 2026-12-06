@@ -3,9 +3,9 @@ import Testing
 
 @testable import GdayMeetings
 
-/// Automatic diarization waits on battery unless On Battery is turned on. The
+/// Automatic diarization is skipped on battery unless On Battery is turned on. The
 /// fixture removes the provider after queueing, so a started task fails at once
-/// without loading a model; leaving `queued` shows that it started.
+/// without loading a model; a failure shows that diarization actually ran.
 @MainActor struct DiarizationPowerSourceTests {
     private func store(root: URL, power: PowerSourceMonitor, onBattery: Bool) -> MeetingStore {
         let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root, powerSource: power)
@@ -40,25 +40,7 @@ import Testing
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
 
-    @Test func automaticDiarizationWaitsOnBatteryAndStartsOnPowerAdapter() async throws {
-        let root = root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let power = PowerSourceMonitor(isOnBattery: true)
-        let store = store(root: root, power: power, onBattery: false)
-        let id = try await meeting(store, title: "Synthetic battery meeting")
-        await store.scheduleAutomaticSpeakerLabeling(id: id)
-        let taskID = try #require(store.managedTasks.first { $0.kind == .diarization }?.id)
-        await startScheduling(store)
-        let waiting = try #require(store.managedTask(id: taskID))
-        #expect(waiting.state == .queued)
-        #expect(waiting.progress == "Waiting for power adapter")
-        #expect(!waiting.needsAttention)
-        power.update(isOnBattery: false)
-        #expect(try await waitForMainActorTestCondition { store.managedTask(id: taskID)?.state.isActive == false })
-        #expect(store.managedTask(id: taskID)?.state == .failed)
-    }
-
-    @Test func turningOnBatterySwitchReleasesWaitingTask() async throws {
+    @Test func automaticDiarizationIsSkippedOnBattery() async throws {
         let root = root()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = store(root: root, power: PowerSourceMonitor(isOnBattery: true), onBattery: false)
@@ -66,9 +48,37 @@ import Testing
         await store.scheduleAutomaticSpeakerLabeling(id: id)
         let taskID = try #require(store.managedTasks.first { $0.kind == .diarization }?.id)
         await startScheduling(store)
-        #expect(store.managedTask(id: taskID)?.state == .queued)
-        store.settings.autoDiarizeOnBattery = true
-        #expect(try await waitForMainActorTestCondition { store.managedTask(id: taskID)?.state.isActive == false })
+        await store.waitForManagedTask(taskID)
+        let skipped = try #require(store.managedTask(id: taskID))
+        #expect(skipped.state == .completed)
+        #expect(skipped.progress == MeetingStore.batterySkipMessage)
+        #expect(!skipped.needsAttention)
+    }
+
+    /// Skipped diarization releases the rest of the pipeline instead of holding it for power.
+    @Test func pipelineContinuesPastDiarizationSkippedOnBattery() async throws {
+        let root = root()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = store(root: root, power: PowerSourceMonitor(isOnBattery: true), onBattery: false)
+        store.isSchedulingManagedTasks = false
+        store.settings.autoTranscribe = false
+        store.settings.autoSummarize = false
+        store.settings.autoExtractTodos = true
+        let id = try await meeting(store, title: "Synthetic battery pipeline")
+        var meeting = try #require(store.meeting(id: id))
+        meeting.summary = "- [ ] Synthetic follow-up"
+        #expect(await store.updateMeeting(meeting))
+        let saved = try #require(await store.admitRecordingPipeline(id: id, transcribeAfter: false))
+        await store.finishRecordingPipelineAdmission(taskID: saved, meetingID: id, saved: true)
+        let settled = try await waitForMainActorTestCondition(timeout: .seconds(5)) {
+            store.managedTasks.contains { $0.kind == .todoExtraction && $0.state == .completed }
+        }
+        #expect(settled)
+        let diarization = try #require(store.managedTasks.first { $0.kind == .diarization && $0.pipelineID != nil })
+        #expect(diarization.state == .completed)
+        #expect(diarization.pipelineOutcome == .noData)
+        #expect(diarization.progress == MeetingStore.batterySkipMessage)
+        #expect(store.meeting(id: id)?.todos.map(\.title) == ["Synthetic follow-up"])
     }
 
     /// On Battery has no effect while On Power Adapter is off; the task is cancelled as when diarization is off.
@@ -84,26 +94,6 @@ import Testing
         #expect(try await waitForMainActorTestCondition { store.managedTask(id: taskID)?.state == .cancelled })
     }
 
-    /// A power change while a scheduling pass runs is coalesced into one more pass.
-    @Test func powerChangeDuringSchedulingPassStartsWaitingTask() async throws {
-        let root = root()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let power = PowerSourceMonitor(isOnBattery: true)
-        let store = store(root: root, power: power, onBattery: false)
-        let id = try await meeting(store, title: "Synthetic battery meeting")
-        await store.scheduleAutomaticSpeakerLabeling(id: id)
-        let taskID = try #require(store.managedTasks.first { $0.kind == .diarization }?.id)
-        await startScheduling(store)
-        #expect(store.managedTask(id: taskID)?.state == .queued)
-        // Stand in for a pass that already passed diarization.
-        store.isSchedulingManagedTasks = true
-        power.update(isOnBattery: false)
-        #expect(try await waitForMainActorTestCondition { store.managedTaskStartRequested })
-        #expect(store.managedTask(id: taskID)?.state == .queued)
-        store.finishManagedTaskSchedulingPass()
-        #expect(try await waitForMainActorTestCondition { store.managedTask(id: taskID)?.state.isActive == false })
-    }
-
     @Test func automaticDiarizationRunsOnBatteryWhenAllowed() async throws {
         let root = root()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -116,7 +106,7 @@ import Testing
         #expect(store.managedTask(id: taskID)?.state == .failed)
     }
 
-    @Test func manualDiarizationRunsOnBatteryBehindWaitingAutomaticTask() async throws {
+    @Test func manualDiarizationRunsOnBatteryWhileAutomaticIsSkipped() async throws {
         let root = root()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = store(root: root, power: PowerSourceMonitor(isOnBattery: true), onBattery: false)
@@ -128,12 +118,13 @@ import Testing
         #expect(store.managedTask(id: manualID)?.isAutomatic == false)
         await startScheduling(store)
         await store.waitForManagedTask(manualID)
+        await store.waitForManagedTask(automaticID)
         #expect(store.managedTask(id: manualID)?.state == .failed)
-        #expect(store.managedTask(id: automaticID)?.state == .queued)
-        #expect(store.managedTask(id: automaticID)?.progress == "Waiting for power adapter")
+        #expect(store.managedTask(id: automaticID)?.state == .completed)
+        #expect(store.managedTask(id: automaticID)?.progress == MeetingStore.batterySkipMessage)
     }
 
-    @Test func adapterOffDisablesThePipelineStepWhichNeverWaits() throws {
+    @Test func adapterOffDisablesThePipelineStepWhichIsNeverSkippedOnBattery() throws {
         var settings = AppSettings()
         let meeting = Meeting(title: "Synthetic pipeline")
         func diarization(_ settings: AppSettings) throws -> ManagedTaskRecord {
@@ -144,11 +135,14 @@ import Testing
         settings.autoDiarizeOnPowerAdapter = true
         settings.autoDiarizeOnBattery = false
         #expect(try diarization(settings).pipelineOutcome == nil)
-        #expect(MeetingStore.waitsForPowerAdapter(try diarization(settings), automaticDiarizationEnabled: true))
+        #expect(MeetingStore.skipsOnBattery(try diarization(settings)))
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = true
         let disabled = try diarization(settings)
         #expect(disabled.pipelineOutcome == .disabled)
-        #expect(!MeetingStore.waitsForPowerAdapter(disabled, automaticDiarizationEnabled: false))
+        #expect(!MeetingStore.skipsOnBattery(disabled))
+        var manual = ManagedTaskRecord(kind: .diarization, meetingID: meeting.id, meetingTitle: meeting.title)
+        manual.isAutomatic = false
+        #expect(!MeetingStore.skipsOnBattery(manual))
     }
 }

@@ -1,15 +1,27 @@
 import Foundation
 
+/// Names the transcription record at `providers/<providerKey>/transcriptions/<id>.json`.
 struct TranscriptSource: Codable, Equatable {
     var id: UUID
+    var providerKey: String
     var providerName: String
     var generatedAt: Date
 }
 
+/// Names the record at `providers/<providerKey>/speaker-labels/<resultID>.json`.
 struct SpeakerLabelSource: Codable, Equatable {
     var resultID: UUID
+    var providerKey: String
     var providerName: String
     var generatedAt: Date
+}
+
+extension TranscriptSource {
+    /// A transcript without a recorded provider, such as an import or an edit,
+    /// is attributed to this Mac, which saved it.
+    static func unattributed(id: UUID, generatedAt: Date) -> Self {
+        .init(id: id, providerKey: ProviderKey.thisMac, providerName: "Transcript", generatedAt: generatedAt)
+    }
 }
 
 struct TranscriptRevision: Codable, Identifiable, Equatable {
@@ -25,19 +37,15 @@ struct TranscriptRevisions: Codable {
     var version = 1
     var revisions: [TranscriptRevision] = []
     static func read(at directory: URL) throws -> Self {
-        let url = directory.appendingPathComponent("transcript-revisions.json")
-        guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
-        let result = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        guard let bytes = try PrivateTranscriptFile.read(.transcriptRevisions, at: directory) else { return Self() }
+        let result = try JSONDecoder().decode(Self.self, from: bytes)
         guard result.version == 1 else {
             throw MeetingError.message("The saved transcript revisions use an unsupported format.")
         }
         return result
     }
     static func preserving(_ meeting: Meeting, at directory: URL) throws -> Data? {
-        try PrivateTranscriptFile.validatePath(name: "transcript-revisions.json", at: directory)
-        let url = directory.appendingPathComponent("transcript-revisions.json")
-        let previous = FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
-        return try preserving(meeting, previous: previous)
+        try preserving(meeting, previous: PrivateTranscriptFile.read(.transcriptRevisions, at: directory))
     }
 
     static func preserving(_ meeting: Meeting, previous: Data?) throws -> Data? {
@@ -59,7 +67,7 @@ struct TranscriptRevisions: Codable {
 
     static func preserve(_ meeting: Meeting, at directory: URL) throws {
         guard let bytes = try preserving(meeting, at: directory) else { return }
-        try PrivateTranscriptFile.write(bytes, name: "transcript-revisions.json", at: directory)
+        try PrivateTranscriptFile.write(bytes, file: .transcriptRevisions, at: directory)
     }
     static func current(_ meeting: Meeting) -> TranscriptRevision {
         TranscriptRevision(
@@ -73,27 +81,7 @@ struct TranscriptRevisions: Codable {
         let current = current(meeting)
         var values = revisions.filter { $0.id != current.id }
         if !meeting.transcript.isEmpty { values.append(current) }
-        let originals = values.filter { !isLegacyLabeling($0) }
-        return values.map { revision in
-            guard isLegacyLabeling(revision) else { return revision }
-            let candidates = originals.filter { sameText($0.segments, revision.segments) }
-            let sources = Set(candidates.map { $0.source?.id ?? $0.id })
-            // Legacy files have no parent reference. Never guess between runs.
-            guard sources.count == 1, let parent = candidates.first else { return revision }
-            var resolved = revision
-            resolved.speakerLabelSource = .init(
-                resultID: revision.id, providerName: "Community-1", generatedAt: revision.savedAt)
-            resolved.savedAt = parent.savedAt
-            resolved.source =
-                parent.source
-                ?? .init(
-                    id: parent.id, providerName: "Transcript", generatedAt: parent.savedAt)
-            return resolved
-        }
-    }
-
-    static func isLegacyLabeling(_ revision: TranscriptRevision) -> Bool {
-        revision.speakerLabelSource == nil && revision.source?.providerName == "Community-1 Speaker Labeling"
+        return values
     }
 
     static func sameText(_ lhs: [TranscriptSegment], _ rhs: [TranscriptSegment]) -> Bool {
@@ -200,46 +188,6 @@ struct TranscriptRevisions: Codable {
 
 }
 
-enum PrivateTranscriptFile {
-    static func validatePath(name: String, at directory: URL) throws {
-        guard !name.isEmpty, name != ".", name != "..", URL(fileURLWithPath: name).lastPathComponent == name,
-            !name.contains("/"), !name.contains("\\")
-        else { throw MeetingError.message("The private transcript filename is invalid.") }
-        for url in [directory, directory.appendingPathComponent(name)] {
-            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) == nil else {
-                throw MeetingError.message("Private speaker files can’t use symbolic links.")
-            }
-        }
-    }
-
-    static func write(_ data: Data, name: String, at directory: URL, recordEvent: Bool = true) throws {
-        try validatePath(name: name, at: directory)
-        try FileManager.default.createDirectory(
-            at: directory, withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let target = directory.appendingPathComponent(name)
-        // The previous bytes only decide whether the data history needs an event.
-        let previous = recordEvent ? try? Data(contentsOf: target) : nil
-        let temporary = directory.appendingPathComponent(".transcript-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        guard
-            FileManager.default.createFile(
-                atPath: temporary.path, contents: data,
-                attributes: [.posixPermissions: 0o600])
-        else {
-            throw MeetingError.message("Couldn’t save the transcript revision.")
-        }
-        if FileManager.default.fileExists(atPath: target.path) {
-            _ = try FileManager.default.replaceItemAt(target, withItemAt: temporary, options: .usingNewMetadataOnly)
-        }
-        else {
-            try FileManager.default.moveItem(at: temporary, to: target)
-        }
-        if recordEvent { DataEventJournal.recordSavedFile(target, previous: previous, directory: directory) }
-    }
-}
-
 extension MeetingStore {
     func preserveTranscript(_ meeting: Meeting) -> Bool {
         guard libraryWritable else { return false }
@@ -319,8 +267,7 @@ extension MeetingStore {
         meeting.speakerLabelSource = revision.speakerLabelSource
         meeting.transcriptSource =
             revision.source
-            ?? TranscriptSource(
-                id: revision.id, providerName: "Transcript", generatedAt: revision.savedAt)
+            ?? TranscriptSource.unattributed(id: revision.id, generatedAt: revision.savedAt)
         // A deleted person must not be recreated by restoring a transcript.
         meeting.replaceSpeakers(
             revision.speakers.map { speaker in

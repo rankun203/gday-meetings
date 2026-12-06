@@ -2,9 +2,9 @@ import Foundation
 
 /// Small independently editable entity documents. The database never owns these records.
 enum FileEntityStorage {
-    static func load<T: Decodable & Identifiable>(_ type: T.Type, kind: String, directory: URL) throws -> [T]
+    static func load<T: Decodable & Identifiable>(_ type: T.Type, kind: DirectoryKind, directory: URL) throws -> [T]
     where T.ID == UUID {
-        let root = directory.appendingPathComponent(kind, isDirectory: true)
+        let root = LibraryPaths(directory).directory(kind)
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         var identities = Set<UUID>()
         return try FileManager.default.contentsOfDirectory(
@@ -27,9 +27,9 @@ enum FileEntityStorage {
     }
 
     static func save<T: Codable & Identifiable & Equatable>(
-        _ records: [T], previous: [T], kind: String, directory: URL
+        _ records: [T], previous: [T], kind: DirectoryKind, directory: URL
     ) throws where T.ID == UUID {
-        let root = directory.appendingPathComponent(kind, isDirectory: true)
+        let root = LibraryPaths(directory).directory(kind)
         try FileManager.default.createDirectory(
             at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let old = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
@@ -37,7 +37,7 @@ enum FileEntityStorage {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         for record in records where old[record.id] != record {
-            let url = root.appendingPathComponent(record.id.uuidString + ".json")
+            let url = LibraryPaths(directory).record(kind, id: record.id)
             if let baseline = old[record.id], FileManager.default.fileExists(atPath: url.path) {
                 let disk = try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
                 guard disk == baseline || disk == record else {
@@ -48,7 +48,7 @@ enum FileEntityStorage {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
         for record in previous where !ids.contains(record.id) {
-            let url = root.appendingPathComponent(record.id.uuidString + ".json")
+            let url = LibraryPaths(directory).record(kind, id: record.id)
             guard FileManager.default.fileExists(atPath: url.path) else { continue }
             let disk = try JSONDecoder().decode(T.self, from: Data(contentsOf: url))
             guard disk == record else {

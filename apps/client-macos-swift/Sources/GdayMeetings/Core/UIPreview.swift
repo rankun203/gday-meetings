@@ -165,7 +165,8 @@ enum UIPreview {
                     ])
                 }
                 conversation.transcriptSource = TranscriptSource(
-                    id: UUID(), providerName: "Preview Transcription", generatedAt: conversation.createdAt)
+                    id: UUID(), providerKey: "runpod", providerName: "Preview Transcription",
+                    generatedAt: conversation.createdAt)
                 await store.updateMeeting(conversation)
                 try seedSummaryHistory(store: store, meeting: conversation)
                 try seedVoiceExamples(store: store, meeting: conversation, firstPerson: person, secondPerson: matched)
@@ -225,13 +226,13 @@ enum UIPreview {
                 store.settings = syntheticProviderSettings(store.settings)
             }
             if UIPreviewPerformanceFixtures.flag("--synthetic-local-speakers", infoKey: "GdaySyntheticLocalSpeakers") {
-                let provider = ServiceProvider(kind: .speakerLabeling)
+                let provider = store.settings.newProvider(kind: .speakerLabeling)
                 store.settings.serviceProviders.append(provider)
                 store.settings.diarizationProviderID = provider.id
             }
             if ProcessInfo.processInfo.arguments.contains("--synthetic-multiple-transcription-providers") {
                 store.settings = syntheticProviderSettings(store.settings)
-                var second = ServiceProvider(kind: .runpod)
+                var second = store.settings.newProvider(kind: .runpod)
                 second.name = "Second Preview Provider"
                 second.endpoint = "https://second.example.invalid/v2/preview"
                 second.apiKey = "synthetic-preview-key"
@@ -382,7 +383,8 @@ enum UIPreview {
             generatedAt: meeting.createdAt.addingTimeInterval(-600), modelRevision: "synthetic-community1-revision",
             ranges: [], speakers: [])
         try PrivateTranscriptFile.write(
-            try JSONEncoder().encode(previousLabels), name: "speaker-labels-\(previousLabels.id).json",
+            try JSONEncoder().encode(previousLabels),
+            file: .speakerLabels(providerKey: ProviderKey.base(for: .speakerLabeling), resultID: previousLabels.id),
             at: store.directory(for: meeting.id))
     }
 

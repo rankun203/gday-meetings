@@ -1,7 +1,7 @@
 import Foundation
 
 extension UIPreview {
-    /// Reproduce old label-only snapshots without running a model or reading a library.
+    /// Reproduce a label-only snapshot without running a model or reading a library.
     @MainActor static func seedTranscriptLabelingHistory(
         store: MeetingStore, meeting: Meeting, live: LiveTranscriptDraft
     ) async throws {
@@ -16,11 +16,13 @@ extension UIPreview {
         var labeled = original
         let result = LocalDiarizationResult(
             modelRevision: "synthetic-labeling-v1", ranges: [], speakers: labeled.speakers)
-        labeled.transcriptSource = .init(
-            id: result.id, providerName: "Community-1 Speaker Labeling", generatedAt: result.generatedAt)
+        let providerKey = ProviderKey.base(for: .speakerLabeling)
+        labeled.speakerLabelSource = .init(
+            resultID: result.id, providerKey: providerKey, providerName: "Community-1",
+            generatedAt: result.generatedAt)
         try PrivateTranscriptFile.write(
-            JSONEncoder().encode(result), name: "speaker-labels-\(result.id).json", at: store.directory(for: meeting.id)
-        )
+            JSONEncoder().encode(result), file: .speakerLabels(providerKey: providerKey, resultID: result.id),
+            at: store.directory(for: meeting.id))
         _ = await store.updateMeeting(labeled)
     }
 }

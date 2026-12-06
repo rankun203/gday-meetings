@@ -5,6 +5,36 @@ status: active
 scope: manual-library-migration
 ---
 
+# Library storage v2
+
+Use `library_storage_v2.py` to move a library to the layout in [the library storage contract](../../../../docs/design/2026-12-06-library-storage-contract.md). It requires Python 3.10 or later and uses only the standard library. Quit every copy of Gday Meetings first and keep it closed until the command finishes.
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/library_storage_v2.py \
+  "$HOME/.local/share/com.gdaymeetings.macos"
+```
+
+The default is a dry run that prints counts for each kind of change, the unknown items that stay in place, and whether the keyword index will be removed. Apply with a new backup folder outside the library:
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/library_storage_v2.py \
+  "$HOME/.local/share/com.gdaymeetings.macos" \
+  --apply --backup "$HOME/.local/share/gday-meetings-backups/before-storage-v2"
+```
+
+Apply refuses to run while Gday Meetings is open or while `.document-transaction` holds an interrupted save. It makes a full APFS clone of the library and verifies every file with SHA-256 before moving anything. Then it:
+
+- Assigns each provider in `settings.json` a key from its kind, such as `openai`, `quick-search` or `speaker-diarization`. A second provider of the same kind gets `-2`.
+- Moves meeting records into `history/` and `providers/<provider-key>/`, and adds the provider key to `content.json`, the summary and transcript histories, summary records, and transcription records. Records from deleted providers get a key derived from the stored provider name. Every key records use without a provider in settings goes into `retiredProviderKeys`, so a new provider never takes it.
+- Moves `transcript.json` and live transcript files into `.archive/` only when `transcript.jsonl` reads the way the app reads it. A saved array without one is converted first. A meeting whose transcript would be lost, such as unsaved live data, is listed for review and apply refuses.
+- Converts earlier speaker labeling revisions that match exactly one transcript source into a source plus a speaker label result. Revisions that match none or several stay as they are and are counted.
+- Moves the index into `.index/`, local models into `models/`, and task timings into `history/`. Files from earlier formats move into `.archive/` with their relative paths.
+- Removes the keyword search tables from `.index/index.db` and compacts it. If the index can't be read, it moves to `.archive/.index/` and the app rebuilds it.
+
+Data event paths stay as recorded. Unknown files stay in place and are listed. Symlinks, existing destinations and files that changed since the dry run stop the command before any change. History and provider folders become 0700 and their files 0600. After moving, it checks every file's bytes and modes against the plan and that the result reads the way the app reads it. A repeated run reports that no migration is needed.
+
+Before changing anything, apply records the plan and the backup's inventory in `.archive/storage-v2-migration.json`. If a run stops partway, keep the app closed and run the same apply command again: it checks the backup against the recorded inventory, rechecks the library, and finishes the recorded steps, including each step of the keyword index removal. A run that stops before the record exists changed nothing; apply again with a new backup folder.
+
 # Saved transcript arrays to JSONL
 
 Use `transcript_jsonl.py` to convert the local `transcript.json` segment arrays used before the canonical JSONL change. This is an explicit maintenance command, not an automatic app migration. It requires Python 3.10 or later and uses only the standard library.

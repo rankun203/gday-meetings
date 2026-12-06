@@ -36,7 +36,7 @@ import Testing
         #expect(
             await store.mergePeople(ids: [first, second, kept], into: kept) == !failSave,
             Comment(rawValue: store.errorMessage ?? "No error"))
-        let diskPeople = try FileEntityStorage.load(Person.self, kind: "people", directory: root)
+        let diskPeople = try FileEntityStorage.load(Person.self, kind: .people, directory: root)
         #expect(Set(diskPeople.map(\.id)) == (failSave ? [first, second, kept, unrelated] : [kept, unrelated]))
         let meeting = try MeetingFolderStorage.read(id: newer, directory: root)
         #expect(Set(meeting.personIDs) == (failSave ? [first, second, kept, unrelated] : [kept, unrelated]))
@@ -188,7 +188,7 @@ import Testing
         #expect(store.people.count == 2)
         #expect(store.voiceLibrary.examples.first?.personID == sourceID)
         #expect(try MeetingFolderStorage.read(id: newer, directory: root).personIDs == [sourceID])
-        #expect(try FileEntityStorage.load(Person.self, kind: "people", directory: root).count == 2)
+        #expect(try FileEntityStorage.load(Person.self, kind: .people, directory: root).count == 2)
         #expect(try String(contentsOf: brokenURL, encoding: .utf8) == "broken")
     }
 

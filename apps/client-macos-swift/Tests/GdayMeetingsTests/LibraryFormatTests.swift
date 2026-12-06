@@ -13,19 +13,19 @@ import Testing
         let root = try directory()
         defer { try? FileManager.default.removeItem(at: root) }
         let record = Entity()
-        try FileEntityStorage.save([record], previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save([record], previous: [], kind: .people, directory: root)
         let folder = root.appendingPathComponent("people")
         let original = folder.appendingPathComponent(record.id.uuidString + ".json")
         let copy = folder.appendingPathComponent(UUID().uuidString + ".json")
         let bytes = try Data(contentsOf: original)
         try bytes.write(to: copy)
         #expect(throws: (any Error).self) {
-            try FileEntityStorage.load(Entity.self, kind: "people", directory: root)
+            try FileEntityStorage.load(Entity.self, kind: .people, directory: root)
         }
         #expect(try Data(contentsOf: original) == bytes)
         #expect(try Data(contentsOf: copy) == bytes)
         try FileManager.default.removeItem(at: copy)
-        #expect(try FileEntityStorage.load(Entity.self, kind: "people", directory: root) == [record])
+        #expect(try FileEntityStorage.load(Entity.self, kind: .people, directory: root) == [record])
     }
 
     private func directory() throws -> URL {

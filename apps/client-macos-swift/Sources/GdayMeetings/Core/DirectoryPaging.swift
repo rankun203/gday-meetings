@@ -31,8 +31,8 @@ extension MeetingStore {
         let tagIDs = Set(tags.filter { oldTags[$0.id] != $0 }.map(\.id))
             .union(Set(oldTags.keys).subtracting(tags.map(\.id)))
         let paths =
-            peopleIDs.map { dataDirectory.appendingPathComponent("people/\($0.uuidString).json") }
-            + tagIDs.map { dataDirectory.appendingPathComponent("tags/\($0.uuidString).json") }
+            peopleIDs.map { LibraryPaths(dataDirectory).person($0) }
+            + tagIDs.map { LibraryPaths(dataDirectory).tag($0) }
         // Meeting-only changes still refresh indexed associated counts for visible pages.
         refreshDirectoryIndex(paths: paths)
     }

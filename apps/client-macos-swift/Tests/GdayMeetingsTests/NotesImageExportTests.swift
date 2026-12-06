@@ -105,7 +105,7 @@ import Testing
             Set(event.dataFlow.bodies) == ["meeting.md", "meeting-assets/original.png", "meeting-assets/display.png"])
         #expect(event.dataFlow.responseBytes == (try Data(contentsOf: output).count) + png.count * 2)
         #expect(
-            !FileManager.default.fileExists(atPath: outputFolder.appendingPathComponent(DataEventJournal.filename).path)
+            !FileManager.default.fileExists(atPath: MeetingPaths(outputFolder).url(.dataEvents).path)
         )
         let blocked = outputFolder.appendingPathComponent("blocked.md")
         try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: false)

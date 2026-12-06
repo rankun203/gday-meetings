@@ -504,6 +504,7 @@ extension MeetingStore {
             throw ServiceError(
                 "Choose the Speaker Diarization provider in Settings before diarizing a saved transcript.")
         }
+        let providerKey = provider.key
         let files = audioURLs(for: meeting)
         guard !files.isEmpty else { throw ServiceError("This meeting has no local audio to label.") }
         guard files.count == meeting.audioFiles.count else {
@@ -578,8 +579,8 @@ extension MeetingStore {
         // the meeting and those files are unchanged, and otherwise prepares again.
         let prepared = try? await Task.detached(priority: .utility) {
             try SpeakerLabelCompletion(
-                result: result, meeting: current, folder: folder, files: files, revisions: sourceRevisions,
-                fileCount: fileCount)
+                result: result, meeting: current, providerKey: providerKey, folder: folder, files: files,
+                revisions: sourceRevisions, fileCount: fileCount)
         }.value
         try Task.checkCancellation()
         // The queue refuses the completion if this task is cancelled before its
@@ -597,12 +598,13 @@ extension MeetingStore {
                 let completion =
                     try prepared.flatMap { meetings[index] == current && $0.isCurrent(folder: folder) ? $0 : nil }
                     ?? SpeakerLabelCompletion(
-                        result: result, meeting: meetings[index], folder: folder, files: files,
-                        revisions: sourceRevisions, fileCount: fileCount)
+                        result: result, meeting: meetings[index], providerKey: providerKey, folder: folder,
+                        files: files, revisions: sourceRevisions, fileCount: fileCount)
                 let artifacts = completion.artifacts
                 var updated = completion.updated
                 updated.speakerLabelSource = .init(
-                    resultID: result.id, providerName: provider.name, generatedAt: result.generatedAt)
+                    resultID: result.id, providerKey: providerKey, providerName: provider.name,
+                    generatedAt: result.generatedAt)
                 // New examples are written by the canonical save below, off the
                 // main actor and in the same transaction as the meeting.
                 guard
@@ -659,32 +661,29 @@ struct SpeakerLabelCompletion: Sendable {
     var dependencies: [String: String?] = [:]
 
     func isCurrent(folder: URL) -> Bool {
-        dependencies.allSatisfy { name, revision in
-            VoiceLibraryStore.revision(url: folder.appendingPathComponent(name)) == revision
+        dependencies.allSatisfy { path, revision in
+            VoiceLibraryStore.revision(url: folder.appendingPathComponent(path)) == revision
         }
     }
 
     init(
-        result: LocalDiarizationResult, meeting: Meeting, folder: URL, files: [URL], revisions: [URL: String],
-        fileCount: Int
+        result: LocalDiarizationResult, meeting: Meeting, providerKey: String, folder: URL, files: [URL],
+        revisions: [URL: String], fileCount: Int
     ) throws {
         var dependencies: [String: String?] = [:]
-        func depend(_ name: String) {
-            dependencies[name] = VoiceLibraryStore.revision(url: folder.appendingPathComponent(name))
+        func depend(_ file: MeetingFile) {
+            dependencies[file.relativePath] = VoiceLibraryStore.revision(url: MeetingPaths(folder).url(file))
         }
         var input = meeting
-        depend("transcript-revisions.json")
-        let savedRevisions = try TranscriptRevisions.read(at: folder).revisions
-        let normalized = TranscriptRevisions.snapshots(savedRevisions, current: input)
-            .first(where: { $0.id == TranscriptRevisions.current(input).id })
-        input.transcriptSource =
-            normalized?.source
-            ?? input.transcriptSource
-            ?? .init(id: input.id, providerName: "Transcript", generatedAt: input.createdAt)
+        depend(.transcriptRevisions)
+        input.transcriptSource = input.transcriptSource ?? .unattributed(id: input.id, generatedAt: input.createdAt)
+        let source = input.transcriptSource!
         let audio = AudioAnalysisArtifacts.audio(files: files, revisions: revisions)
-        depend("transcription-source-\(input.transcriptSource!.id).json")
-        depend("speaker-labels-\(result.id).json")
-        depend("diarization-projection-\(result.id).json")
+        let labels = MeetingFile.speakerLabels(providerKey: providerKey, resultID: result.id)
+        let projection = MeetingFile.diarizationProjection(providerKey: providerKey, resultID: result.id)
+        depend(.transcription(providerKey: source.providerKey, sourceID: source.id))
+        depend(labels)
+        depend(projection)
         var artifacts: [CanonicalMeetingArtifact] = []
         if let source = try AudioAnalysisArtifacts.source(meeting: input, audio: audio, directory: folder) {
             artifacts.append(source)
@@ -693,12 +692,11 @@ struct SpeakerLabelCompletion: Sendable {
             artifacts.append(history)
         }
         artifacts.append(
-            try AudioAnalysisArtifacts.immutable(
-                result, name: "speaker-labels-\(result.id).json", meetingID: meeting.id, directory: folder))
+            try AudioAnalysisArtifacts.immutable(result, file: labels, meetingID: meeting.id, directory: folder))
         artifacts.append(
             try AudioAnalysisArtifacts.immutable(
-                DiarizationProjectionArtifact(sourceID: input.transcriptSource!.id, resultID: result.id, audio: audio),
-                name: "diarization-projection-\(result.id).json", meetingID: meeting.id, directory: folder))
+                DiarizationProjectionArtifact(sourceID: source.id, resultID: result.id, audio: audio),
+                file: projection, meetingID: meeting.id, directory: folder))
         self.artifacts = artifacts
         self.dependencies = dependencies
         updated = LocalDiarizationAssignment.applying(result, to: input, fileCount: fileCount)

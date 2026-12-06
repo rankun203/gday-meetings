@@ -8,7 +8,7 @@ import Testing
 @MainActor struct LibraryIndexConsistencyTests {
     private func sql(_ sql: String, root: URL, countUpdates: Bool = false) throws -> Int {
         var database: OpaquePointer?
-        guard sqlite3_open(root.appendingPathComponent("index.db").path, &database) == SQLITE_OK else {
+        guard sqlite3_open(LibraryPaths(root).index.database.path, &database) == SQLITE_OK else {
             throw MeetingError.message("Couldn’t open the test index.")
         }
         defer { sqlite3_close(database) }
@@ -171,7 +171,7 @@ import Testing
         try JSONEncoder().encode(MeetingListEntry(added)).write(to: incoming.appendingPathComponent("metadata.json"))
         // Start from a completed index and event cursor, without requesting an initial scan.
         try JSONEncoder().encode(FSEventsGetCurrentEventId()).write(
-            to: root.appendingPathComponent(".index-events.json"))
+            to: LibraryPaths(root).index.events)
         let result = ReconciliationResult()
         let coordinator = LibraryMonitorCoordinator(
             root: root, report: { _, _, _, _, _ in }, changed: { result.append($0) })
@@ -206,7 +206,7 @@ import Testing
         let index = try LibraryIndex(directory: root)
         try index.rebuild()
         try JSONEncoder().encode(FSEventsGetCurrentEventId()).write(
-            to: root.appendingPathComponent(".index-events.json"))
+            to: LibraryPaths(root).index.events)
         let result = ReconciliationResult()
         let coordinator = LibraryMonitorCoordinator(
             root: root, report: { _, _, _, _, error in result.report(error) },
@@ -245,7 +245,7 @@ import Testing
         let index = try LibraryIndex(directory: root)
         try index.rebuild()
         try JSONEncoder().encode(FSEventsGetCurrentEventId()).write(
-            to: root.appendingPathComponent(".index-events.json"))
+            to: LibraryPaths(root).index.events)
         let callbacks = ReconciliationResult()
         let coordinator = LibraryMonitorCoordinator(
             root: root, report: { _, _, _, _, error in callbacks.report(error) },

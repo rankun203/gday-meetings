@@ -157,7 +157,8 @@ import Testing
         let id = await store.createMeeting(title: "Private task")
         var meeting = try #require(store.meetings.first)
         meeting.transcriptionAttempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://example.com", kind: .gdayWebsite, title: "Private")
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://example.com", kind: .gdayWebsite,
+            title: "Private")
         await store.updateMeeting(meeting)
         let file = root.appendingPathComponent("export.json")
         try await store.exportMeeting(id: id, to: file)

@@ -13,7 +13,7 @@ struct CanonicalAudioReplacement: Sendable {
     func validate(directory: URL) throws {
         let folder = MeetingFolderStorage.folder(id: meetingID, directory: directory)
         try MeetingFolderLocation.validate(folder, directory: directory)
-        for name in [original, replacement] { try PrivateTranscriptFile.validatePath(name: name, at: folder) }
+        for name in [original, replacement] { try PrivateTranscriptFile.validateName(name, at: folder) }
         guard VoiceLibraryStore.revision(url: folder.appendingPathComponent(original)) == originalRevision,
             VoiceLibraryStore.revision(url: staged) == stagedRevision
         else { throw ServiceError("The audio changed during conversion. Try transcribing again.") }
@@ -43,7 +43,7 @@ extension MeetingStore {
         else { throw ServiceError("Some meeting audio is missing. Restore it before transcribing.") }
         let folder = directory(for: id)
         try MeetingFolderLocation.validate(folder, directory: root)
-        for file in files { try PrivateTranscriptFile.validatePath(name: file.lastPathComponent, at: folder) }
+        for file in files { try PrivateTranscriptFile.validateName(file.lastPathComponent, at: folder) }
         let revisions = try LocalDiarizationInputPolicy.revisions(for: files)
         var replacements: [CanonicalAudioReplacement] = []
         defer { for replacement in replacements { try? FileManager.default.removeItem(at: replacement.staged) } }

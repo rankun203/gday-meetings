@@ -24,7 +24,7 @@ extension IndexDatabase.Connection {
         }
         let content = template.replacingOccurrences(of: "{{MODULES}}", with: moduleLines.joined(separator: "\n"))
             .replacingOccurrences(of: "{{SCHEMA}}", with: declarations.joined(separator: "\n"))
-        let destination = url.deletingLastPathComponent().appendingPathComponent("index.db.md")
+        let destination = IndexPaths(url.deletingLastPathComponent()).guide
         if FileManager.default.fileExists(atPath: destination.path) {
             let values = try destination.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             guard values.isRegularFile == true, values.isSymbolicLink != true else { return }

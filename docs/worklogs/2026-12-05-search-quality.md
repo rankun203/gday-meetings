@@ -40,19 +40,28 @@ The text index (`search_passages`, FTS5) already supports BM25 ranking, but uses
   - Fast: "Found 100 matches in 0.412 seconds."
   - Smart: "Found 36 matches in 3 turns and 8 searches, in 4.120 seconds." (wording to be checked against `docs/writing.md`)
 
+## Decision: Fast search drops keyword matching (2026-12-06)
+
+The passage-length experiment (`experiments/passage-length/RESULTS.md`) measured the shipped hybrid search with the app's own tokenizer. Equal-weight RRF lowered meeting MRR@10 from 0.776 (dense only) to 0.663; lower lexical weights, summary-only lexical retrieval and identifier-gated fusion never beat dense only. A dense-first tie-break gained +0.012, almost entirely on Chinese queries. Name and identifier queries remain unmeasured.
+
+User decision: "we should probably just drop the keyword search, if user wants to use keyword based, they will have to use smart search." Fast search returns to dense retrieval with the speaker bonus. The keyword index, tokenizer, backfill and fusion code are removed, and the keyword table is dropped from existing indexes during the storage migration. Exact-text needs go through Smart search, which can call the existing Library Text Search provider. The sections below describe the hybrid implementation as shipped in `71d28a8`–`e11ae9c`; it is superseded.
+
+Also agreed: split notes and summaries into heading sections for embedding, keeping the 512-token split as a fallback.
+
 ## Implemented solution
 
 ### Latency (`a7dbd59`)
 
 Ranking reads only the index; displayed rows are checked and orphaned rows removed. See `2026-12-06-search-latency.md`.
 
-### Fast search: hybrid BM25 and embedding retrieval
+### Fast search: keyword matching removed (2026-12-06)
 
-- **Keyword index.** A separate FTS5 module (`provider_semantic_terms`) has one row per semantic window, keyed by the window's vector key. Its version is the tokenizer version, so a tokenizer change refills only this table and never forces re-embedding. Term rows are written in the same transactions as window saves, removals and resets. Existing indexes fill in through a resumable background backfill (`SemanticTermBackfill`) on its own actor and connection.
-- **Tokenizer** (`SearchTermTokenizer`). NFKC with case, diacritic and width folding; `NLTokenizer` words, with a Chinese-hinted tokenizer for Han runs; overlapping two-character Han pairs plus single-character Han words. Identifiers keep their identity as protected terms (`C++`, `C#`, `.NET`, version numbers, whole email addresses; `+ # . @ - _` are encoded as private-use characters so encoded forms cannot collide with words): passages index the split words and the protected form, and queries use only the protected form.
-- **Lookup.** BM25 top 200 runs on a separate read connection, concurrently with query embedding, with tag exclusions in SQL. A progress handler stops it when the search is cancelled. Terms present in more than half of the model space's windows (and over 1,000) are dropped, except that a query is never left empty; this is a relevance policy for the benchmark to validate.
-- **Fusion.** Reciprocal rank fusion, k = 60, equal weights, of the dense ranking (cosine plus speaker bonus) and BM25 at window level; ties keep the dense order. After orphan removal the BM25 lookup reruns. The trace records dense rank, lexical rank and fused score; `search_started` records `fusion=rrf-k60-equal-v1`.
-- **Coordinator.** A single provider's order is kept as returned, including its tie-breaks. Several providers merge by rank, because RRF and cosine scores are on different scales.
+The hybrid shipped in `71d28a8`–`e11ae9c` (an FTS5 term table per semantic window, `SearchTermTokenizer`, a background backfill, and RRF k = 60 with the dense ranking) is removed; see the decision above.
+
+- **Index.** `SemanticTermIndex.swift` and `SearchTermTokenizer.swift` are deleted. `SemanticSearchIndex` no longer registers the term module or writes term rows with window saves, removals and resets. The storage migration drops the old table; no app code reads it.
+- **Ranking.** `SemanticSearchIndex+Search.swift` ranks by cosine plus the speaker bonus, hydrates only displayed rows, and removes orphaned meetings, then searches again to fill the page. Candidate vectors still use one reused prepared statement.
+- **Provider and logs.** `SemanticSearchProvider` embeds the query and searches; it no longer starts a backfill or runs a concurrent BM25 lookup. `search_started` records the dense configuration only. `ProviderSearchResult.fusedScore` and the lexical trace fields are removed; older log lines still decode because unknown keys are ignored.
+- **Coordinator.** A single provider's order is kept as returned. Several providers still merge by rank, because cosine scores from different embedding models are on different scales. The agent search tool reports each passage's total score (cosine plus bonus).
 
 ### Pipeline and people
 
@@ -89,7 +98,7 @@ Change one factor at a time and measure each against the benchmark:
 
 1. **People (done):** search all people with the same exact name, and remove confident multi-word name spans from the content query.
 2. **Speaker constraint (open):** use a confident person match as a filter, or as a calibrated rank boost, instead of +0.1 on cosine.
-3. **Fusion (done, weights unvalidated):** reciprocal rank fusion of BM25 and embedding rankings, with a CJK-aware tokenizer.
+3. **Fusion (removed):** reciprocal rank fusion of BM25 and embedding rankings scored below dense only; see the decision above.
 4. **Index units:** cap the title's influence, and split notes and summaries into passages before embedding them.
 5. **Model:** compare Granite 311M and Qwen3 0.6B with the current Granite 97M, including latency and memory.
 6. **Cutoff:** stop at a score or rank threshold instead of always showing 100 results.
@@ -103,15 +112,12 @@ Request order: send the LLM request on Enter, with the query, up to about 300 Pe
 ## Reasoning
 
 - The benchmark comes first because the October run showed that model rankings change with transcript quality and query type. A fix that helps person + topic queries could hurt topic-only ones.
-- BM25 fusion reuses the existing FTS5 index. Reciprocal rank fusion needs no score calibration between lexical and embedding scores.
+- BM25 fusion was tried because reciprocal rank fusion needs no score calibration between lexical and embedding scores. It lowered MRR@10 on the passage-length benchmark, so it was removed.
 - Smart mode builds on Fast mode, so the gains from fixing Fast also apply inside Smart.
 
 ## Technical debt
 
-- **Fusion weights and common-term pruning are unvalidated.** Equal RRF weights and the pruning rule were chosen without the benchmark. Consequence: a title or exact-word match can outrank a speaker-boosted passage. Remediation: tune both on the benchmark (plan step 1).
-- **Pruning reads FTS5's internal `_docsize` table.** Consequence: an SQLite change to FTS5 internals would break the common-term count. Remediation: maintain document frequencies in an owned table if this becomes a problem.
-- **FTS5 stores a copy of the term text** (+33 MB, +15.6% on a synthetic 48,400-window index). A contentless table needs SQLite 3.43 or later for deletes.
-- **Identifier forms.** "v2.26.4" yields a different protected term from "2.26.4", so those don't match each other.
+- The hybrid's debt (unvalidated fusion weights, reliance on FTS5 internals, duplicated term storage, identifier forms) ended with its removal.
 - **Prewarm loads the model during recordings**, as typing already did. Memory during recording is unmeasured.
 - **The header still shows "Searching…" after a preparation failure** (pre-existing).
 

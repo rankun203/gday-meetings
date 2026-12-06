@@ -155,8 +155,10 @@ struct LiveTranscriptTests {
         var meeting = Meeting()
         meeting.transcript = [.init(text: "Original")]
         try await store.insertImportedMeeting(meeting)
-        try Data("broken".utf8).write(
-            to: store.directory(for: meeting.id).appendingPathComponent("transcript-revisions.json"))
+        let revisions = MeetingPaths(store.directory(for: meeting.id)).url(.transcriptRevisions)
+        try FileManager.default.createDirectory(
+            at: revisions.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("broken".utf8).write(to: revisions)
         await store.restoreTranscript(
             .init(title: "Other", segments: [.init(text: "Replacement")], speakers: []), meetingID: meeting.id)
         #expect(store.meetings.first?.transcript.first?.text == "Original")

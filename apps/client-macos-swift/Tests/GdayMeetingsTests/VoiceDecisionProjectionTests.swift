@@ -348,7 +348,8 @@ struct VoiceDecisionProjectionTests {
         example.speakerID = UUID()
         example.origin = .discovery
         example.detectedSpeakerConfiguration = .community
-        meeting.speakerLabelSource = .init(resultID: UUID(), providerName: "Synthetic", generatedAt: Date())
+        meeting.speakerLabelSource = .init(
+            resultID: UUID(), providerKey: "speaker-diarization", providerName: "Synthetic", generatedAt: Date())
         example.detectedSpeakerResultID = meeting.speakerLabelSource?.resultID
         example.detectedSpeakerSpans = [.init(start: 0, end: 2), .init(start: 10, end: 12)]
         meeting.transcript.append(.init(start: 10, end: 12, text: "Later passage", speakerID: meeting.speakers[0].id))
@@ -540,7 +541,8 @@ struct VoiceDecisionProjectionTests {
         example.detectedSpeakerSpans = [.init(start: 0, end: 2)]
         example.transcriptAssociation = .init(personID: person, score: 0.9, margin: 0.3, policy: .default)
         meeting.speakerLabelSource = .init(
-            resultID: example.detectedSpeakerResultID!, providerName: "Synthetic", generatedAt: Date())
+            resultID: example.detectedSpeakerResultID!, providerKey: "speaker-diarization", providerName: "Synthetic",
+            generatedAt: Date())
         #expect(
             VoiceDecisionProjection.apply(to: meeting, evidence: [example], decisions: [], deletedPeople: []).speakers[
                 0
@@ -612,7 +614,8 @@ struct VoiceDecisionProjectionTests {
         var (meeting, example) = try fixture(directory: directory)
         let person = try #require(example.personID)
         meeting.transcript.append(.init(start: 10, end: 12, text: "Later passage", speakerID: meeting.speakers[0].id))
-        meeting.speakerLabelSource = .init(resultID: UUID(), providerName: "Synthetic", generatedAt: Date())
+        meeting.speakerLabelSource = .init(
+            resultID: UUID(), providerKey: "speaker-diarization", providerName: "Synthetic", generatedAt: Date())
         var discoverySpeaker = MeetingSpeaker(label: "voice_a", track: "track0", providerName: "Synthetic")
         discoverySpeaker.voiceSampleRange = example.range
         discoverySpeaker.voiceSampleRevision = example.audioRevision
@@ -627,8 +630,11 @@ struct VoiceDecisionProjectionTests {
             audioRevisions: ["system.wav": example.audioRevision!])
         let folder = try MeetingFolderLocation.resolve(id: meeting.id, directory: directory)
         let cache = VoiceDiscoveryCache()
-        try await cache.save(analysis, input: input, configuration: .community, directory: folder)
-        let cached = try #require(try await cache.read(input: input, configuration: .community, directory: folder))
+        try await cache.save(
+            analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
+        let cached = try #require(
+            try await cache.read(
+                input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder))
         #expect(cached.id != meeting.speakerLabelSource?.resultID)
         example.personID = nil
         example.review = .suggested
@@ -737,7 +743,8 @@ struct VoiceDecisionProjectionTests {
         let library = VoiceLibraryStore(loading: .immediate, directory: directory)
         var (meeting, example) = try fixture(directory: directory)
         let person = try #require(example.personID)
-        meeting.speakerLabelSource = .init(resultID: UUID(), providerName: "Synthetic", generatedAt: Date())
+        meeting.speakerLabelSource = .init(
+            resultID: UUID(), providerKey: "speaker-diarization", providerName: "Synthetic", generatedAt: Date())
         example.origin = .savedSpeaker
         example.detectedSpeakerResultID = meeting.speakerLabelSource?.resultID
         example.personID = nil
@@ -754,7 +761,8 @@ struct VoiceDecisionProjectionTests {
             ], speakers: [replacement])
         var rescanned = LocalDiarizationAssignment.applying(analysis, to: first, fileCount: 1)
         rescanned.speakerLabelSource = .init(
-            resultID: analysis.id, providerName: "Synthetic", generatedAt: analysis.generatedAt)
+            resultID: analysis.id, providerKey: "speaker-diarization", providerName: "Synthetic",
+            generatedAt: analysis.generatedAt)
         let folder = try MeetingFolderLocation.resolve(id: meeting.id, directory: directory)
         #expect(library.ingest(meeting: rescanned, directory: folder))
         #expect(rescanned.transcript[0].speakerID == replacement.id)

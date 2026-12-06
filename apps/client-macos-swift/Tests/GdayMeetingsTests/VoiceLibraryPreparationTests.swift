@@ -841,7 +841,9 @@ struct VoiceLibraryPreparationTests {
         await gate.open()
         await preparation.shutdown()
         #expect(library.examples.isEmpty)
-        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("voice-analysis").path))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: folder.appendingPathComponent("providers/speaker-diarization/voice-analysis").path))
         #expect(library.jobs.first?.state == .paused)
     }
 
@@ -876,15 +878,17 @@ struct VoiceLibraryPreparationTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let outside = try self.directory()
         defer { try? FileManager.default.removeItem(at: outside) }
+        let provider = directory.appendingPathComponent("providers/speaker-diarization")
+        try FileManager.default.createDirectory(at: provider, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(
-            at: directory.appendingPathComponent("voice-analysis"), withDestinationURL: outside)
+            at: provider.appendingPathComponent("voice-analysis"), withDestinationURL: outside)
         let input = VoiceDiscoveryInput(
             meetingID: UUID(), audioFiles: ["system.wav"], audioRevisions: ["system.wav": "synthetic"])
         let cache = VoiceDiscoveryCache()
         await #expect(throws: (any Error).self) {
             try await cache.save(
                 .init(modelRevision: "synthetic", ranges: [], speakers: []), input: input,
-                configuration: .community, directory: directory)
+                configuration: .community, providerKey: "speaker-diarization", directory: directory)
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: outside.path).isEmpty)
     }
@@ -941,7 +945,8 @@ struct VoiceLibraryPreparationTests {
         var resumed = try #require(library.jobs.first)
         resumed.state = .running
         #expect(library.setJobs([resumed]))
-        try FileManager.default.removeItem(at: folder.appendingPathComponent("voice-analysis"))
+        try FileManager.default.removeItem(
+            at: folder.appendingPathComponent("providers/speaker-diarization/voice-analysis"))
         await preparation.run(jobID: task.id, directory: { _ in folder })
         #expect(await discovery.calls == 1)
         resumed = try #require(library.jobs.first)
@@ -995,8 +1000,10 @@ struct VoiceLibraryPreparationTests {
         let cache = VoiceDiscoveryCache()
         try await cache.save(
             .init(modelRevision: "synthetic", ranges: [], speakers: [speaker]), input: input,
-            configuration: .community, directory: directory)
-        let cached = try #require(try await cache.read(input: input, configuration: .community, directory: directory))
+            configuration: .community, providerKey: "speaker-diarization", directory: directory)
+        let cached = try #require(
+            try await cache.read(
+                input: input, configuration: .community, providerKey: "speaker-diarization", directory: directory))
         #expect(cached.speakers.count == 1)
         #expect(cached.speakers.first?.voiceEmbedding == nil)
         #expect(cached.speakers.first?.personID == nil)

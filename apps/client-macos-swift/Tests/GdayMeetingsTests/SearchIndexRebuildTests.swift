@@ -69,8 +69,10 @@ private final class WrittenStates: @unchecked Sendable {
         #expect(reloaded.rebuildRequest?.state == .cancelled)
         #expect(reloaded.rebuildRequest?.meetings == running.meetings)
 
-        let missing = root.appendingPathComponent("missing", isDirectory: true)
-        let unwritable = LocalSearchController(directory: missing, indexDirectory: root)
+        // The rebuild request lives in the index folder; a file in its place makes it unwritable.
+        let blocked = root.appendingPathComponent("blocked-index")
+        try Data().write(to: blocked)
+        let unwritable = LocalSearchController(directory: root, indexDirectory: blocked)
         await #expect(throws: (any Error).self) { try await unwritable.saveRebuild(running) }
         #expect(unwritable.rebuildRequest == nil)
     }
@@ -106,8 +108,10 @@ private final class WrittenStates: @unchecked Sendable {
         #expect(controller.rebuildCreation == nil)
         controller.rebuildWriter.setBeforeWrite(nil)
 
-        let missing = root.appendingPathComponent("missing", isDirectory: true)
-        let unwritable = LocalSearchController(directory: missing, indexDirectory: root)
+        // The rebuild request lives in the index folder; a file in its place makes it unwritable.
+        let blocked = root.appendingPathComponent("blocked-index")
+        try Data().write(to: blocked)
+        let unwritable = LocalSearchController(directory: root, indexDirectory: blocked)
         unwritable.beginRebuild()
         await #expect(throws: (any Error).self) { try await unwritable.awaitRebuildCreation() }
         #expect(unwritable.rebuildRequest == nil)

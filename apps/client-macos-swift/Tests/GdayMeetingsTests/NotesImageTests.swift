@@ -275,7 +275,7 @@ extension NotesImageTests {
         let first = try NotesImageStore.resized(original, width: 50, directory: source)
         let copied = try NotesImageClipboard.copyAssets(in: first.markdown, from: source, to: target)
         #expect(
-            !FileManager.default.fileExists(atPath: target.appendingPathComponent("notes-image-previews.json").path))
+            !FileManager.default.fileExists(atPath: MeetingPaths(target).url(.notesImagePreviews).path))
         let imported = try #require(NotesImageReference.parse(in: copied).first)
         let resized = try NotesImageStore.resized(imported, width: 100, directory: target)
         #expect(imported.displayPath == resized.displayPath)
@@ -292,7 +292,7 @@ extension NotesImageTests {
         let first = try NotesImageStore.resized(original, width: 50, directory: root)
         let preview = try NotesAssets.safeURL(relativePath: first.displayPath, directory: root)
         let bytes = try Data(contentsOf: preview)
-        let index = root.appendingPathComponent("notes-image-previews.json")
+        let index = MeetingPaths(root).url(.notesImagePreviews)
         let savedIndex = try Data(contentsOf: index)
         try FileManager.default.removeItem(at: index)
         try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
@@ -336,7 +336,7 @@ extension NotesImageTests {
             ]
         ]
         try JSONSerialization.data(withJSONObject: index).write(
-            to: root.appendingPathComponent("notes-image-previews.json"))
+            to: MeetingPaths(root).url(.notesImagePreviews))
         #expect(throws: (any Error).self) { try NotesImageStore.resized(references[0], width: 80, directory: root) }
         #expect(try Data(contentsOf: surviving) == before)
         #expect(!NotesImageStore.isManagedPreview("assets/gday-preview-not-a-uuid.png"))

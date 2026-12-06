@@ -2,7 +2,7 @@ import Foundation
 
 /// The editable transcript and the streaming recording share one segment file.
 enum TranscriptStorage {
-    static let filename = "transcript.jsonl"
+    static let filename = MeetingFile.transcript.relativePath
     private static let lock = NSRecursiveLock()
 
     static func coordinated<T>(at directory: URL, _ operation: () throws -> T) throws -> T {
@@ -14,25 +14,10 @@ enum TranscriptStorage {
 
     static func read(at directory: URL) throws -> [TranscriptSegment] {
         try coordinated(at: directory) {
-            let url = directory.appendingPathComponent(filename)
+            let url = MeetingPaths(directory).transcript
             guard FileManager.default.fileExists(atPath: url.path) else {
-                guard
-                    !FileManager.default.fileExists(
-                        atPath: directory.appendingPathComponent(LiveTranscriptProjection.checkpointName).path)
-                else {
+                guard !FileManager.default.fileExists(atPath: MeetingPaths(directory).transcriptCheckpoint.path) else {
                     throw MeetingError.message("The saved transcript is missing. Its checkpoint was kept.")
-                }
-                let legacy = [
-                    "transcript.json", "live-transcript.json", "live-transcript-segments-checkpoint.json",
-                    "live-transcript-segments.jsonl", "live-transcript-events.csv",
-                ]
-                guard
-                    !legacy.contains(where: {
-                        FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
-                    })
-                else {
-                    throw MeetingError.message(
-                        "This transcript needs migration to transcript.jsonl before it can be opened.")
                 }
                 return []
             }
@@ -95,7 +80,7 @@ enum TranscriptStorage {
             do {
                 try transaction.remember(directory.appendingPathComponent(filename))
                 try transaction.remember(directory.appendingPathComponent(LiveTranscriptProjection.checkpointName))
-                try PrivateTranscriptFile.write(try encoded(rows), name: filename, at: directory)
+                try PrivateTranscriptFile.write(try encoded(rows), path: filename, at: directory)
                 // Replacements and edits own the complete document. A recording's
                 // old checkpoint must never resurrect deleted or replaced rows.
                 let checkpoint = directory.appendingPathComponent(LiveTranscriptProjection.checkpointName)

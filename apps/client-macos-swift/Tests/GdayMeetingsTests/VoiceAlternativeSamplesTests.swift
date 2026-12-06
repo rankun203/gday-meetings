@@ -124,7 +124,8 @@ struct VoiceAlternativeSamplesTests {
         let input = VoiceDiscoveryInput(
             meetingID: original.meetingID, audioFiles: meeting.audioFiles,
             audioRevisions: ["system.wav": original.audioRevision!])
-        try await VoiceDiscoveryCache().save(analysis, input: input, configuration: .community, directory: folder)
+        try await VoiceDiscoveryCache().save(
+            analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
         return (root, folder, library, original)
     }
 
@@ -242,7 +243,8 @@ struct VoiceAlternativeSamplesTests {
         let input = VoiceDiscoveryInput(
             meetingID: initial.meetingID, audioFiles: ["system.wav"],
             audioRevisions: ["system.wav": initial.audioRevision!])
-        try await VoiceDiscoveryCache().save(analysis, input: input, configuration: .community, directory: folder)
+        try await VoiceDiscoveryCache().save(
+            analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
         let person = Person(name: "Alex")
         #expect(
             library.assign(
@@ -279,7 +281,8 @@ struct VoiceAlternativeSamplesTests {
             try FileManager.default.removeItem(at: folder)
         }
         else if scenario == "missing-analysis" {
-            try FileManager.default.removeItem(at: folder.appendingPathComponent(VoiceDiscoveryCache.directoryName))
+            try FileManager.default.removeItem(
+                at: folder.appendingPathComponent("providers/speaker-diarization/voice-analysis"))
         }
         else {
             var speaker = MeetingSpeaker(label: "voice_a", track: "track0", providerName: "Synthetic")
@@ -291,7 +294,9 @@ struct VoiceAlternativeSamplesTests {
             let input = VoiceDiscoveryInput(
                 meetingID: initial.meetingID, audioFiles: ["system.wav"],
                 audioRevisions: ["system.wav": initial.audioRevision!])
-            try await VoiceDiscoveryCache().save(analysis, input: input, configuration: .community, directory: folder)
+            try await VoiceDiscoveryCache().save(
+                analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder
+            )
         }
         let preparation = VoiceLibraryPreparation(
             library: library, people: { [person] }, referenceExtractor: AlternativeSampleExtractor(),
@@ -424,18 +429,26 @@ struct VoiceAlternativeSamplesTests {
             meetingID: original.meetingID, audioFiles: ["system.wav"],
             audioRevisions: ["system.wav": original.audioRevision!])
         let cache = VoiceDiscoveryCache()
-        let analysis = try await cache.read(input: input, configuration: .community, directory: folder)
+        let analysis = try await cache.read(
+            input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
         #expect(analysis?.ranges.count == 3)
         let paths = try FileManager.default.contentsOfDirectory(
-            at: folder.appendingPathComponent(VoiceDiscoveryCache.directoryName), includingPropertiesForKeys: nil)
+            at: folder.appendingPathComponent("providers/speaker-diarization/voice-analysis"),
+            includingPropertiesForKeys: nil)
         let path = try #require(paths.first)
         var entry = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: path)) as? [String: Any])
         entry["version"] = 2
         entry.removeValue(forKey: "ranges")
         try JSONSerialization.data(withJSONObject: entry).write(to: path)
-        #expect(try await cache.read(input: input, configuration: .community, directory: folder) == nil)
-        try await cache.save(fixture().1, input: input, configuration: .community, directory: folder)
-        #expect(try await cache.read(input: input, configuration: .community, directory: folder)?.ranges.count == 3)
+        #expect(
+            try await cache.read(
+                input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder) == nil)
+        try await cache.save(
+            fixture().1, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
+        #expect(
+            try await cache.read(
+                input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)?.ranges
+                .count == 3)
     }
 
     @Test func newerAlternativeRequestSupersedesDelayedRequest() async throws {
@@ -464,7 +477,8 @@ struct VoiceAlternativeSamplesTests {
             audioRevisions: ["system.wav": original.audioRevision!])
         var analysis = fixture().1
         analysis.ranges = []
-        try await VoiceDiscoveryCache().save(analysis, input: input, configuration: .community, directory: folder)
+        try await VoiceDiscoveryCache().save(
+            analysis, input: input, configuration: .community, providerKey: "speaker-diarization", directory: folder)
         let extractor = AlternativeSampleExtractor()
         let preparation = VoiceLibraryPreparation(library: library, extractor: extractor)
         #expect(try await preparation.tryAnotherSample(exampleID: original.id, directory: folder) == .speakerUnresolved)

@@ -13,11 +13,25 @@ Before 1.0, format changes use a temporary, verified migration script. Do not sh
 
 # Layout
 
+The [library storage contract](2026-12-06-library-storage-contract.md) defines the layout and its rules. Library-wide data is in library-wide folders; data about one meeting is in that meeting's folder. Each level separates content (named files), history (`history/`), provider data (`providers/<provider-key>/`), and app state (dot-prefixed names). `LibraryPaths`, `MeetingPaths`, `LibraryFile`, and `MeetingFile` in `LibraryPaths.swift` name every path; other code asks them for URLs.
+
 ```text
 com.gdaymeetings.macos/
-  index.db
-  index.db.md
+  AGENTS.md
   settings.json
+  tasks.jsonl
+  context-chats.json
+  people/<id>.json
+  tags/<id>.json
+  voice-library/
+  models/
+  providers/<provider-key>/
+    models.json
+    languages.json
+    search-log.jsonl
+  history/task-performance.json
+  .index/                       # disposable: index.db, index.db.md, events.json, search-graphs/
+  .archive/                     # files from earlier formats, never read
   meetings/YYYYMMDD_<base36-id>/
     metadata.json
     content.json
@@ -25,22 +39,29 @@ com.gdaymeetings.macos/
     transcript-checkpoint.json  # live committed boundary and recent rows
     summary.md
     notes.md
-    voice-analysis/<fingerprint>.json  # disposable voice discovery results
-    audio and attachments
-  people/<id>.json
-  tags/<id>.json
-  tasks.jsonl
-  providers/<provider-key>/
-    models.json
-    languages.json
-    search-log.jsonl
+    audio and assets/
+    history/
+      summary-history.json
+      transcript-revisions.json
+      data-events.jsonl
+      summaries/<generation-id>.json             # edited summary versions
+    providers/<provider-key>/
+      summaries/<generation-id>.json
+      transcriptions/<source-id>.json
+      speaker-labels/<result-id>.json
+      diarization-projections/<result-id>.json
+      voice-analysis/<fingerprint>.json          # disposable voice discovery results
+      search/<model-space>/embeddings.packed
+    .cache/notes-image-previews.json
 ```
 
-Per-recording `voice-analysis` files cache discovery results by audio revision and model/configuration identity. They contain sample ranges, never human review decisions. They can be removed and regenerated; the filesystem monitor ignores these writes. Old configuration entries remain available for reuse; bounded pruning is deferred until retention is needed.
+A provider key names one configured provider, such as `this-mac`, `openai`, or `openai-2`. It is assigned from the provider kind when the provider is added and doesn't change when the provider is renamed. References in `content.json` and the history indexes store the provider key and the record ID. Custom library folders keep the `.index/` contents in a local cache folder with the same names.
+
+Each `voice-analysis` file caches discovery results by audio revision and model/configuration identity. They contain sample ranges, never human review decisions. They can be removed and regenerated; the filesystem monitor ignores `history/`, `providers/`, `models/`, and every dot-prefixed path. Old configuration entries remain available for reuse; bounded pruning is deferred until retention is needed.
 
 Metadata contains only list fields and relationships; transcript, summary, notes, and other content stay separate. People and tags have stable IDs independent of display names. Meeting metadata stores person/tag IDs; reverse relationships are derived in the index. Task state remains in the task journal, not only index.db. Provider credentials retain existing secure storage.
 
-Search evaluation events append to one `providers/<provider UUID>/search-log.jsonl` file per provider. These are authoritative history, not disposable index data. Schema version 1 links submission, execution, displayed-snapshot, and interaction IDs. Events preserve query and filter settings, model and algorithm versions, source revisions, ordered retrieval candidates and final results, elapsed timings, and implicit relevance signals. Logs contain result excerpts and audio locations, without audio bytes or embedding vectors. They have no automatic retention limit and survive index rebuilds and metadata-cache cleanup. Readers must skip malformed lines from interrupted appends. See the [search log worklog](../worklogs/2026-10-08-search-evaluation-log.md) for event semantics and validation limits.
+Search evaluation events append to one `providers/<provider-key>/search-log.jsonl` file per provider. These are authoritative history, not disposable index data. Schema version 1 links submission, execution, displayed-snapshot, and interaction IDs. Events preserve query and filter settings, model and algorithm versions, source revisions, ordered retrieval candidates and final results, elapsed timings, and implicit relevance signals. Logs contain result excerpts and audio locations, without audio bytes or embedding vectors. They have no automatic retention limit and survive index rebuilds and metadata-cache cleanup. Readers must skip malformed lines from interrupted appends. See the [search log worklog](../worklogs/2026-10-08-search-evaluation-log.md) for event semantics and validation limits.
 
 Meeting IDs use lowercase base36. New meeting folder names prepend the meeting’s local Gregorian date as `YYYYMMDD_`; the prefix is only a label. Existing plain-ID folders stay in place, and changing a saved meeting date does not rename its folder. The disposable index records actual folder names for direct lookup. New meetings allocate monotonic Unix-nanosecond values, preserving the Rust ID appearance, with collision/clock rollback handling. Internal UUID-shaped references can encode the same integer without leaking verbose folder names. All meeting folders are direct children of meetings/, as requested after reviewing the hash buckets. Paths are resolved centrally. Existing development meeting IDs are converted by the temporary script along with references.
 

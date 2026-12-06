@@ -49,7 +49,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
     private var openedIndex: LibraryIndex?
     /// Test seam: runs on the queue just before a batch decides whether to acknowledge its events.
     var beforeAcknowledgement: (@Sendable () -> Void)?
-    private var cursor: URL { indexDirectory.appendingPathComponent(".index-events.json") }
+    private var cursor: URL { IndexPaths(indexDirectory).events }
     /// Work counters for regression tests and performance measurement.
     struct Activity: Equatable, Sendable {
         var reconciles = 0
@@ -79,7 +79,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
     ) {
         self.root = LibraryFileMonitor.canonicalRoot(root)
         rootPaths = Array(Set([self.root.standardized.path, root.standardized.path]))
-        self.indexDirectory = indexDirectory ?? root
+        self.indexDirectory = indexDirectory ?? LibraryPaths(root).index.directory
         self.report = report
         self.changed = changed
         self.directoryChanged = directoryChanged
@@ -279,7 +279,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
 
     private func reconcile(_ incoming: LibraryFileMonitor.Batch) {
         var batch = incoming
-        let meetingsRoot = root.appendingPathComponent("meetings").standardized.path
+        let meetingsRoot = LibraryPaths(root).meetings.standardized.path
         let libraryRoot = root.standardized.path
         let hasAncestorEvent = batch.paths.contains {
             let path = $0.standardized.path
@@ -303,14 +303,14 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
             var paths = batch.paths
             var importErrors: [String] = []
             var importErrorCount = 0
-            let meetings = self.root.appendingPathComponent("meetings", isDirectory: true)
+            let meetings = LibraryPaths(self.root).meetings
             func adopt(_ folder: URL) throws {
                 guard FileManager.default.fileExists(atPath: folder.path) else {
                     pendingImports.remove(folder)
                     return
                 }
                 do {
-                    if !FileManager.default.fileExists(atPath: folder.appendingPathComponent("metadata.json").path) {
+                    if !FileManager.default.fileExists(atPath: MeetingPaths(folder).metadata.path) {
                         let sample = try LibraryFolderImport.fingerprints(folder)
                         if !sample.isEmpty && importSamples[folder] != sample {
                             if importSamples.count < 4096 { importSamples[folder] = sample }
@@ -318,7 +318,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
                         }
                     }
                     if let adopted = try LibraryFolderImport.adopt(folder, root: self.root) {
-                        if !batch.requiresScan { paths.append(adopted.appendingPathComponent("metadata.json")) }
+                        if !batch.requiresScan { paths.append(MeetingPaths(adopted).metadata) }
                         try LibraryFolderImport.updateDuration(adopted)
                     }
                     pendingImports.remove(folder)
@@ -357,7 +357,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
                             discovered += 1
                             if discovered % 500 == 0 { self.discoveryProgress(discovered) }
                             let isMeeting = FileManager.default.fileExists(
-                                atPath: folder.appendingPathComponent("metadata.json").path)
+                                atPath: MeetingPaths(folder).metadata.path)
                             if isMeeting { folders.skipDescendants() }
                             try adopt(folder)
                             if !FileManager.default.fileExists(atPath: folder.path) { folders.skipDescendants() }
@@ -436,11 +436,10 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
     }
 
     private func indexSize() -> Int64 {
-        ["index.db", "index.db-wal", "index.db-shm"].reduce(Int64(0)) { total, name in
-            total
-                + Int64(
-                    (try? indexDirectory.appendingPathComponent(name).resourceValues(forKeys: [.fileSizeKey]).fileSize)
-                        ?? 0)
+        let database = IndexPaths(indexDirectory).database
+        return ["", "-wal", "-shm"].reduce(Int64(0)) { total, suffix in
+            let file = URL(fileURLWithPath: database.path + suffix)
+            return total + Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
         }
     }
 

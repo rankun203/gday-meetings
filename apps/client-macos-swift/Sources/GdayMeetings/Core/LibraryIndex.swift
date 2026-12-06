@@ -18,11 +18,11 @@ final class LibraryIndex: @unchecked Sendable {
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     init(directory: URL, indexDirectory: URL? = nil) throws {
         self.directory = directory
-        let indexDirectory = indexDirectory ?? directory
+        let indexDirectory = indexDirectory ?? LibraryPaths(directory).index.directory
         self.indexDirectory = indexDirectory
-        connection = try IndexDatabase.open(at: indexDirectory.appendingPathComponent("index.db"))
+        connection = try IndexDatabase.open(at: IndexPaths(indexDirectory).database)
         try connection.register(.library)
-        locationConnection = try IndexDatabase.open(at: indexDirectory.appendingPathComponent("index.db"))
+        locationConnection = try IndexDatabase.open(at: IndexPaths(indexDirectory).database)
         recoveredCorruptIndex = connection.recoveredCorruption
         let completion = try statement("SELECT complete FROM index_state WHERE id=1")
         defer { release(completion) }
@@ -94,7 +94,7 @@ final class LibraryIndex: @unchecked Sendable {
             if previous.isEmpty { throw MeetingFolderLocation.AccessError.duplicate }
             if previous != folder.lastPathComponent,
                 FileManager.default.fileExists(
-                    atPath: directory.appendingPathComponent("meetings").appendingPathComponent(previous).path)
+                    atPath: LibraryPaths(directory).meetings.appendingPathComponent(previous).path)
             {
                 try quarantine(id: entry.id)
                 throw MeetingFolderLocation.AccessError.duplicate
@@ -537,7 +537,7 @@ final class LibraryIndex: @unchecked Sendable {
         )
         do {
             var count = 0
-            let root = directory.appendingPathComponent("meetings")
+            let root = LibraryPaths(directory).meetings
             try MeetingFolderLocation.validate(root.appendingPathComponent("check"), directory: directory)
             // Count identities before publishing any metadata, independent of enumeration order.
             if let scan = FileManager.default.enumerator(
@@ -569,7 +569,7 @@ final class LibraryIndex: @unchecked Sendable {
                         guard values.isSymbolicLink != true, values.isDirectory == true,
                             let id = MeetingFolderLocation.identity(folder.lastPathComponent)
                         else { return true }
-                        let url = folder.appendingPathComponent("metadata.json")
+                        let url = MeetingPaths(folder).metadata
                         let seen = try statement("INSERT OR IGNORE INTO rebuild_seen VALUES(?)")
                         bind(id.uuidString, 1, seen)
                         guard sqlite3_step(seen) == SQLITE_DONE else {
@@ -641,11 +641,11 @@ final class LibraryIndex: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         _ = try directory.resourceValues(forKeys: [.isDirectoryKey])
-        _ = try directory.appendingPathComponent("meetings").resourceValues(forKeys: [.isDirectoryKey])
-        guard !FileManager.default.fileExists(atPath: directory.appendingPathComponent(".document-transaction").path)
+        _ = try LibraryPaths(directory).meetings.resourceValues(forKeys: [.isDirectoryKey])
+        guard !FileManager.default.fileExists(atPath: LibraryPaths(directory).documentTransaction.path)
         else { return false }
         let folder = try MeetingFolderLocation.resolve(id: id, directory: directory)
-        let metadata = folder.appendingPathComponent("metadata.json")
+        let metadata = MeetingPaths(folder).metadata
         do {
             _ = try metadata.resourceValues(forKeys: [.isRegularFileKey])
             return false
@@ -663,16 +663,14 @@ final class LibraryIndex: @unchecked Sendable {
         // File URL standardization rewrites existing /private paths but not deleted paths.
         // Normalize syntax only so removal events retain the watcher’s physical root spelling.
         let root = directory.standardized
-        let meetings = root.appendingPathComponent("meetings").standardized
+        let meetings = LibraryPaths(root).meetings.standardized
         let normalized = paths.map(\.standardized)
         // A coalesced ancestor event may be the only notice of removed meeting folders.
         if normalized.contains(where: { $0.path == root.path || $0.path == meetings.path }) {
             return try rebuild()
         }
-        let indexedFiles: Set<String> = [
-            "metadata.json", "notes.md", "summary.md", TranscriptStorage.filename,
-            LiveTranscriptProjection.checkpointName,
-        ]
+        let indexedFiles = Set(
+            [MeetingFile.metadata, .notes, .summary, .transcript, .transcriptCheckpoint].map(\.relativePath))
         var affectedFolders: Set<URL> = []
         for path in normalized where path.path.hasPrefix(meetings.path + "/") {
             let relative = String(path.path.dropFirst(meetings.path.count + 1)).split(separator: "/")
@@ -697,7 +695,7 @@ final class LibraryIndex: @unchecked Sendable {
                         if let remaining = matches.first {
                             let entry = try JSONDecoder().decode(
                                 MeetingListEntry.self,
-                                from: Data(contentsOf: remaining.appendingPathComponent("metadata.json")))
+                                from: Data(contentsOf: MeetingPaths(remaining).metadata))
                             guard entry.id == id else {
                                 throw MeetingError.message("Meeting ID differs from its folder.")
                             }
@@ -708,7 +706,7 @@ final class LibraryIndex: @unchecked Sendable {
                         }
                         break
                     }
-                    let metadata = folder.appendingPathComponent("metadata.json")
+                    let metadata = MeetingPaths(folder).metadata
                     if FileManager.default.fileExists(atPath: metadata.path) {
                         let entry = try JSONDecoder().decode(MeetingListEntry.self, from: Data(contentsOf: metadata))
                         guard entry.id == id else {
@@ -719,7 +717,7 @@ final class LibraryIndex: @unchecked Sendable {
                     else {
                         if let canonical = try folderName(id: id), canonical != folder.lastPathComponent,
                             FileManager.default.fileExists(
-                                atPath: directory.appendingPathComponent("meetings").appendingPathComponent(canonical)
+                                atPath: LibraryPaths(directory).meetings.appendingPathComponent(canonical)
                                     .path)
                         {
                             break

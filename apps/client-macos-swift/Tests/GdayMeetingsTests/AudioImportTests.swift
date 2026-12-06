@@ -110,7 +110,8 @@ import UniformTypeIdentifiers
         store.recordingID = nil
         var meeting = try #require(store.meetings.first)
         meeting.transcriptionAttempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://example.com", kind: .gdayWebsite, title: "Existing",
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://example.com", kind: .gdayWebsite,
+            title: "Existing",
             idempotencyKey: "saved")
         await store.updateMeeting(meeting)
         await #expect(throws: (any Error).self) { try await store.importAudioFiles([source], into: id) }

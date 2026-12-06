@@ -9,11 +9,12 @@ extension LiveTranscriptDraft {
 
 extension MeetingStore {
     func liveTranscriptSource(_ draft: LiveTranscriptDraft, meeting: Meeting) -> TranscriptSource {
-        let file = directory(for: meeting.id).appendingPathComponent(LiveTranscriptProjection.checkpointName)
+        let file = MeetingPaths(directory(for: meeting.id)).transcriptCheckpoint
         let saved = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        // A finalized live transcript belongs to this Mac.
         return TranscriptSource(
             id: draft.phrases.sorted(by: LiveTranscriptPhrase.ordered).first?.session ?? meeting.id,
-            providerName: draft.provider, generatedAt: saved ?? meeting.createdAt)
+            providerKey: ProviderKey.thisMac, providerName: draft.provider, generatedAt: saved ?? meeting.createdAt)
     }
 
     /// Publish speaker and source metadata after an interrupted recording, using

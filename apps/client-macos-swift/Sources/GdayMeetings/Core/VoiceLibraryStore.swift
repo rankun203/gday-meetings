@@ -286,7 +286,7 @@ final class VoiceLibraryStore: ObservableObject {
         write: (@Sendable (Data, URL) throws -> Void)? = nil,
         beforeLoad: (@Sendable () throws -> Void)? = nil
     ) {
-        url = directory.appendingPathComponent("voice-library")
+        url = LibraryPaths(directory).voiceLibrary
         self.canWrite = canWrite
         writeOverride = write
         self.beforeLoad = beforeLoad

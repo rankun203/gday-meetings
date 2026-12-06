@@ -124,13 +124,18 @@ struct LocalDiarizationTests {
             modelRevision: "fixture", ranges: [.init(track: "track0", label: speaker.label, start: 0, end: 3)],
             speakers: [speaker], turnSamples: [turn])
         let cache = VoiceDiscoveryCache()
-        try await cache.save(result, input: input, configuration: .community, directory: directory)
-        let loaded = try #require(try await cache.read(input: input, configuration: .community, directory: directory))
+        try await cache.save(
+            result, input: input, configuration: .community, providerKey: "speaker-diarization", directory: directory)
+        let loaded = try #require(
+            try await cache.read(
+                input: input, configuration: .community, providerKey: "speaker-diarization", directory: directory))
         #expect(loaded.turnSamples == [turn])
         #expect(loaded.speakers.first?.independentTurnAttribution == true)
         var previous = VoiceDiscoveryConfiguration.community
         previous.pipeline = previous.pipeline.replacingOccurrences(of: "independent-turn-v2", with: "speech-range-v1")
-        #expect(try await cache.read(input: input, configuration: previous, directory: directory) == nil)
+        #expect(
+            try await cache.read(
+                input: input, configuration: previous, providerKey: "speaker-diarization", directory: directory) == nil)
     }
 
     @Test(.enabled(if: ProcessInfo.processInfo.environment["GDAY_LOCAL_COMMUNITY_TEST"] == "1"))

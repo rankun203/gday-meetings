@@ -47,11 +47,8 @@ actor SemanticFingerprintCache {
     }
 
     private func stamps(_ folder: URL) throws -> [Stamp?] {
-        try [
-            "metadata.json", "content.json", "transcript.jsonl", "transcript.json", "live-transcript.json",
-            "notes.md", "summary.md", LiveTranscriptProjection.checkpointName,
-        ].map { name in
-            let url = folder.appendingPathComponent(name)
+        try SemanticSource.sourceFiles.map { file in
+            let url = MeetingPaths(folder).url(file)
             guard FileManager.default.fileExists(atPath: url.path) else { return nil }
             let values = try FileManager.default.attributesOfItem(atPath: url.path)
             guard values[.type] as? FileAttributeType == .typeRegular else {

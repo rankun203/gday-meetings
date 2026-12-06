@@ -47,22 +47,32 @@ struct SpeakerLabelingHistory: Sendable {
         var incomplete = false
         var seen = Set<UUID>()
         let manager = FileManager.default
-        guard
-            let enumerator = manager.enumerator(
-                at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
-                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
-        else { return Self(entries: rows, warning: "Couldn’t read saved speaker-labeling results.") }
         var visited = 0
         var receiptCount = 0
         var remainingBytes = 32 * 1024 * 1024
-        for case let url as URL in enumerator {
+        // Each provider folder holds its own results; a folder that is a link is skipped.
+        let folders = MeetingPaths(directory).providerRecordFolders(kind: MeetingFile.speakerLabelsKind).filter {
+            let relative = String($0.path.dropFirst(directory.path.count + 1))
+            guard (try? PrivateTranscriptFile.validatePath(relative, at: directory)) != nil else {
+                incomplete = true
+                return false
+            }
+            return manager.fileExists(atPath: $0.path)
+        }
+        let urls = folders.lazy.compactMap {
+            manager.enumerator(
+                at: $0, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [.skipsSubdirectoryDescendants, .skipsHiddenFiles])
+        }.flatMap { $0.lazy.compactMap { $0 as? URL } }
+        for url in urls {
             visited += 1
             guard !Task.isCancelled else { break }
             if visited > 10_000 || receiptCount >= 500 {
                 incomplete = true
                 break
             }
-            guard url.lastPathComponent.hasPrefix("speaker-labels-"), url.pathExtension == "json" else { continue }
+            guard UUID(uuidString: url.deletingPathExtension().lastPathComponent) != nil, url.pathExtension == "json"
+            else { continue }
             receiptCount += 1
             do {
                 let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])

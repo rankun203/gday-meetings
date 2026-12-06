@@ -25,7 +25,7 @@ Sleep notifications showed the Neural Engine driver powering down (`H11ANE … S
 
 - Investigate the "Needs Attention" failures and fix their cause.
 - Add two switches for automatic diarization, because it loads an extra local model and costs more on battery: **On Power Adapter** and **On Battery**, in place of one switch.
-- On battery with **On Battery** off, automatic diarization waits until power is connected; it does not skip the meeting.
+- On battery with **On Battery** off, automatic diarization waits until power is connected; it does not skip the meeting. **Superseded 2026-12-06:** it now finishes as "Skipped on battery." See `2026-12-06-pipeline-steps-and-timeouts.md`.
 - Implement both parts. Delegate implementation to an Opus 5.5 sub-agent.
 - Keep disk usage low during macOS builds.
 

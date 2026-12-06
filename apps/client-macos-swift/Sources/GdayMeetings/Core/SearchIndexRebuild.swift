@@ -80,6 +80,8 @@ final class SearchIndexRebuildWriter: Sendable {
                     try self.beforeWrite.withLock { $0 }?(request)
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.sortedKeys]
+                    try FileManager.default.createDirectory(
+                        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try encoder.encode(request).write(to: url, options: .atomic)
                     self.writes.withLock { $0 += 1 }
                 })
@@ -207,8 +209,7 @@ extension MeetingStore {
             var present = ids.intersection((try? libraryIndex?.meetingIDs()) ?? []).union(loaded)
             for id in ids.subtracting(present)
             where FileManager.default.fileExists(
-                atPath: MeetingFolderStorage.folder(id: id, directory: directory)
-                    .appendingPathComponent("metadata.json").path)
+                atPath: MeetingPaths(MeetingFolderStorage.folder(id: id, directory: directory)).metadata.path)
             {
                 present.insert(id)
             }

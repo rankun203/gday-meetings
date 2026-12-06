@@ -50,7 +50,8 @@ struct RecordingPersistenceTests {
         local.audioFiles = ["local.wav"]
         local.completedTaskIDs["summary"] = UUID()
         var committed = base
-        committed.transcriptSource = .init(id: UUID(), providerName: "Synthetic provider", generatedAt: Date())
+        committed.transcriptSource = .init(
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "Synthetic provider", generatedAt: Date())
         committed.audioFiles = ["other.wav"]
         committed.completedTaskIDs["summary"] = UUID()
         committed.tagIDs = [UUID()]

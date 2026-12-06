@@ -165,7 +165,7 @@ struct ServiceProvidersView: View {
             return
         }
         guard drafts.confirmLeaving(store: store) else { return }
-        let provider = ServiceProvider(kind: kind)
+        let provider = store.settings.newProvider(kind: kind)
         let previous = store.settings
         store.settings.serviceProviders.append(provider)
         guard store.saveSettings() else {

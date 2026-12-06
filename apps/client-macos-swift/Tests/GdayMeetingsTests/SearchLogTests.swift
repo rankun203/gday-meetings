@@ -16,7 +16,7 @@ struct SearchLogTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let log = SearchLog(directory: root, providerID: UUID())
+        let log = SearchLog(directory: root, providerKey: "quick-search", providerID: UUID())
         let request = ProviderSearchRequest(query: "Synthetic\nquery \"example\" 中文")
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<100 {
@@ -33,14 +33,14 @@ struct SearchLogTests {
         #expect(saved.allSatisfy { $0.providerID == log.providerID && $0.schemaVersion == 1 })
         #expect(saved.first?.request?.query == request.query)
         #expect(try Data(contentsOf: log.fileURL).starts(with: initial))
-        #expect(log.fileURL.path.hasSuffix("providers/\(log.providerID.uuidString)/search-log.jsonl"))
+        #expect(log.fileURL.path.hasSuffix("providers/quick-search/search-log.jsonl"))
     }
 
     @Test func partialTailDoesNotConsumeNextEventAndSymlinksAreRejected() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let log = SearchLog(directory: root, providerID: UUID())
+        let log = SearchLog(directory: root, providerKey: "quick-search", providerID: UUID())
         let event = SearchLogEvent(kind: "search_started", requestID: UUID())
         try log.append(event)
         let file = try FileHandle(forWritingTo: log.fileURL)
@@ -52,7 +52,7 @@ struct SearchLogTests {
         #expect(lines.count == 3)
         #expect(lines[1] == "{\"torn\":")
         #expect(lines[2].contains("search_started"))
-        let linked = SearchLog(directory: root, providerID: UUID())
+        let linked = SearchLog(directory: root, providerKey: "linked-search", providerID: UUID())
         try FileManager.default.createSymbolicLink(
             at: linked.fileURL.deletingLastPathComponent(), withDestinationURL: root)
         #expect(throws: (any Error).self) { try linked.append(event) }
@@ -63,7 +63,8 @@ struct SearchLogTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let index = try LibraryIndex(directory: root)
-        let log = SearchLog(directory: root, providerID: LocalTextSearchProvider.id)
+        let log = SearchLog(
+            directory: root, providerKey: ProviderKey.libraryTextSearch, providerID: LocalTextSearchProvider.id)
         let meetingID = UUID()
         let session = LibrarySearchSession(loadPage: { _, _, _, _ in
             .init(
@@ -116,7 +117,7 @@ extension SearchLogTests {
     @Test func failuresAndCancellationHaveTerminalEventsWithoutResults() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         for cancelled in [false, true] {
             let encoder = SearchLogFailureEncoder(waits: cancelled)
             let provider = SemanticSearchProvider(
@@ -133,7 +134,8 @@ extension SearchLogTests {
             var saved: [SearchLogEvent] = []
             for _ in 0..<200 {
                 await SearchLog.flush()
-                saved = (try? events(log)) ?? []
+                // Both runs share the provider's log; each run reads its own request.
+                saved = ((try? events(log)) ?? []).filter { $0.requestID == request.id }
                 if saved.count == 2 { break }
                 try await Task.sleep(for: .milliseconds(5))
             }

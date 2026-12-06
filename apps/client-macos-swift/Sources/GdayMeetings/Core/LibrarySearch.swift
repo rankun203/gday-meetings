@@ -479,7 +479,14 @@ final class LibrarySearchSession: ObservableObject {
         task?.cancel()
         generation = UUID()
         startSubmission()
-        searchLogs = index.map { [SearchLog(directory: $0.directory, providerID: LocalTextSearchProvider.id)] } ?? []
+        searchLogs =
+            index.map {
+                [
+                    SearchLog(
+                        directory: $0.directory, providerKey: ProviderKey.libraryTextSearch,
+                        providerID: LocalTextSearchProvider.id)
+                ]
+            } ?? []
         self.index = index
         self.excludingTagIDs = excludingTagIDs
         query = trimmed

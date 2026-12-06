@@ -2,7 +2,8 @@ import Foundation
 
 struct CanonicalMeetingArtifact: Sendable {
     var meetingID: UUID
-    var name: String
+    /// A MeetingFile relative path, such as `history/summary-history.json`.
+    var path: String
     var data: Data
     /// Exact prior bytes, including absence, protect externally edited history.
     var previous: Data?
@@ -79,8 +80,8 @@ enum CanonicalLibraryWriter {
                     throw MeetingError.message("The artifact’s meeting is unavailable.")
                 }
                 let folder = directory(for: artifact.meetingID)
-                try PrivateTranscriptFile.validatePath(name: artifact.name, at: folder)
-                let target = folder.appendingPathComponent(artifact.name)
+                try PrivateTranscriptFile.validatePath(artifact.path, at: folder)
+                let target = folder.appendingPathComponent(artifact.path)
                 let previous = FileManager.default.fileExists(atPath: target.path) ? try Data(contentsOf: target) : nil
                 guard previous == artifact.previous else {
                     throw MeetingError.message("Meeting history changed on disk. Reload the meeting before saving.")
@@ -111,8 +112,8 @@ enum CanonicalLibraryWriter {
                 !lastSavedLibrary.meetings.contains(where: { $0.id == id })
             {
                 let folder = directory(for: id)
-                if ["metadata.json", "content.json"].contains(where: {
-                    FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+                if [MeetingPaths(folder).metadata, MeetingPaths(folder).content].contains(where: {
+                    FileManager.default.fileExists(atPath: $0.path)
                 }) {
                     throw MeetingError.message(
                         "A meeting already exists in the recording’s folder. Its files were kept.")
@@ -129,9 +130,9 @@ enum CanonicalLibraryWriter {
                 return recordingID != meeting.id && (prior == nil || prior?.transcript != meeting.transcript)
             }
             func documentNames(for meeting: Meeting) -> [String] {
-                var names = ["metadata.json", "content.json", "summary.md"]
-                if writesTranscript(meeting) { names.append(TranscriptStorage.filename) }
-                names += input.artifacts.filter { $0.meetingID == meeting.id }.map(\.name)
+                var names = [MeetingFile.metadata, .content, .summary].map(\.relativePath)
+                if writesTranscript(meeting) { names.append(MeetingFile.transcript.relativePath) }
+                names += input.artifacts.filter { $0.meetingID == meeting.id }.map(\.path)
                 return names
             }
             let dataEventBaselines = Dictionary(
@@ -162,32 +163,31 @@ enum CanonicalLibraryWriter {
                 }
                 let folder = directory(for: meeting.id)
                 var names = documentNames(for: meeting)
-                if writesTranscript(meeting) { names.append(LiveTranscriptProjection.checkpointName) }
+                if writesTranscript(meeting) { names.append(MeetingFile.transcriptCheckpoint.relativePath) }
                 for name in names {
                     try transaction.remember(folder.appendingPathComponent(name))
                 }
             }
             for (kind, ids) in [
                 (
-                    "people",
+                    DirectoryKind.people,
                     Set(
                         people.filter { !lastSavedLibrary.people.contains($0) }.map(\.id)
                             + lastSavedLibrary.people.filter { !people.contains($0) }.map(\.id))
                 ),
                 (
-                    "tags",
+                    DirectoryKind.tags,
                     Set(
                         tags.filter { !lastSavedLibrary.tags.contains($0) }.map(\.id)
                             + lastSavedLibrary.tags.filter { !tags.contains($0) }.map(\.id))
                 ),
             ] {
                 for id in ids {
-                    try transaction.remember(
-                        dataDirectory.appendingPathComponent(kind).appendingPathComponent(id.uuidString + ".json"))
+                    try transaction.remember(LibraryPaths(dataDirectory).record(kind, id: id))
                 }
             }
             if contextualChats != lastSavedLibrary.contextualChats {
-                try transaction.remember(dataDirectory.appendingPathComponent("context-chats.json"))
+                try transaction.remember(LibraryPaths(dataDirectory).contextChats)
             }
             for meeting in meetings where lastSavedLibrary.meetings.first(where: { $0.id == meeting.id }) != meeting {
                 try MeetingFolderStorage.write(
@@ -195,17 +195,17 @@ enum CanonicalLibraryWriter {
 
             }
             try FileEntityStorage.save(
-                people, previous: lastSavedLibrary.people, kind: "people", directory: dataDirectory)
-            try FileEntityStorage.save(tags, previous: lastSavedLibrary.tags, kind: "tags", directory: dataDirectory)
+                people, previous: lastSavedLibrary.people, kind: .people, directory: dataDirectory)
+            try FileEntityStorage.save(tags, previous: lastSavedLibrary.tags, kind: .tags, directory: dataDirectory)
             if contextualChats != lastSavedLibrary.contextualChats {
                 try JSONEncoder().encode(contextualChats).write(
-                    to: dataDirectory.appendingPathComponent("context-chats.json"), options: .atomic)
+                    to: LibraryPaths(dataDirectory).contextChats, options: .atomic)
             }
             if let personMerge {
                 // The index is derived and may lag an acknowledged canonical save.
                 // Relationship changes must visit every canonical folder, including
                 // meetings absent from the current index during monitor catch-up.
-                let root = dataDirectory.appendingPathComponent("meetings")
+                let root = LibraryPaths(dataDirectory).meetings
                 try MeetingFolderLocation.validate(root.appendingPathComponent("check"), directory: dataDirectory)
                 var scanError: Error?
                 guard
@@ -244,7 +244,7 @@ enum CanonicalLibraryWriter {
             // completion receipt. A crash before commit restores all of them.
             for artifact in input.artifacts {
                 try PrivateTranscriptFile.write(
-                    artifact.data, name: artifact.name,
+                    artifact.data, path: artifact.path,
                     at: directory(for: artifact.meetingID), recordEvent: false)
             }
             try input.validateInputs?()
@@ -279,10 +279,9 @@ enum CanonicalLibraryWriter {
             for entry in mergedEntries {
                 do {
                     let folder = directory(for: entry.id)
-                    for name in ["metadata.json", "content.json"]
-                    where FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
-                        try DataEventJournal.fileSaved(
-                            folder.appendingPathComponent(name), action: .modified, directory: folder)
+                    for file in [MeetingPaths(folder).metadata, MeetingPaths(folder).content]
+                    where FileManager.default.fileExists(atPath: file.path) {
+                        try DataEventJournal.fileSaved(file, action: .modified, directory: folder)
                     }
                 }
                 catch {
@@ -312,7 +311,7 @@ enum CanonicalLibraryWriter {
                     for meeting in changed { try libraryIndex?.upsert(MeetingListEntry(meeting), refreshSearch: false) }
                     for entry in mergedEntries { try libraryIndex?.upsert(entry, refreshSearch: false) }
                     let paths = (changed.map(\.id) + mergedEntries.map(\.id)).map {
-                        directory(for: $0).appendingPathComponent("metadata.json")
+                        MeetingPaths(directory(for: $0)).metadata
                     }
                     changedPaths += paths
                 }

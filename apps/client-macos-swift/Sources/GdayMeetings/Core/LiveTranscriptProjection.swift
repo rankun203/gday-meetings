@@ -4,7 +4,7 @@ import Foundation
 /// a byte prefix plus the replaceable recent rows and current manual corrections.
 enum LiveTranscriptProjection {
     static let rowsName = TranscriptStorage.filename
-    static let checkpointName = "transcript-checkpoint.json"
+    static let checkpointName = MeetingFile.transcriptCheckpoint.relativePath
 
     struct Checkpoint: Codable {
         var version = 2
@@ -141,11 +141,11 @@ actor LiveTranscriptProjectionStorage {
                 if rewriting {
                     try transaction.remember(url)
                     try transaction.remember(directory.appendingPathComponent(LiveTranscriptProjection.checkpointName))
-                    try PrivateTranscriptFile.write(added, name: LiveTranscriptProjection.rowsName, at: directory)
+                    try PrivateTranscriptFile.write(added, path: LiveTranscriptProjection.rowsName, at: directory)
                 }
                 else {
                     if !initialized && !FileManager.default.fileExists(atPath: url.path) {
-                        try PrivateTranscriptFile.write(Data(), name: LiveTranscriptProjection.rowsName, at: directory)
+                        try PrivateTranscriptFile.write(Data(), path: LiveTranscriptProjection.rowsName, at: directory)
                     }
                     // A finished checkpoint is read to the end of the file, so
                     // stale bytes from a failed append must be removed first.
@@ -183,7 +183,7 @@ actor LiveTranscriptProjectionStorage {
                     // The data history records the checkpoint when it is created
                     // and when the recording finishes, not every recording update.
                     try PrivateTranscriptFile.write(
-                        checkpoint, name: LiveTranscriptProjection.checkpointName, at: directory,
+                        checkpoint, path: LiveTranscriptProjection.checkpointName, at: directory,
                         recordEvent: !initialized || finished)
                     activity.checkpointWrites += 1
                 }

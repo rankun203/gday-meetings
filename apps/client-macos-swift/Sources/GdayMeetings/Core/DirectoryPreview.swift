@@ -26,9 +26,9 @@ import Foundation
                             tag.name = "Directory Fixture"
                         }
                         try encoder.encode(person).write(
-                            to: root.appendingPathComponent("people/\(person.id.uuidString).json"), options: .atomic)
+                            to: LibraryPaths(root).person(person.id), options: .atomic)
                         try encoder.encode(tag).write(
-                            to: root.appendingPathComponent("tags/\(tag.id.uuidString).json"), options: .atomic)
+                            to: LibraryPaths(root).tag(tag.id), options: .atomic)
                     }
                     for number in 0..<320 {
                         var meeting = Meeting(

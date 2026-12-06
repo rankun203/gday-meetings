@@ -8,7 +8,7 @@ import Testing
     private func fixture(count: Int) throws -> (URL, DirectoryIndex, [Person]) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-tests-\(UUID())")
         let people = (0..<count).map { Person(name: "Person \($0)") }
-        try FileEntityStorage.save(people, previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save(people, previous: [], kind: .people, directory: root)
         let index = try DirectoryIndex(root: root, indexDirectory: root)
         try index.reconcile(paths: [], rebuild: true)
         return (root, index, people)
@@ -48,7 +48,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         var tag = MeetingTag(name: "Example tag")
         let tagFile = root.appendingPathComponent("tags/\(tag.id.uuidString).json")
-        try FileEntityStorage.save([tag], previous: [], kind: "tags", directory: root)
+        try FileEntityStorage.save([tag], previous: [], kind: .tags, directory: root)
         #expect(try index.reconcile(paths: [tagFile]))
         var person = people[0]
         person.tagIDs = [tag.id]
@@ -66,7 +66,7 @@ import Testing
     @Test func meetingRelationshipCountsDetectCommittedWritesWithoutEntityChanges() throws {
         let (root, index, people) = try fixture(count: 1)
         defer { try? FileManager.default.removeItem(at: root) }
-        let library = try LibraryIndex(directory: root)
+        let library = try LibraryIndex(directory: root, indexDirectory: root)
         var meeting = Meeting(title: "Example meeting")
         meeting.personIDs = [people[0].id]
         try MeetingFolderStorage.write(meeting, directory: root)
@@ -90,7 +90,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         if kind == .tags {
             try FileEntityStorage.save(
-                (0..<125).map { MeetingTag(name: "Tag \($0)") }, previous: [], kind: "tags", directory: root)
+                (0..<125).map { MeetingTag(name: "Tag \($0)") }, previous: [], kind: .tags, directory: root)
             try index.reconcile(paths: [], rebuild: true)
         }
         let page = DirectoryPaging()
@@ -133,7 +133,7 @@ import Testing
         let (root, index, people) = try fixture(count: 80)
         defer { try? FileManager.default.removeItem(at: root) }
         let excluded = MeetingTag(name: "Hidden", isExcluded: true)
-        try FileEntityStorage.save([excluded], previous: [], kind: "tags", directory: root)
+        try FileEntityStorage.save([excluded], previous: [], kind: .tags, directory: root)
         var changed = people[0]
         changed.tagIDs = [excluded.id]
         let changedPath = root.appendingPathComponent("people/\(changed.id.uuidString).json")
@@ -158,11 +158,11 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-tests-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let person = Person(name: "Renée")
-        try FileEntityStorage.save([person], previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save([person], previous: [], kind: .people, directory: root)
         var meeting = Meeting(title: "Association fixture")
         meeting.personIDs = [person.id]
         try MeetingFolderStorage.write(meeting, directory: root)
-        try LibraryIndex(directory: root).rebuild()
+        try LibraryIndex(directory: root, indexDirectory: root).rebuild()
         let index = try DirectoryIndex(root: root, indexDirectory: root)
         try index.reconcile(paths: [], rebuild: true)
         let page = try index.page(kind: .people, query: "renee")
@@ -174,7 +174,7 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-tests-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let person = Person(name: "Recovery fixture")
-        try FileEntityStorage.save([person], previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save([person], previous: [], kind: .people, directory: root)
         let file = root.appendingPathComponent("people/\(person.id.uuidString).json")
         let original = try Data(contentsOf: file)
         let databaseURL = root.appendingPathComponent("index.db")

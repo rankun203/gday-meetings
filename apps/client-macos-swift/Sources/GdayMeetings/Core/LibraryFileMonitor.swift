@@ -79,22 +79,15 @@ final class LibraryFileMonitor: @unchecked Sendable {
         return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
     }
 
+    /// Content only: history, provider data and app state are read on demand by their owners.
     static func isRelevant(relativePath: String) -> Bool {
         let parts = relativePath.split(separator: "/")
         guard let first = parts.first else { return true }
-        if first.hasPrefix("index.db") || first.hasPrefix(".index") || first == "cache" || first == "caches"
-            || first == "staging"
-            || ["tasks-index.sqlite", "tasks-index.sqlite-wal", "tasks-index.sqlite-shm", "tasks-index.sqlite-journal"]
-                .contains(String(first))
-        {
+        if parts.contains(where: { $0.hasPrefix(".") }) || LibraryPaths.unmonitoredTopLevel.contains(String(first)) {
             return false
         }
-        // Per-recording analysis is disposable; publishing its authoritative
-        // examples already refreshes consumers through the voice library.
-        if first == "meetings", parts.dropFirst(2).contains(Substring(VoiceDiscoveryCache.directoryName)) {
-            return false
-        }
-        return !parts.contains(where: { $0.hasPrefix(".") })
+        if first == "meetings", parts.count > 2, MeetingPaths.unmonitored.contains(String(parts[2])) { return false }
+        return true
     }
 
     private func accept(path: String, flags: FSEventStreamEventFlags, id: UInt64) {

@@ -85,7 +85,7 @@ struct DataEventTests {
                 location: .local, targetID: ThisMacProvider.id, targetName: "This Mac", startedAt: start,
                 endedAt: start.addingTimeInterval(0.375), bodies: ["System Audio"], purpose: "Live transcription"))
         try DataEventJournal.append(event, directory: directory)
-        let file = directory.appendingPathComponent(DataEventJournal.filename)
+        let file = MeetingPaths(directory).url(.dataEvents)
         let handle = try FileHandle(forWritingTo: file)
         try handle.seekToEnd()
         try handle.write(contentsOf: Data("{\"interrupted\":".utf8))
@@ -115,12 +115,12 @@ struct DataEventTests {
         let updated = Data("Synthetic updated note".utf8)
         try updated.write(to: file)
         try DataEventJournal.fileChanged(file, previous: original)
-        try DataEventJournal.fileChanged(directory.appendingPathComponent(DataEventJournal.filename), previous: nil)
+        try DataEventJournal.fileChanged(MeetingPaths(directory).url(.dataEvents), previous: nil)
         let events = try DataEventJournal.read(directory: directory)
         #expect(events.map(\.action) == [.created, .modified])
         #expect(events.allSatisfy { $0.dataFlow.bodies == ["notes.md"] })
         #expect(events.last?.dataFlow.responseBytes == updated.count)
-        let text = try String(contentsOf: directory.appendingPathComponent(DataEventJournal.filename), encoding: .utf8)
+        let text = try String(contentsOf: MeetingPaths(directory).url(.dataEvents), encoding: .utf8)
         #expect(!text.contains("Synthetic first note"))
         #expect(!text.contains("Synthetic updated note"))
     }

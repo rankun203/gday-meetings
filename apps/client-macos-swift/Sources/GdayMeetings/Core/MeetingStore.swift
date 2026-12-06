@@ -66,7 +66,7 @@ final class MeetingStore: ObservableObject {
     @Published var tags: [MeetingTag] = [] { didSet { if oldValue != tags { tagsMutationRevision = UUID() } } }
     @Published var settings = AppSettings() {
         didSet {
-            // A changed power-source rule can release automatic diarization waiting for the power adapter.
+            // Queued automatic diarization runs, is skipped on battery, or is cancelled under the new rule.
             if settings.autoDiarizeOnPowerAdapter != oldValue.autoDiarizeOnPowerAdapter
                 || settings.autoDiarizeOnBattery != oldValue.autoDiarizeOnBattery
             {
@@ -78,11 +78,14 @@ final class MeetingStore: ObservableObject {
     @Published var providerLanguageStates: [ProviderLanguageIdentity: ProviderLanguageState] = [:]
     /// Saved language and model lists. providerLanguageStates holds only loading and failure.
     lazy var providerLanguageCache = ProviderMetadataCache<ProviderLanguageCatalog>(
-        directory: dataDirectory, fileName: "languages.json",
-        canWrite: { [unowned self] in self.canSave })
+        directory: dataDirectory, file: { .providerLanguages(providerKey: $0) },
+        providerKeys: { [unowned self] in self.providerKeys }, canWrite: { [unowned self] in self.canSave })
     lazy var providerModelCache = ProviderMetadataCache<[ProviderModel]>(
-        directory: dataDirectory, fileName: "models.json",
-        canWrite: { [unowned self] in self.canSave })
+        directory: dataDirectory, file: { .providerModels(providerKey: $0) },
+        providerKeys: { [unowned self] in self.providerKeys }, canWrite: { [unowned self] in self.canSave })
+    var providerKeys: [UUID: String] {
+        Dictionary(settings.serviceProviders.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+    }
     var providerLanguageTasks: [ProviderLanguageIdentity: Task<ProviderResult<ProviderLanguageCatalog>, Error>] = [:]
     var providerLanguageLoader: @MainActor (ServiceProvider) async throws -> ProviderResult<ProviderLanguageCatalog> = {
         try await ProviderLanguageService.catalog(for: $0)
@@ -96,7 +99,7 @@ final class MeetingStore: ObservableObject {
     /// transient: outcomes appear in the content itself, and failures use errorMessage.
     let taskActivity = TaskActivity()
     lazy var taskPerformanceCache = TaskPerformanceCache(
-        url: indexDirectory.appendingPathComponent("task-performance-v1.json"))
+        url: LibraryPaths(dataDirectory).taskPerformance)
     var managedTaskIO = ManagedTaskIO()
     let managedTaskCommands = ManagedTaskCommands()
     var managedTaskPreparation: Task<Void, Never>?
@@ -106,8 +109,8 @@ final class MeetingStore: ObservableObject {
     @Published var isPreparingToQuit = false
     var managedTaskShutdownError: String?
     lazy var managedTaskJournal = ManagedTaskJournal(
-        url: dataDirectory.appendingPathComponent("tasks.jsonl"),
-        indexURL: indexDirectory.appendingPathComponent("index.db"))
+        url: LibraryPaths(dataDirectory).tasks,
+        indexURL: IndexPaths(indexDirectory).database)
     private var managedTaskWakeObserver: ManagedTaskWakeObserver?
     /// Increments when the Mac begins to sleep. A run that sees a different value overlapped a sleep.
     private(set) var systemSleepGeneration: UInt64 = 0
@@ -119,8 +122,7 @@ final class MeetingStore: ObservableObject {
         await NetworkReadiness.waitUntilSatisfied(timeout: $0)
     }
     private var wakeRecovery: Task<Void, Never>?
-    /// Set while queued tasks may show the power-adapter wait, so ordinary text can be restored.
-    var powerAdapterWaitMayBeShown = false
+    let managedTaskAwakeTime = ManagedTaskAwakeTime()
     var processingRecordingGeneration: UInt64 = 0
     let processingRecordingOwner = UUID()
     var isSchedulingManagedTasks = false
@@ -150,7 +152,6 @@ final class MeetingStore: ObservableObject {
     var recordingLevels: RecordingLevels { recordingMeter.levels }
     let dataDirectory: URL
     let indexDirectory: URL
-    private var retiredVoiceSearchMigration: Task<Void, Never>?
     lazy var localSearch = LocalSearchController(
         directory: dataDirectory, indexDirectory: indexDirectory,
         scanActivityChanged: { [weak self] active in self?.updateSearchMaintenanceBatch(scanActive: active) })
@@ -305,7 +306,9 @@ final class MeetingStore: ObservableObject {
             dataDirectory ?? (try? preference?.resolve())
             ?? preference.map { URL(fileURLWithPath: $0.path, isDirectory: true) } ?? LibraryLocation.directory()
         self.indexDirectory =
-            preference == nil ? self.dataDirectory : LibraryFolderChoice.indexDirectory(for: self.dataDirectory)
+            preference == nil
+            ? LibraryPaths(self.dataDirectory).index.directory
+            : LibraryFolderChoice.indexDirectory(for: self.dataDirectory)
         dataEventWarnings = NotificationCenter.default.publisher(for: DataEventJournal.writeFailure)
             .receive(on: DispatchQueue.main).sink { [weak self] notification in
                 guard let self, let folder = notification.object as? URL,
@@ -324,7 +327,7 @@ final class MeetingStore: ObservableObject {
                 at: self.dataDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try LibraryFileTransaction.recover(root: self.dataDirectory)
             indexNeedsInitialRebuild = !FileManager.default.fileExists(
-                atPath: self.indexDirectory.appendingPathComponent("index.db").path)
+                atPath: IndexPaths(self.indexDirectory).database.path)
             libraryIndex = try LibraryIndex(directory: self.dataDirectory, indexDirectory: self.indexDirectory)
             do {
                 directoryIndex = try DirectoryIndex(root: self.dataDirectory, indexDirectory: self.indexDirectory)
@@ -334,19 +337,19 @@ final class MeetingStore: ObservableObject {
             }
             indexNeedsInitialRebuild = indexNeedsInitialRebuild || libraryIndex?.requiresRebuild == true
             let meetingFolders = FileManager.default.enumerator(
-                at: self.dataDirectory.appendingPathComponent("meetings"), includingPropertiesForKeys: nil,
+                at: LibraryPaths(self.dataDirectory).meetings, includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles])
             let hasMeetingFolders = meetingFolders?.nextObject() != nil
             indexNeedsInitialRebuild = indexNeedsInitialRebuild && hasMeetingFolders
             if !hasMeetingFolders { try libraryIndex?.markEmptyLibraryComplete() }
-            people = try FileEntityStorage.load(Person.self, kind: "people", directory: self.dataDirectory)
-            tags = try FileEntityStorage.load(MeetingTag.self, kind: "tags", directory: self.dataDirectory)
-            let chatsURL = self.dataDirectory.appendingPathComponent("context-chats.json")
+            people = try FileEntityStorage.load(Person.self, kind: .people, directory: self.dataDirectory)
+            tags = try FileEntityStorage.load(MeetingTag.self, kind: .tags, directory: self.dataDirectory)
+            let chatsURL = LibraryPaths(self.dataDirectory).contextChats
             if FileManager.default.fileExists(atPath: chatsURL.path) {
                 contextualChats = try JSONDecoder().decode(
                     [String: [ChatMessage]].self, from: Data(contentsOf: chatsURL))
             }
-            let settingsURL = self.dataDirectory.appendingPathComponent("settings.json")
+            let settingsURL = LibraryPaths(self.dataDirectory).settings
             if FileManager.default.fileExists(atPath: settingsURL.path) {
                 settings = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsURL))
             }
@@ -363,7 +366,7 @@ final class MeetingStore: ObservableObject {
                 notesStorage.saved[meetings[index].id] = meetings[index].notes
                 // No editor undo session exists during startup. Keep conflict-copy assets too.
                 let folder = directory(for: meetings[index].id)
-                if FileManager.default.fileExists(atPath: folder.appendingPathComponent("notes.md").path) {
+                if FileManager.default.fileExists(atPath: MeetingPaths(folder).notes.path) {
                     try? NotesImageClipboard.cleanupSaved(directory: folder, markdown: meetings[index].notes)
                 }
             }
@@ -394,7 +397,7 @@ final class MeetingStore: ObservableObject {
                     }
                 }
             }
-            if FileManager.default.fileExists(atPath: self.dataDirectory.appendingPathComponent("tasks.jsonl").path) {
+            if FileManager.default.fileExists(atPath: LibraryPaths(self.dataDirectory).tasks.path) {
                 managedTasksLoading = true
                 managedTaskPreparation = Task { [weak self] in await self?.prepareManagedTasks() }
             }
@@ -402,9 +405,6 @@ final class MeetingStore: ObservableObject {
                 center: workspaceNotifications,
                 onSleep: { [weak self] in self?.systemWillSleep() },
                 onWake: { [weak self] in self?.systemDidWake() })
-            self.powerSource.onChange = { [weak self] in
-                Task { await self?.startManagedTasks() }
-            }
             do { try AgentGuides.ensure(directory: self.dataDirectory) }
             catch { errorMessage = "Couldn’t prepare the library’s AGENTS.md. \(error.localizedDescription)" }
         }
@@ -419,6 +419,7 @@ final class MeetingStore: ObservableObject {
         isSystemAsleep = true
         wakeRecovery?.cancel()
         wakeRecovery = nil
+        Task { await saveManagedTaskAwakeTime() }
     }
 
     private func systemDidWake() {
@@ -443,25 +444,6 @@ final class MeetingStore: ObservableObject {
     /// Called after the main window's initial update. Loading publishes saved
     /// jobs and decisions together without constructing a processing provider.
     func prepareVoiceLibraryAfterLaunch() async {
-        if libraryWritable, retiredVoiceSearchMigration == nil, !isChangingLibrary, !isPreparingToQuit {
-            let directory = dataDirectory
-            let cache = indexDirectory
-            retiredVoiceSearchMigration = Task.detached(priority: .background) { [weak self] in
-                guard let self else { return }
-                do {
-                    try await LocalModelManager.shared.retireLegacyModels()
-                    try RetiredVoiceSearchMigration.removeIndexNamespace(indexDirectory: cache)
-                    try RetiredVoiceSearchMigration.removeArtifacts(directory: directory, indexDirectory: cache)
-                }
-                catch is CancellationError {}
-                catch {
-                    await MainActor.run {
-                        self.errorMessage = "Couldn’t remove retired voice search data. \(error.localizedDescription)"
-                    }
-                }
-                await MainActor.run { self.retiredVoiceSearchMigration = nil }
-            }
-        }
         await voiceLibrary.awaitLoaded()
         guard !isChangingLibrary, !isPreparingToQuit else { return }
         let library = voiceLibrary
@@ -485,8 +467,6 @@ final class MeetingStore: ObservableObject {
             guard !copyCurrent || libraryWritable else {
                 throw MeetingError.message("The current data folder is unavailable. Choose an existing library.")
             }
-            retiredVoiceSearchMigration?.cancel()
-            await retiredVoiceSearchMigration?.value
             if voiceLibrary.isLoaded { await voicePreparation.shutdown() }
             await localSearch.shutdown()
             try LocalModelManager.shared.suspendForLibraryChange()
@@ -924,7 +904,7 @@ final class MeetingStore: ObservableObject {
             let settingsData = try JSONEncoder().encode(settings)
             let persist = {
                 try ProviderCredentialPersistence.writeSettings(
-                    settingsData, to: self.dataDirectory.appendingPathComponent("settings.json"))
+                    settingsData, to: LibraryPaths(self.dataDirectory).settings)
             }
             if usesKeychain {
                 // Read failed credentials before changing any item, including keys
@@ -1601,8 +1581,6 @@ final class MeetingStore: ObservableObject {
     @discardableResult func finalizeForQuit() async -> Bool {
         isPreparingToQuit = true
         if voiceLibrary.isLoaded { await voicePreparation.shutdown() }
-        retiredVoiceSearchMigration?.cancel()
-        await retiredVoiceSearchMigration?.value
         await localSearch.shutdown()
         libraryCopyTask?.cancel()
         await libraryCopyTask?.value
@@ -1961,7 +1939,7 @@ extension MeetingStore {
                 guard !obsolete.isEmpty else { continue }
                 struct AttributedSpeakers: Decodable { var speakers: [MeetingSpeaker]? }
                 guard let folder = try? MeetingFolderLocation.resolve(id: id, directory: root),
-                    let data = try? Data(contentsOf: folder.appendingPathComponent("content.json")),
+                    let data = try? Data(contentsOf: MeetingPaths(folder).content),
                     let content = try? JSONDecoder().decode(AttributedSpeakers.self, from: data)
                 else { continue }
                 if content.speakers?.contains(where: {
@@ -1982,7 +1960,7 @@ extension MeetingStore {
                         let folder = try MeetingFolderLocation.resolve(id: id, directory: root)
                         entry = try JSONDecoder().decode(
                             MeetingListEntry.self,
-                            from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+                            from: Data(contentsOf: MeetingPaths(folder).metadata))
                     }
                     let missingAssociations = people.subtracting(entry.effectiveAssociatedPersonIDs)
                     let missingAttendance = (expectedCertain[id] ?? []).subtracting(entry.personIDs)
@@ -2028,7 +2006,7 @@ extension MeetingStore {
                     struct SpeakerMetadata: Decodable { var speakers: [MeetingSpeaker]? }
                     let folder = try MeetingFolderLocation.resolve(id: id, directory: root)
                     let metadata = try JSONDecoder().decode(
-                        SpeakerMetadata.self, from: Data(contentsOf: folder.appendingPathComponent("content.json")))
+                        SpeakerMetadata.self, from: Data(contentsOf: MeetingPaths(folder).content))
                     let restoredIDs = Set(
                         (metadata.speakers ?? []).compactMap { speaker -> UUID? in
                             if let origin = speaker.voiceReviewOrigin {

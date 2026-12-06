@@ -82,7 +82,7 @@ final class ManagedTaskJournal: @unchecked Sendable {
     }
     init(url: URL, indexURL: URL? = nil) {
         self.url = url
-        self.indexURL = indexURL ?? url.deletingLastPathComponent().appendingPathComponent("index.db")
+        self.indexURL = indexURL ?? LibraryPaths(url.deletingLastPathComponent()).index.database
     }
 
     @discardableResult func load() throws -> [ManagedTaskRecord] {

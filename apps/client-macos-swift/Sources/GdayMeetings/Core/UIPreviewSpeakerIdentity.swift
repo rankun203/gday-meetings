@@ -65,7 +65,8 @@ extension UIPreview {
                 speakerID: withoutEvidence.id, source: .microphone, associationUncertain: true),
         ]
         value.transcriptSource = .init(
-            id: UUID(), providerName: "Synthetic Live Transcription", generatedAt: value.createdAt)
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "Synthetic Live Transcription",
+            generatedAt: value.createdAt)
         value.speakerLabelSource = nil
         guard await store.updateMeeting(value) else {
             throw ServiceError("Couldn’t save the speaker review preview.")
@@ -134,7 +135,8 @@ extension UIPreview {
                 source: .microphone, sourcePlaceholder: true),
         ]
         value.transcriptSource = .init(
-            id: UUID(), providerName: "Synthetic Transcription", generatedAt: value.createdAt)
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "Synthetic Transcription",
+            generatedAt: value.createdAt)
         value.speakerLabelSource = nil
         guard await store.updateMeeting(value) else {
             throw ServiceError("Couldn’t save the transcript preview.")

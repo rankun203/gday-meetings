@@ -163,12 +163,13 @@ struct SavedLiveTranscriptTests {
         #expect(try LiveTranscriptProjection.checkpoint(at: directory) == nil)
     }
 
-    @Test func legacyOnlyTranscriptRequiresMigrationAndCannotReplayEvents() throws {
+    /// The storage migration archives earlier live files; the app never reads or replays them.
+    @Test func earlierLiveFilesAreIgnoredAndNeverReplayed() throws {
         let directory = directory()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data("Invalid event history".utf8).write(to: directory.appendingPathComponent("live-transcript-events.csv"))
-        #expect(throws: (any Error).self) { try LiveTranscriptDraft.recover(at: directory, meetingID: UUID()) }
+        #expect(try LiveTranscriptDraft.recover(at: directory, meetingID: UUID()) == nil)
         #expect(
             !FileManager.default.fileExists(atPath: directory.appendingPathComponent(TranscriptStorage.filename).path))
     }

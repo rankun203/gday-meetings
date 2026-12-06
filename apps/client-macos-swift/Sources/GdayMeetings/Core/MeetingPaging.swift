@@ -106,12 +106,12 @@ enum MeetingFolderStorage {
     static func read(id: UUID, directory: URL) throws -> Meeting {
         let folder = try MeetingFolderLocation.resolve(id: id, directory: directory)
         let entry = try JSONDecoder().decode(
-            MeetingListEntry.self, from: Data(contentsOf: folder.appendingPathComponent("metadata.json")))
+            MeetingListEntry.self, from: Data(contentsOf: MeetingPaths(folder).metadata))
         guard entry.id == id else { throw MeetingError.message("The meeting ID does not match its folder.") }
         return try read(folder: folder, entry: entry)
     }
     static func read(folder: URL, entry: MeetingListEntry) throws -> Meeting {
-        let content = folder.appendingPathComponent("content.json")
+        let content = MeetingPaths(folder).content
         var meeting =
             FileManager.default.fileExists(atPath: content.path)
             ? try JSONDecoder().decode(Meeting.self, from: Data(contentsOf: content)) : Meeting()
@@ -147,11 +147,11 @@ enum MeetingFolderStorage {
         content.transcript = []
         content.notes = ""
         content.summary = ""
-        try encoder.encode(content).write(to: folder.appendingPathComponent("content.json"), options: .atomic)
+        try encoder.encode(content).write(to: MeetingPaths(folder).content, options: .atomic)
         if writeTranscript { try TranscriptStorage.write(meeting.transcript, at: folder) }
-        try Data(meeting.summary.utf8).write(to: folder.appendingPathComponent("summary.md"), options: .atomic)
+        try Data(meeting.summary.utf8).write(to: MeetingPaths(folder).summary, options: .atomic)
         try encoder.encode(MeetingListEntry(meeting)).write(
-            to: folder.appendingPathComponent("metadata.json"), options: .atomic)
+            to: MeetingPaths(folder).metadata, options: .atomic)
     }
 }
 
@@ -162,9 +162,7 @@ extension MeetingStore {
     func containsMeeting(id: UUID) -> Bool {
         meetings.contains { $0.id == id } || (try? libraryIndex?.entry(id: id)) != nil
             || FileManager.default.fileExists(
-                atPath: MeetingFolderStorage.folder(id: id, directory: dataDirectory).appendingPathComponent(
-                    "metadata.json"
-                ).path)
+                atPath: MeetingPaths(MeetingFolderStorage.folder(id: id, directory: dataDirectory)).metadata.path)
     }
     var pendingMeetingTranscriptions: [PrivacyContext.PendingTranscription] {
         (try? libraryIndex?.pendingTranscriptions()) ?? []

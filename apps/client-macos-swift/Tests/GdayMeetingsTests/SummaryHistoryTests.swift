@@ -46,7 +46,7 @@ import Testing
         #expect(saved?.result == "Older result")
         let outputs = try history.entries.map { try SummaryGeneration.read(id: $0.id, at: folder).result }
         #expect(outputs.contains("Existing text"))
-        let bytes = try #require(try SummaryHistory.bytes(SummaryGeneration.filename(first.id), at: folder))
+        let bytes = try #require(try PrivateTranscriptFile.read(first.file, at: folder))
         #expect(!String(decoding: bytes, as: UTF8.self).contains("fixture-secret"))
     }
 
@@ -135,7 +135,7 @@ import Testing
             messages: [.init(role: "user", content: "Saved input")], bodies: [], filePaths: [], extractTodos: false)
         if completed { try await store.commitSummaryGeneration(request, result: "Saved output", meetingID: id) }
         let folder = store.directory(for: id)
-        try FileManager.default.removeItem(at: folder.appendingPathComponent(SummaryGeneration.filename(request.id)))
+        try FileManager.default.removeItem(at: MeetingPaths(folder).url(request.file))
         #expect(throws: (any Error).self) { try SummaryHistory.generation(taskID: taskID, at: folder) }
         do {
             _ = try await store.prepareSummaryGeneration(
@@ -145,7 +145,7 @@ import Testing
             Issue.record("Missing immutable requests must not be replaced")
         }
         catch {}
-        #expect(try SummaryHistory.bytes(SummaryGeneration.filename(request.id), at: folder) == nil)
+        #expect(try PrivateTranscriptFile.read(request.file, at: folder) == nil)
     }
 
     @Test func failedCommitLeavesCurrentSummaryAndHistoryUnchanged() async throws {

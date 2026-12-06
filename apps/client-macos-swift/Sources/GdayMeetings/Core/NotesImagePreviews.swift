@@ -14,24 +14,16 @@ extension NotesImageStore {
             obsolete = try values.decodeIfPresent(Set<String>.self, forKey: .obsolete) ?? []
         }
     }
-    private static func previewIndexURL(_ directory: URL) throws -> URL {
-        let url = directory.appendingPathComponent("notes-image-previews.json")
-        guard (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) == nil else {
-            throw MeetingError.message("The image preview index can’t use a symbolic link.")
-        }
-        return url
-    }
     private static func readPreviewIndex(_ directory: URL) throws -> PreviewIndex {
-        let file = try previewIndexURL(directory)
-        guard FileManager.default.fileExists(atPath: file.path) else { return PreviewIndex() }
-        return try JSONDecoder().decode(PreviewIndex.self, from: Data(contentsOf: file))
+        guard let bytes = try PrivateTranscriptFile.read(.notesImagePreviews, at: directory) else {
+            return PreviewIndex()
+        }
+        return try JSONDecoder().decode(PreviewIndex.self, from: bytes)
     }
+    /// The index is a disposable cache, so saving it is not a data event.
     private static func savePreviewIndex(_ index: PreviewIndex, directory: URL) throws {
-        let file = try previewIndexURL(directory)
-        let previous = try? Data(contentsOf: file)
-        try JSONEncoder().encode(index).write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-        DataEventJournal.recordSavedFile(file, previous: previous, directory: directory)
+        try PrivateTranscriptFile.write(
+            JSONEncoder().encode(index), file: .notesImagePreviews, at: directory, recordEvent: false)
     }
     private static func originalVersion(_ path: String, directory: URL) throws -> String {
         let file = try NotesAssets.safeURL(relativePath: path, directory: directory)

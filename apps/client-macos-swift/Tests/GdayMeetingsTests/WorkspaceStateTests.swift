@@ -24,7 +24,7 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-session-\(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let people = (0..<120).map { Person(name: "Person \($0)") }
-        try FileEntityStorage.save(people, previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save(people, previous: [], kind: .people, directory: root)
         let index = try DirectoryIndex(root: root, indexDirectory: root)
         try index.reconcile(paths: [], rebuild: true)
         let session = DirectorySession()

@@ -141,13 +141,13 @@ private actor SearchProgressCollector {
 }
 
 extension SearchCoordinator {
-    /// One provider already returns its final passage order (fused for hybrid search), so keep
-    /// it, including its tie-breaks. Several providers merge by rank, because hybrid RRF scores
-    /// and dense cosine scores are on different scales.
+    /// One provider already returns its final passage order, so keep it, including its
+    /// tie-breaks. Several providers merge by rank, because scores from different embedding
+    /// models are on different scales.
     static func semanticResults(_ snapshots: [UUID: ProviderSearchSnapshot], limit: Int) -> [FusedSearchResult] {
         if snapshots.count == 1, let snapshot = snapshots.values.first {
             return snapshot.results.prefix(limit).map {
-                .init(meetingID: $0.meetingID, score: $0.fusedScore ?? $0.scoreBreakdown?.total ?? 0, evidence: [$0])
+                .init(meetingID: $0.meetingID, score: $0.scoreBreakdown?.total ?? 0, evidence: [$0])
             }
         }
         var scores: [String: Double] = [:]

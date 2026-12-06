@@ -11,7 +11,7 @@ struct CanonicalPersonMergeCoverageTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let source = Person(name: "Source")
         let target = Person(name: "Target")
-        try FileEntityStorage.save([source, target], previous: [], kind: "people", directory: root)
+        try FileEntityStorage.save([source, target], previous: [], kind: .people, directory: root)
         let index = try LibraryIndex(directory: root)
         var meetings: [Meeting] = []
         for number in 0..<2 {
@@ -46,7 +46,7 @@ struct CanonicalPersonMergeCoverageTests {
             #expect(stored.personIDs == [expected])
             #expect(stored.speakers.first?.personID == expected)
         }
-        let storedPeople = try FileEntityStorage.load(Person.self, kind: "people", directory: root)
+        let storedPeople = try FileEntityStorage.load(Person.self, kind: .people, directory: root)
         #expect(Set(storedPeople.map(\.id)) == (duplicateFolder ? [source.id, target.id] : [target.id]))
         if !duplicateFolder { #expect(try index.count(personID: target.id) == 2) }
     }

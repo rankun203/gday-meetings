@@ -69,7 +69,7 @@ struct VoiceReferenceFeedbackTests {
                 analysis,
                 input: .init(
                     meetingID: meeting.id, audioFiles: meeting.audioFiles, audioRevisions: ["system.wav": revision]),
-                configuration: .community, directory: folder)
+                configuration: .community, providerKey: "speaker-diarization", directory: folder)
         }
         return .init(
             root: root, store: store, meeting: meeting, speaker: speaker, personID: personID, folder: folder,

@@ -15,12 +15,16 @@ struct SummaryHistory: Codable {
         var acceptedAt: Date?
         var prepared: Bool? = true
         var completedAt: Date?
+        /// The summary provider's key, which locates the generation record. Edited and
+        /// preserved summaries have none; their records are in `history/summaries/`.
+        var providerKey: String?
         var providerName: String
+
+        var file: MeetingFile { .summaryGeneration(providerKey: providerKey, id: id) }
     }
 
-    static let filename = "summary-history.json"
     static func read(at directory: URL) throws -> Self {
-        let bytes = try bytes(filename, at: directory)
+        let bytes = try PrivateTranscriptFile.read(.summaryHistory, at: directory)
         let value = try bytes.map { try JSONDecoder().decode(Self.self, from: $0) } ?? Self()
         guard value.version == 1 else {
             throw ServiceError("The saved summary history uses an unsupported format.")
@@ -28,21 +32,15 @@ struct SummaryHistory: Codable {
         return value
     }
 
-    static func bytes(_ name: String, at directory: URL) throws -> Data? {
-        try PrivateTranscriptFile.validatePath(name: name, at: directory)
-        let url = directory.appendingPathComponent(name)
-        return FileManager.default.fileExists(atPath: url.path) ? try Data(contentsOf: url) : nil
-    }
-
     static func generation(taskID: UUID, at directory: URL) throws -> SummaryGeneration? {
         guard let entry = try read(at: directory).entries.first(where: { $0.taskID == taskID }) else { return nil }
-        guard try bytes(SummaryGeneration.filename(entry.id), at: directory) != nil else {
+        guard try PrivateTranscriptFile.read(entry.file, at: directory) != nil else {
             guard entry.prepared == false, entry.completedAt == nil else {
                 throw ServiceError("The saved summary version is missing.")
             }
             return nil
         }
-        return try SummaryGeneration.read(id: entry.id, at: directory)
+        return try SummaryGeneration.read(entry, at: directory)
     }
 }
 
@@ -54,6 +52,7 @@ struct SummaryGeneration: Codable, Identifiable {
     var createdAt: Date
     var acceptedAt: Date?
     var providerID: UUID?
+    var providerKey: String?
     var providerName: String
     var model: String?
     var endpoint: String?
@@ -78,9 +77,19 @@ struct SummaryGeneration: Codable, Identifiable {
         return components.string
     }
 
-    static func filename(_ id: UUID) -> String { "summary-generation-\(id.uuidString).json" }
+    var file: MeetingFile { .summaryGeneration(providerKey: providerKey, id: id) }
+
+    /// Finds the record through its history entry, which names its provider folder.
     static func read(id: UUID, at directory: URL) throws -> Self {
-        guard let bytes = try SummaryHistory.bytes(filename(id), at: directory) else {
+        guard let entry = try SummaryHistory.read(at: directory).entries.first(where: { $0.id == id }) else {
+            throw ServiceError("The saved summary version is missing.")
+        }
+        return try read(entry, at: directory)
+    }
+
+    static func read(_ entry: SummaryHistory.Entry, at directory: URL) throws -> Self {
+        let id = entry.id
+        guard let bytes = try PrivateTranscriptFile.read(entry.file, at: directory) else {
             throw ServiceError("The saved summary version is missing.")
         }
         let value = try JSONDecoder().decode(Self.self, from: bytes)
@@ -93,7 +102,7 @@ struct SummaryGeneration: Codable, Identifiable {
     var entry: SummaryHistory.Entry {
         .init(
             id: id, generation: generation, taskID: taskID, createdAt: createdAt, acceptedAt: acceptedAt,
-            completedAt: completedAt, providerName: providerName)
+            completedAt: completedAt, providerKey: providerKey, providerName: providerName)
     }
 }
 
@@ -110,6 +119,7 @@ extension MeetingStore {
                     .init(
                         id: UUID(), generation: history.nextGeneration, taskID: task.id,
                         createdAt: Date(), acceptedAt: task.createdAt, prepared: false,
+                        providerKey: settings.serviceProviders.first { $0.id == task.providerID }?.key,
                         providerName: task.providerName ?? "Summary"))
                 history.nextGeneration += 1
                 return await performCanonicalSave(
@@ -175,7 +185,8 @@ extension MeetingStore {
                     id: reservation?.id ?? UUID(), generation: reservation?.generation ?? history.nextGeneration,
                     taskID: taskID, createdAt: Date(),
                     acceptedAt: acceptedAt,
-                    providerID: provider.id, providerName: provider.name, model: provider.model,
+                    providerID: provider.id, providerKey: provider.key, providerName: provider.name,
+                    model: provider.model,
                     endpoint: SummaryGeneration.endpointDescription(provider.endpoint),
                     endpointFingerprint: SummaryGeneration.endpointFingerprint(provider.endpoint),
                     messages: messages, bodies: bodies, filePaths: filePaths, extractTodos: extractTodos)
@@ -205,10 +216,12 @@ extension MeetingStore {
     ) throws -> [CanonicalMeetingArtifact] {
         let folder = directory(for: meetingID)
         let values =
-            [(SummaryHistory.filename, try JSONEncoder().encode(history))]
-            + (try generations.map { (SummaryGeneration.filename($0.id), try JSONEncoder().encode($0)) })
-        return try values.map { name, data in
-            .init(meetingID: meetingID, name: name, data: data, previous: try SummaryHistory.bytes(name, at: folder))
+            [(MeetingFile.summaryHistory, try JSONEncoder().encode(history))]
+            + (try generations.map { ($0.file, try JSONEncoder().encode($0)) })
+        return try values.map { file, data in
+            .init(
+                meetingID: meetingID, path: file.relativePath, data: data,
+                previous: try PrivateTranscriptFile.read(file, at: folder))
         }
     }
 

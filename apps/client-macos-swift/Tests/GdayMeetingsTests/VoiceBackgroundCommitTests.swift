@@ -510,9 +510,13 @@ struct VoiceBackgroundCommitTests {
             modelRevision: "synthetic", ranges: [.init(track: "track0", label: "A", start: 0, end: 2)],
             speakers: [speaker], trackSources: ["track0": "system"])
         let completion = try SpeakerLabelCompletion(
-            result: result, meeting: meeting, folder: folder, files: [], revisions: [:], fileCount: 1)
+            result: result, meeting: meeting, providerKey: "speaker-diarization", folder: folder, files: [],
+            revisions: [:], fileCount: 1)
         #expect(completion.isCurrent(folder: folder))
-        try Data("{}".utf8).write(to: folder.appendingPathComponent("transcript-revisions.json"))
+        let revisions = MeetingPaths(folder).url(.transcriptRevisions)
+        try FileManager.default.createDirectory(
+            at: revisions.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: revisions)
         #expect(!completion.isCurrent(folder: folder))
     }
 

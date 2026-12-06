@@ -76,7 +76,9 @@ import Testing
         let provider = llm()
         let removed = llm()
         let models = [ProviderModel(id: "openai/gpt-4o", name: nil)]
-        let cache = ProviderMetadataCache<[ProviderModel]>(directory: directory, fileName: "models.json")
+        let keys = [provider.id: provider.key, removed.id: "openai-2"]
+        let cache = ProviderMetadataCache<[ProviderModel]>(
+            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
         cache.store(
             .init(providerID: removed.id, fingerprint: "old", value: models, fetchedAt: Date()),
             keeping: [provider.id, removed.id])
@@ -85,7 +87,8 @@ import Testing
             .init(providerID: provider.id, fingerprint: fingerprint, value: models, fetchedAt: Date()),
             keeping: [provider.id])
 
-        let reloaded = ProviderMetadataCache<[ProviderModel]>(directory: directory, fileName: "models.json")
+        let reloaded = ProviderMetadataCache<[ProviderModel]>(
+            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
         #expect(reloaded.entry(providerID: provider.id, fingerprint: fingerprint)?.value == models)
         #expect(reloaded.entry(providerID: removed.id, fingerprint: "old") == nil)
         var moved = provider
@@ -96,7 +99,7 @@ import Testing
         #expect(ProviderModelList.fingerprint(rekeyed) == fingerprint)
         // The file holds neither the key nor the endpoint.
         let file = try String(
-            contentsOf: directory.appendingPathComponent("providers/\(provider.id.uuidString)/models.json"),
+            contentsOf: directory.appendingPathComponent("providers/\(provider.key)/models.json"),
             encoding: .utf8)
         #expect(!file.contains("synthetic") && !file.contains("openrouter"))
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("models.json").path))
@@ -124,8 +127,11 @@ import Testing
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let id = UUID()
-        let models = ProviderMetadataCache<[ProviderModel]>(directory: directory, fileName: "models.json")
-        let languages = ProviderMetadataCache<[String]>(directory: directory, fileName: "languages.json")
+        let keys = [id: "openai"]
+        let models = ProviderMetadataCache<[ProviderModel]>(
+            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
+        let languages = ProviderMetadataCache<[String]>(
+            directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { keys })
         languages.store(
             .init(providerID: id, fingerprint: "languages", value: ["en"], fetchedAt: Date()), keeping: [id])
         let entry = ProviderMetadataCache<[ProviderModel]>.Entry(
@@ -134,8 +140,10 @@ import Testing
         #expect(models.entry(providerID: id, fingerprint: "models") == nil)
         models.store(entry, keeping: [id])
         models.store(entry, keeping: [])
-        let reopenedModels = ProviderMetadataCache<[ProviderModel]>(directory: directory, fileName: "models.json")
-        let reopenedLanguages = ProviderMetadataCache<[String]>(directory: directory, fileName: "languages.json")
+        let reopenedModels = ProviderMetadataCache<[ProviderModel]>(
+            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
+        let reopenedLanguages = ProviderMetadataCache<[String]>(
+            directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { keys })
         #expect(reopenedModels.entry(providerID: id, fingerprint: "models") == nil)
         #expect(reopenedLanguages.entry(providerID: id, fingerprint: "languages")?.value == ["en"])
     }
@@ -145,9 +153,10 @@ import Testing
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let cache = ProviderMetadataCache<[ProviderModel]>(
-        directory: directory, fileName: "models.json", canWrite: { false })
     let id = UUID()
+    let cache = ProviderMetadataCache<[ProviderModel]>(
+        directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { [id: "openai"] },
+        canWrite: { false })
     cache.store(.init(providerID: id, fingerprint: "f", value: [], fetchedAt: Date()), keeping: [id])
     #expect(cache.entry(providerID: id, fingerprint: "f") != nil)
     #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("providers").path))

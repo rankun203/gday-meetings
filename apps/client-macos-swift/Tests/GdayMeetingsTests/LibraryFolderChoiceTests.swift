@@ -20,24 +20,20 @@ struct LibraryFolderChoiceTests {
         let bytes = Data(repeating: 7, count: 100_000)
         try bytes.write(to: meeting.appendingPathComponent("audio.wav"))
         try Data("{}".utf8).write(to: meeting.appendingPathComponent("metadata.json"))
-        try Data("index".utf8).write(to: source.appendingPathComponent("index.db"))
-        let recoveredIndexes = [
-            "index.db.corrupt-example", "index.db-wal.corrupt-example", "tasks-index.sqlite-shm.corrupt-example",
-        ]
-        for name in recoveredIndexes { try Data("cache".utf8).write(to: source.appendingPathComponent(name)) }
-        let models = source.appendingPathComponent("LocalModels/synthetic/revision")
+        let index = LibraryPaths(source).index
+        try FileManager.default.createDirectory(at: index.directory, withIntermediateDirectories: true)
+        try Data("index".utf8).write(to: index.database)
+        try Data("cache".utf8).write(to: index.directory.appendingPathComponent("index.db.corrupt-example"))
+        let models = source.appendingPathComponent("models/synthetic/revision")
         try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
         try bytes.write(to: models.appendingPathComponent("model.bin"))
         try LibraryFolderChoice.copyLibrary(from: source, to: target) { _ in }
         #expect(
-            try Data(contentsOf: target.appendingPathComponent("LocalModels/synthetic/revision/model.bin")) == bytes)
+            try Data(contentsOf: target.appendingPathComponent("models/synthetic/revision/model.bin")) == bytes)
         #expect(try Data(contentsOf: target.appendingPathComponent("meetings/example/audio.wav")) == bytes)
         #expect(try Data(contentsOf: meeting.appendingPathComponent("audio.wav")) == bytes)
-        #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent("index.db").path))
-        for name in recoveredIndexes {
-            #expect(!FileManager.default.fileExists(atPath: target.appendingPathComponent(name).path))
-            #expect(FileManager.default.fileExists(atPath: source.appendingPathComponent(name).path))
-        }
+        #expect(!FileManager.default.fileExists(atPath: LibraryPaths(target).index.directory.path))
+        #expect(FileManager.default.fileExists(atPath: index.database.path))
         #expect(try LibraryFolderChoice.inspect(target, current: source) == .library)
         #expect(
             !(try FileManager.default.contentsOfDirectory(atPath: root.path)).contains { $0.hasPrefix(".gday-copy-") })
@@ -69,7 +65,7 @@ struct LibraryFolderChoiceTests {
         let index = try LibraryIndex(directory: root, indexDirectory: indexRoot)
         try index.markEmptyLibraryComplete()
         #expect(FileManager.default.fileExists(atPath: indexRoot.appendingPathComponent("index.db").path))
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("index.db").path))
+        #expect(!FileManager.default.fileExists(atPath: LibraryPaths(root).index.database.path))
         #expect(LibraryFolderChoice.indexDirectory(for: root) != root)
         try FileManager.default.removeItem(at: root)
         #expect(throws: (any Error).self) { try preference.resolve() }

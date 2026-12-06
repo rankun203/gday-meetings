@@ -47,7 +47,8 @@ struct AudioAnalysisArtifactTests {
         let audio = [AnalysisAudioReference(trackID: "track0", source: "system", revision: "first")]
         let artifact = try #require(
             try AudioAnalysisArtifacts.source(meeting: meeting, audio: audio, directory: folder))
-        try artifact.data.write(to: folder.appendingPathComponent(artifact.name))
+        #expect(artifact.path.hasPrefix("providers/\(ProviderKey.thisMac)/transcriptions/"))
+        try PrivateTranscriptFile.write(artifact.data, path: artifact.path, at: folder, recordEvent: false)
         meeting.transcript[0].text = "Edited text"
         #expect(
             try AudioAnalysisArtifacts.source(meeting: meeting, audio: audio, directory: folder)?.data == artifact.data)

@@ -25,10 +25,9 @@ extension UIPreview {
         switch scenario {
         case .empty, .current:
             for entry in history.entries {
-                try FileManager.default.removeItem(
-                    at: folder.appendingPathComponent(SummaryGeneration.filename(entry.id)))
+                try FileManager.default.removeItem(at: MeetingPaths(folder).url(entry.file))
             }
-            try FileManager.default.removeItem(at: folder.appendingPathComponent(SummaryHistory.filename))
+            try FileManager.default.removeItem(at: MeetingPaths(folder).url(.summaryHistory))
             if scenario == .empty, var meeting = store.meeting(id: meetingID) {
                 meeting.summary = ""
                 guard await store.updateMeeting(meeting) else {
@@ -37,11 +36,11 @@ extension UIPreview {
             }
         case .error:
             try Data("Invalid synthetic history".utf8).write(
-                to: folder.appendingPathComponent(SummaryHistory.filename), options: .atomic)
+                to: MeetingPaths(folder).url(.summaryHistory), options: .atomic)
         case .selectionError:
             for entry in history.entries {
                 try Data("Invalid synthetic summary".utf8).write(
-                    to: folder.appendingPathComponent(SummaryGeneration.filename(entry.id)), options: .atomic)
+                    to: MeetingPaths(folder).url(entry.file), options: .atomic)
             }
         }
     }

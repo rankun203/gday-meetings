@@ -71,8 +71,8 @@ private struct DataSettingsContent: View {
                     Button("Rebuild Library Index") { store.libraryMonitor?.rebuild() }
                         .disabled(status.isBuilding || store.isChangingLibrary)
                 }
-                if store.indexDirectory != store.dataDirectory {
-                    Text("Local index: \(store.indexDirectory.appendingPathComponent("index.db").path)")
+                if store.indexDirectory != LibraryPaths(store.dataDirectory).index.directory {
+                    Text("Local index: \(IndexPaths(store.indexDirectory).database.path)")
                         .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 }
                 if status.isBuilding {

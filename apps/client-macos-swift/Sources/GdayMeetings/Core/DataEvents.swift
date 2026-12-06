@@ -145,14 +145,14 @@ struct MeetingDataEvent: Codable, Identifiable, Equatable, Sendable {
 }
 
 /// Append-only per-meeting history. A damaged or interrupted line cannot hide later events.
+/// Paths recorded in events are historical and are never rewritten after a layout change.
 enum DataEventJournal {
-    static let filename = "data-events.jsonl"
     private static let lock = NSLock()
     static func append(_ event: MeetingDataEvent, directory: URL) throws {
         lock.lock()
         defer { lock.unlock() }
-        let file = directory.appendingPathComponent(filename)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = try PrivateTranscriptFile.prepareParents(MeetingFile.dataEvents.relativePath, at: directory)
         if !FileManager.default.fileExists(atPath: file.path) {
             guard
                 FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
@@ -179,20 +179,20 @@ enum DataEventJournal {
         try handle.write(contentsOf: line)
     }
     static func read(directory: URL) throws -> [MeetingDataEvent] {
-        let file = directory.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard let bytes = try PrivateTranscriptFile.read(.dataEvents, at: directory) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
         return latestRevisions(
-            try Data(contentsOf: file).split(separator: 10).compactMap {
+            bytes.split(separator: 10).compactMap {
                 try? decoder.decode(MeetingDataEvent.self, from: Data($0))
             })
     }
     static func fileChanged(_ file: URL, previous: Data?, directory: URL? = nil) throws {
-        guard file.lastPathComponent != filename, let current = try? Data(contentsOf: file), current != previous else {
-            return
-        }
         let folder = directory ?? file.deletingLastPathComponent()
+        // The journal never records its own appends.
+        guard file.standardizedFileURL != MeetingPaths(folder).url(.dataEvents).standardizedFileURL,
+            let current = try? Data(contentsOf: file), current != previous
+        else { return }
         let path =
             file.path.hasPrefix(folder.path + "/")
             ? String(file.path.dropFirst(folder.path.count + 1)) : file.lastPathComponent
@@ -244,9 +244,9 @@ extension DataFlow {
 
 extension MeetingStore {
     func summaryDataFilePaths(_ meeting: Meeting, messages: [LLMMessage]) -> [String] {
-        var paths = ["metadata.json", "content.json"]
-        if !meeting.notes.isEmpty { paths.append("notes.md") }
-        if !meeting.transcript.isEmpty { paths.append("transcript.jsonl") }
+        var paths = [MeetingFile.metadata.relativePath, MeetingFile.content.relativePath]
+        if !meeting.notes.isEmpty { paths.append(MeetingFile.notes.relativePath) }
+        if !meeting.transcript.isEmpty { paths.append(MeetingFile.transcript.relativePath) }
         paths += messages.flatMap { $0.images ?? [] }.map(\.path)
         return paths
     }
@@ -316,11 +316,12 @@ extension DataEventJournal {
         let unreadableLines: Int
     }
     static func history(directory: URL) throws -> History {
-        let file = directory.appendingPathComponent(filename)
-        guard FileManager.default.fileExists(atPath: file.path) else { return History(events: [], unreadableLines: 0) }
+        guard let bytes = try PrivateTranscriptFile.read(.dataEvents, at: directory) else {
+            return History(events: [], unreadableLines: 0)
+        }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .millisecondsSince1970
-        let lines = try Data(contentsOf: file).split(separator: 10)
+        let lines = bytes.split(separator: 10)
         let events = lines.compactMap { try? decoder.decode(MeetingDataEvent.self, from: Data($0)) }
         return History(events: latestRevisions(events), unreadableLines: lines.count - events.count)
     }

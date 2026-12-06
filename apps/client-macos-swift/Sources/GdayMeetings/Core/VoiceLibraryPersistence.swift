@@ -51,7 +51,7 @@ final class VoiceLibraryPersistence {
         throws
     {
         writeOverride = write
-        directory = libraryDirectory.appendingPathComponent("voice-library", isDirectory: true)
+        directory = LibraryPaths(libraryDirectory).voiceLibrary
         self.writable = writable
         let manager = FileManager.default
         if !manager.fileExists(atPath: directory.appendingPathComponent("state.json").path),

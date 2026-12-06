@@ -11,9 +11,11 @@ import Testing
         let id = await store.createMeeting(title: "History")
         var meeting = try #require(store.meeting(id: id))
         let first = TranscriptSource(
-            id: UUID(), providerName: "RunPod A", generatedAt: Date(timeIntervalSince1970: 100))
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "RunPod A",
+            generatedAt: Date(timeIntervalSince1970: 100))
         let second = TranscriptSource(
-            id: UUID(), providerName: "RunPod B", generatedAt: Date(timeIntervalSince1970: 200))
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "RunPod B",
+            generatedAt: Date(timeIntervalSince1970: 200))
         meeting.transcriptSource = first
         meeting.transcript = [.init(text: "First")]
         #expect(await store.updateMeeting(meeting))
@@ -44,7 +46,8 @@ import Testing
         var third = try #require(store.meeting(id: id))
         #expect(store.preserveTranscript(third))
         third.transcriptSource = .init(
-            id: UUID(), providerName: "RunPod B", generatedAt: Date(timeIntervalSince1970: 300))
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "RunPod B",
+            generatedAt: Date(timeIntervalSince1970: 300))
         #expect(await store.updateMeeting(third))
         #expect(
             TranscriptRevisions.choices(
@@ -67,7 +70,8 @@ import Testing
         #expect(await store.adoptLiveTranscript(draft, replacing: true))
         #expect(store.meeting(id: id)?.transcriptSource == source)
         var providerVersion = try #require(store.meeting(id: id))
-        providerVersion.transcriptSource = .init(id: UUID(), providerName: "RunPod", generatedAt: Date())
+        providerVersion.transcriptSource = .init(
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "RunPod", generatedAt: Date())
         #expect(await store.updateMeeting(providerVersion))
         #expect(await store.adoptLiveTranscript(draft, replacing: true))
         #expect(store.meeting(id: id)?.transcriptSource == source)

@@ -55,7 +55,8 @@ import Testing
         store.settings.transcriptionProviderID = newer.id
         var meeting = Meeting()
         meeting.transcriptionAttempt = ProviderTranscriptionAttempt(
-            providerID: old.id, endpoint: old.endpoint, kind: old.kind, title: meeting.title, taskID: "saved-job")
+            providerID: old.id, providerKey: "runpod", endpoint: old.endpoint, kind: old.kind, title: meeting.title,
+            taskID: "saved-job")
         #expect(try store.transcriptionProvider(for: meeting).id == old.id)
         old.endpoint = "https://changed.example/v2/endpoint"
         store.settings.serviceProviders = [old, newer]
@@ -68,7 +69,8 @@ import Testing
         let meeting = try #require(store.meetings.first { $0.id == id })
         let generated = [TranscriptSegment(start: 1.5, end: 3.0, speaker: "Speaker A", text: "Generated text")]
         let attempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://example.test", kind: .runpod, title: meeting.title,
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://example.test", kind: .runpod,
+            title: meeting.title,
             originalTranscript: [], result: generated)
         try await store.saveTranscriptionAttempt(attempt, meetingID: meeting.id)
         var edited = try #require(store.meetings.first)
@@ -98,7 +100,8 @@ import Testing
         let store = try store()
         let id = await store.createMeeting(title: "Live then provider")
         var meeting = try #require(store.meeting(id: id))
-        let liveSource = TranscriptSource(id: UUID(), providerName: "This Mac", generatedAt: Date())
+        let liveSource = TranscriptSource(
+            id: UUID(), providerKey: ProviderKey.thisMac, providerName: "This Mac", generatedAt: Date())
         meeting.transcript = [.init(text: "Live words")]
         meeting.transcriptSource = liveSource
         meeting.liveTranscriptAdopted = true
@@ -107,7 +110,8 @@ import Testing
         let other = try #require(store.meeting(id: otherID))
         let result = [TranscriptSegment(text: "Provider words")]
         let attempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://example.test", kind: .runpod, title: meeting.title,
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://example.test", kind: .runpod,
+            title: meeting.title,
             originalTranscript: meeting.transcript, result: result)
         try await store.saveTranscriptionResult(result, attempt: attempt, meetingID: id)
         let applied = try #require(store.meeting(id: id))

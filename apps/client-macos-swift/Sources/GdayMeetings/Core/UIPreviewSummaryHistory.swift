@@ -6,7 +6,7 @@ extension UIPreview {
         let firstDate = meeting.createdAt.addingTimeInterval(-3600)
         let first = SummaryGeneration(
             id: UUID(), generation: 1, createdAt: firstDate,
-            providerName: "Preview Provider", model: "Preview Model",
+            providerKey: "openai", providerName: "Preview Provider", model: "Preview Model",
             messages: [], bodies: [], filePaths: [], extractTodos: false,
             result: """
                 ### Key points
@@ -20,15 +20,14 @@ extension UIPreview {
                 """, completedAt: firstDate.addingTimeInterval(10))
         let second = SummaryGeneration(
             id: UUID(), generation: 2, createdAt: meeting.createdAt,
-            providerName: "Preview Provider", model: "Preview Model",
+            providerKey: "openai", providerName: "Preview Provider", model: "Preview Model",
             messages: [], bodies: [], filePaths: [], extractTodos: false,
             result: meeting.summary, completedAt: meeting.createdAt.addingTimeInterval(10))
         let history = SummaryHistory(nextGeneration: 3, currentID: second.id, entries: [first.entry, second.entry])
         let encoder = JSONEncoder()
         for generation in [first, second] {
-            try encoder.encode(generation).write(
-                to: folder.appendingPathComponent(SummaryGeneration.filename(generation.id)), options: .atomic)
+            try PrivateTranscriptFile.write(encoder.encode(generation), file: generation.file, at: folder)
         }
-        try encoder.encode(history).write(to: folder.appendingPathComponent(SummaryHistory.filename), options: .atomic)
+        try PrivateTranscriptFile.write(encoder.encode(history), file: .summaryHistory, at: folder)
     }
 }

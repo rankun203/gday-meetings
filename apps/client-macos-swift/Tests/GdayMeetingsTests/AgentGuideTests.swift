@@ -132,7 +132,9 @@ struct AgentGuideTests {
         try Data(custom.utf8).write(to: root)
         _ = MeetingStore(dataDirectory: folder)
         #expect(
-            try AgentGuides.read(directory: folder) == custom + "\n\n" + AgentGuides.canonicalTranscriptFormat + "\n")
+            try AgentGuides.read(directory: folder)
+                == custom + "\n\n" + AgentGuides.canonicalTranscriptFormat + "\n\n\n" + AgentGuides.storageLayout + "\n"
+        )
         #expect(try !AgentGuides.ensure(directory: folder))
     }
 

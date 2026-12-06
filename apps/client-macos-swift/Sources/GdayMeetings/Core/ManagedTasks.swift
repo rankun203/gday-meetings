@@ -50,6 +50,9 @@ struct ManagedTaskRecord: Identifiable, Codable, Equatable, Sendable {
     var queuePriority: Int64 = 0
     var attentionAcknowledged: Bool?
     var timeline: [TaskAttemptEvent]?
+    /// The library's awake-time ledger value when this task's timeout budget started. Missing means
+    /// zero, the ledger's origin. Only the journal write path sets it, so a stale copy cannot change it.
+    var awakeBudgetStart: Double?
     var key: BackgroundJob.Key { .init(kind: kind, scope: .meeting(meetingID)) }
 }
 
@@ -232,9 +235,21 @@ extension MeetingStore {
             }
             // Finish cancellation before a replacement can use the same background-job key.
             // Completion requests a fresh scan, which admits the newest saved source.
+            localSearch.restartedIndexTasks.insert(active.id)
             await cancelManagedTaskCommand(id: active.id, userInitiated: false)
             scheduleSearchIndexing()
             return nil
+        }
+        if kind == .searchIndex {
+            // Index once the meeting's content has settled. Producer admission shares this
+            // command queue, and the producer's settlement requests the next scan.
+            do {
+                guard try await meetingsAwaitingContent([meeting.id]).isEmpty else { return nil }
+            }
+            catch {
+                managedTaskJournalError = "Couldn’t read tasks. \(error.localizedDescription)"
+                return nil
+            }
         }
         if automatically, let sourceRevision {
             do {
@@ -462,6 +477,15 @@ extension MeetingStore {
 
     /// Journal first: provider work must not start from an uncommitted intent.
     @discardableResult func saveManagedTask(_ proposed: ManagedTaskRecord) async -> Bool {
+        await saveManagedTask(proposed, requiringSettledContent: false) == .saved
+    }
+
+    enum ManagedTaskSave { case saved, heldByContentWriters, failed }
+
+    /// With `requiringSettledContent`, the write happens only if no content writer of the meeting
+    /// is unfinished. The check and the write share one journal operation, and writer admission
+    /// writes through the same queue, so a writer admitted just before is always seen.
+    func saveManagedTask(_ proposed: ManagedTaskRecord, requiringSettledContent: Bool) async -> ManagedTaskSave {
         var normalized = proposed
         if normalized.state != .running { normalized.progressDetails = nil }
         let proposed = normalized
@@ -469,19 +493,31 @@ extension MeetingStore {
         var previous = managedTask(id: proposed.id)
         let initialProgress = previous?.progressDetails
         if task.isPreview { task.recordTransition(from: managedTask(id: proposed.id)) }
+        await loadManagedTaskAwakeTime()
+        let ledger = managedTaskAwakeLedger
         do {
             guard libraryWritable else { throw ServiceError("The meeting library is read-only.") }
             if !task.isPreview {
                 let journal = managedTaskJournal
-                let result = try await managedTaskIO.perform {
+                let checked = try await managedTaskIO.perform {
+                    () -> (ManagedTaskRecord?, ManagedTaskRecord)? in
+                    if requiringSettledContent,
+                        try !RecordingPipeline.unsettledContentTasks(in: journal, meetingIDs: [proposed.meetingID])
+                            .isEmpty
+                    {
+                        return nil
+                    }
                     let previous = try journal.query(
                         where: "id=" + ManagedTaskIndex.literal(proposed.id.uuidString), limit: 1
                     ).first
                     var transitioned = proposed
                     transitioned.recordTransition(from: previous)
+                    transitioned.awakeBudgetStart = ManagedTaskRecord.awakeBudgetStart(
+                        previous: previous, next: transitioned, ledger: ledger)
                     try journal.upsert(transitioned)
                     return (previous, transitioned)
                 }
+                guard let result = checked else { return .heldByContentWriters }
                 task = result.1
                 previous = result.0
                 if let previous = result.0 {
@@ -520,16 +556,18 @@ extension MeetingStore {
             cacheManagedTask(task)
             updateSearchMaintenanceBatch()
             invalidateTaskHistory(previous: previous, current: task)
+            noteContentTaskTransition(previous: previous, current: task)
+            if task.countsAwakeTime { startManagedTaskAwakeTime() }
             managedTaskRevision += 1
             if !task.state.isActive && managedTaskOperations[task.id] == nil {
                 for waiter in managedTaskWaiters.removeValue(forKey: task.id) ?? [] { waiter.resume() }
             }
-            return true
+            return .saved
         }
         catch {
             managedTaskJournalError = "Couldn’t save tasks. \(error.localizedDescription)"
             if isPreparingToQuit { managedTaskShutdownError = managedTaskJournalError }
-            return false
+            return .failed
         }
     }
 
@@ -588,13 +626,9 @@ extension MeetingStore {
                 ? Self.maximumConcurrentTranscriptions
                 : kind == .searchIndex
                     ? 1 : kind == .diarization ? Self.maximumConcurrentSpeakerLabeling : Self.maximumConcurrentSummaries
-            if kind == .diarization { await markTasksWaitingForPowerAdapter() }
             while true {
                 let running = managedTasks.filter { $0.kind == kind && $0.state == .running && !$0.isPreview }.count
                 guard running < limit else { break }
-                // Waiting tasks are filtered out rather than skipped so they never block tasks behind them.
-                let waitsForPower = automaticDiarizationWaitsForPowerAdapter
-                let diarizationEnabled = settings.automaticDiarizationEnabled
                 let suspendedBatch = searchRebuildPendingCancellation
                 let excludedMeetings = deletingMeetingIDs.map { ManagedTaskIndex.literal($0.uuidString) }.joined(
                     separator: ",")
@@ -604,11 +638,7 @@ extension MeetingStore {
                     candidates = try await runnableManagedTasks(
                         kind: kind, limit: limit - running,
                         excluding: deletionPredicate,
-                        admitting: {
-                            !(waitsForPower
-                                && Self.waitsForPowerAdapter($0, automaticDiarizationEnabled: diarizationEnabled))
-                                && (suspendedBatch == nil || $0.batchID != suspendedBatch)
-                        })
+                        admitting: { suspendedBatch == nil || $0.batchID != suspendedBatch })
                 }
                 catch {
                     managedTaskJournalError = "Couldn’t read tasks. \(error.localizedDescription)"
@@ -621,13 +651,6 @@ extension MeetingStore {
                 guard !candidates.isEmpty else { break }
                 for candidate in candidates {
                     guard !deletingMeetingIDs.contains(candidate.meetingID) else { continue }
-                    // The power source can change while candidates are read; the next pass filters it.
-                    if automaticDiarizationWaitsForPowerAdapter,
-                        Self.waitsForPowerAdapter(
-                            candidate, automaticDiarizationEnabled: settings.automaticDiarizationEnabled)
-                    {
-                        continue
-                    }
                     if [.searchIndex, .diarization].contains(kind),
                         recordingID != nil || isStartingRecording || isFinalizingRecording
                     {
@@ -653,7 +676,13 @@ extension MeetingStore {
                     task.state = .running
                     task.progress = "Starting…"
                     task.progressDetails = TaskProgress(phase: "Starting…")
-                    guard await saveManagedTask(task) else {
+                    // Search starts only if no content writer was admitted since it was selected.
+                    switch await saveManagedTask(task, requiringSettledContent: kind == .searchIndex) {
+                    case .saved: break
+                    case .heldByContentWriters:
+                        cacheManagedTask(candidate)
+                        continue
+                    case .failed:
                         failUncommittedTask(task)
                         return
                     }
@@ -719,18 +748,16 @@ extension MeetingStore {
                     message: "Skipped because this step is turned off.")
                 return
             }
-            if let reason = try await pipelineNoDataReason(task, meeting: meeting) {
+            if let skip = try await pipelineSkip(task, meeting: meeting) {
                 try Task.checkCancellation()
-                let dependencies = try await pipelineDependencyRecords(task)
-                let awaitingSummary =
-                    task.kind == .todoExtraction
-                    && dependencies.contains {
-                        $0.kind == .summary && $0.pipelineOutcome != .disabled
-                            && ($0.state != .completed || $0.pipelineOutcome == .noData)
-                    }
                 await completeManagedTask(
-                    id, state: .completed, recovery: .none, message: reason,
-                    outcome: awaitingSummary ? .noSummaryResult : .noData)
+                    id, state: .completed, recovery: .none, message: skip.reason, outcome: skip.outcome)
+                return
+            }
+            // Checked when the task starts, so the power source at that moment decides.
+            if automaticDiarizationSkipsOnBattery, Self.skipsOnBattery(task) {
+                await completeManagedTask(
+                    id, state: .completed, recovery: .none, message: Self.batterySkipMessage, outcome: .noData)
                 return
             }
             switch task.kind {
@@ -781,6 +808,10 @@ extension MeetingStore {
                     // Cancellation cannot undo a result already committed with its receipt.
                     await completeManagedTask(id, state: .completed, recovery: .none)
                 }
+                else if managedTaskAwakeTime.timedOut.remove(id) != nil {
+                    await completeManagedTask(
+                        id, state: .failed, recovery: .manual, message: ManagedTaskAwakeTime.timeoutMessage)
+                }
                 else if task.kind == .searchIndex,
                     managedMaintenancePauseRequests.contains(id),
                     !managedTaskStopRequests.contains(id)
@@ -799,7 +830,8 @@ extension MeetingStore {
                     await completeManagedTask(
                         id, state: .cancelled, recovery: .manual,
                         message: task.kind == .searchIndex
-                            ? "Search indexing stopped."
+                            ? (localSearch.restartedIndexTasks.contains(id) && !managedTaskStopRequests.contains(id)
+                                ? ManagedTaskRecord.searchIndexRestartedMessage : "Search indexing stopped.")
                             : task.kind == .diarization
                                 ? "Speaker diarization cancelled. The current transcript was kept."
                                 : "Stopped waiting on this Mac. The provider may still be processing the request.")
@@ -807,7 +839,8 @@ extension MeetingStore {
                 if task.kind == .searchIndex, !Task.isCancelled, !isPreparingToQuit { scheduleSearchIndexing() }
             }
             else if task.kind == .searchIndex, case SearchProviderError.sourceChanged = error {
-                await completeManagedTask(id, state: .cancelled, recovery: .none, message: error.localizedDescription)
+                await completeManagedTask(
+                    id, state: .cancelled, recovery: .none, message: ManagedTaskRecord.searchIndexRestartedMessage)
                 scheduleSearchIndexing()
             }
             else if error is MissingTranscriptionJob {
@@ -860,7 +893,7 @@ extension MeetingStore {
         }
     }
 
-    private func finishManagedTask(
+    func finishManagedTask(
         _ id: UUID, state: ManagedTaskState, recovery: ManagedTaskRecovery, message: String? = nil,
         outcome: RecordingPipelineOutcome? = nil
     ) async {
@@ -890,6 +923,10 @@ extension MeetingStore {
         }
         let ownedOperation = managedTaskOperations.removeValue(forKey: id) != nil
         managedMaintenancePauseRequests.remove(id)
+        if !task.state.isActive {
+            localSearch.restartedIndexTasks.remove(id)
+            managedTaskAwakeTime.timedOut.remove(id)
+        }
         if committed, task.state == .paused, task.recovery == .automatic,
             recordingID == nil, !isStartingRecording, !isFinalizingRecording, !isPreparingToQuit
         {
@@ -932,9 +969,12 @@ extension MeetingStore {
             return
         }
         if task.state == .queued || task.state == .paused || task.isPreview {
+            let restarted = !userInitiated && localSearch.restartedIndexTasks.contains(id)
             await finishManagedTask(
                 id, state: .cancelled, recovery: .manual,
-                message: task.state == .queued ? "Removed before it started." : "Stopped waiting on this Mac.")
+                message: restarted
+                    ? ManagedTaskRecord.searchIndexRestartedMessage
+                    : task.state == .queued ? "Removed before it started." : "Stopped waiting on this Mac.")
         }
         else {
             managedTaskOperations[id]?.cancel()
@@ -1155,6 +1195,7 @@ extension MeetingStore {
             managedTaskStopRequests.remove(task.id)
             updateSearchMaintenanceBatch(scanActive: localSearch.scanTask != nil)
             invalidateTaskHistory(previous: task, current: nil)
+            noteContentTaskTransition(previous: task, current: nil)
             managedTaskRevision += 1
         }
         catch { managedTaskJournalError = "Couldn’t discard this task. \(error.localizedDescription)" }
@@ -1255,6 +1296,8 @@ extension MeetingStore {
             do {
                 try await self.restoreManagedTasksCommand()
                 self.managedTasksLoading = false
+                await self.loadManagedTaskAwakeTime()
+                self.startManagedTaskAwakeTime()
                 await self.recoverUnfinishedManagedTasksCommand()
             }
             catch {
@@ -1528,38 +1571,16 @@ extension MeetingStore {
 
 extension MeetingStore {
     static let sleepInterruptionMessage = "Interrupted when the Mac went to sleep."
-    static let powerAdapterWaitMessage = "Waiting for power adapter"
+    static let batterySkipMessage = "Skipped on battery."
 
-    /// Automatic diarization runs a local model. On battery it waits unless On Battery is turned on.
-    var automaticDiarizationWaitsForPowerAdapter: Bool {
+    /// Automatic diarization runs a local model. On battery it is skipped unless On Battery is turned on.
+    var automaticDiarizationSkipsOnBattery: Bool {
         powerSource.isOnBattery && !settings.automaticallyDiarizesOnBattery
     }
 
-    /// Manual requests and pipeline steps that will be skipped never wait for power. With
-    /// automatic diarization off, a standalone automatic task is cancelled rather than held.
-    nonisolated static func waitsForPowerAdapter(_ task: ManagedTaskRecord, automaticDiarizationEnabled: Bool) -> Bool {
+    /// Manual requests are never skipped. A disabled pipeline step already finishes as turned off.
+    nonisolated static func skipsOnBattery(_ task: ManagedTaskRecord) -> Bool {
         task.kind == .diarization && task.isAutomatic && task.pipelineOutcome != .disabled
-            && (automaticDiarizationEnabled || task.pipelineID != nil)
-    }
-
-    /// Explain why runnable automatic diarization has not started, and restore the
-    /// ordinary text once it may start.
-    fileprivate func markTasksWaitingForPowerAdapter() async {
-        let waiting = automaticDiarizationWaitsForPowerAdapter
-        let enabled = settings.automaticDiarizationEnabled
-        guard waiting || powerAdapterWaitMayBeShown else { return }
-        guard
-            let candidates = try? await runnableManagedTasks(
-                kind: .diarization, limit: 50, excluding: "",
-                admitting: { Self.waitsForPowerAdapter($0, automaticDiarizationEnabled: enabled) })
-        else { return }  // The scheduling pass reports journal read failures.
-        let progress = waiting ? Self.powerAdapterWaitMessage : "Waiting to start"
-        for var task in candidates
-        where task.progress != progress && (waiting || task.progress == Self.powerAdapterWaitMessage) {
-            task.progress = progress
-            _ = await saveManagedTask(task)
-        }
-        powerAdapterWaitMayBeShown = waiting
     }
 }
 

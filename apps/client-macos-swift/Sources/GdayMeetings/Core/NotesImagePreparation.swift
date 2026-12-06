@@ -105,7 +105,7 @@ actor NotesImagePreparation {
     }
     func cleanupSavedIfMatching(_ text: String, directory: URL) throws {
         guard !hasPendingResults(directory) else { return }
-        guard let saved = try? String(contentsOf: directory.appendingPathComponent("notes.md"), encoding: .utf8),
+        guard let saved = try? String(contentsOf: MeetingPaths(directory).notes, encoding: .utf8),
             saved == text
         else { return }
         try NotesImageClipboard.cleanupSaved(directory: directory, markdown: saved)

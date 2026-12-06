@@ -1,3 +1,7 @@
+// Vendored, unchanged below this header, from git revision e11ae9c:
+// apps/client-macos-swift/Sources/GdayMeetings/Core/SearchTermTokenizer.swift (tokenizer version 4).
+// The app no longer contains keyword search; this copy keeps the experiment reproducible.
+
 import Foundation
 import NaturalLanguage
 

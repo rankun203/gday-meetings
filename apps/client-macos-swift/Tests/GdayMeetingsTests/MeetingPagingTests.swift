@@ -191,7 +191,9 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let meeting = Meeting(title: "Keep this meeting")
         try MeetingFolderStorage.write(meeting, directory: root)
-        try Data("not a database".utf8).write(to: root.appendingPathComponent("index.db"))
+        try FileManager.default.createDirectory(
+            at: LibraryPaths(root).index.directory, withIntermediateDirectories: true)
+        try Data("not a database".utf8).write(to: LibraryPaths(root).index.database)
         let index = try LibraryIndex(directory: root)
         #expect(index.recoveredCorruptIndex)
         try index.rebuild()

@@ -10,7 +10,7 @@ actor RuntimeObservations {
         indexes: "", initialValues: "")
 
     init(indexDirectory: URL) throws {
-        connection = try IndexDatabase.open(at: indexDirectory.appendingPathComponent("index.db"))
+        connection = try IndexDatabase.open(at: IndexPaths(indexDirectory).database)
         try connection.register(Self.module)
     }
 

@@ -48,7 +48,7 @@ struct TaskPerformanceKey: Hashable, Sendable {
     }
 }
 
-/// Disposable local performance data, independent of provider settings and recovery journals.
+/// Local performance history in `history/task-performance.json`, independent of provider settings and recovery journals.
 @MainActor final class TaskPerformanceCache {
     private struct Sample: Codable {
         var secondsPerUnit: Double
@@ -102,9 +102,10 @@ struct TaskPerformanceKey: Hashable, Sendable {
         let destination = url
         writer.async {
             do {
-                try FileManager.default.createDirectory(
-                    at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try data.write(to: destination, options: .atomic)
+                // History folders are private: 0700 folder, 0600 file.
+                try PrivateTranscriptFile.write(
+                    data, path: destination.lastPathComponent, at: destination.deletingLastPathComponent(),
+                    recordEvent: false)
             }
             catch {
                 // Estimates are optional; a cache write must not fail the underlying task.

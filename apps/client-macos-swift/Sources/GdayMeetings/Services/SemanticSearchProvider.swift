@@ -7,15 +7,15 @@ struct SemanticSearchProvider: SearchIndexProvider {
     let index: SemanticSearchIndex
     let encoder: any SemanticEmbedding
     var logsSearch = true
-    var searchLog: SearchLog? { logsSearch ? .init(directory: directory, providerID: id) : nil }
+    var searchLog: SearchLog? {
+        logsSearch ? .init(directory: directory, providerKey: index.providerKey, providerID: id) : nil
+    }
     var descriptor: SearchProviderDescriptor { .init(id: id, name: "Local Search", modes: [.semantic]) }
     func prepare() async throws {
         try await index.prepare(model: configuration.selectedModel)
-        index.terms.backfill.start()
         try await encoder.prepare()
     }
     func unload() async {
-        index.terms.backfill.stop()
         await encoder.unload()
         await index.unload()
     }
@@ -70,7 +70,8 @@ struct SemanticSearchProvider: SearchIndexProvider {
                 }.joined(separator: "\n").utf8))
         let reusable: [String: SemanticWindow] = await Task.detached(priority: .utility) {
             guard !rebuild,
-                let old = try? PackedSemanticArtifact.read(folder: folder, space: model.space, meetingID: meetingID)
+                let old = try? PackedSemanticArtifact.read(
+                    folder: folder, providerKey: index.providerKey, space: model.space, meetingID: meetingID)
             else { return [:] }
             return Dictionary(old.windows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }.value
@@ -92,29 +93,29 @@ struct SemanticSearchProvider: SearchIndexProvider {
                     embeddingSeconds: embeddingSeconds, persisted: persisted))
         }
         report(0)
+        var completed = 0
+        for position in windows.indices where reused[position] {
+            if let old = reusable[windows[position].id] { windows[position].vector = old.vector }
+            completed += 1
+        }
+        let pending = windows.indices.filter { !reused[$0] }
         var lastProgress = ContinuousClock.now
-        for position in windows.indices {
-            try Task.checkCancellation()
-            if reused[position], let old = reusable[windows[position].id] {
-                windows[position].vector = old.vector
+        let vectors = try await encoder.embedPassagesInOrder(pending.map { windows[$0].text }) { positions, seconds in
+            let characters = positions.reduce(0) { $0 + windows[pending[$1]].text.count }
+            if let seconds, seconds.isFinite, seconds > 0 {
+                embeddingSeconds += seconds
+                embeddedCharacters += characters
             }
-            else {
-                let measurement = try await encoder.embedMeasured(windows[position].text, isQuery: false)
-                windows[position].vector = measurement.vector
-                let characters = windows[position].text.count
-                if let seconds = measurement.processingSeconds, seconds.isFinite, seconds > 0 {
-                    embeddingSeconds += seconds
-                    embeddedCharacters += characters
-                }
-                remainingCharacters -= characters
-            }
-            if position + 1 == windows.count || lastProgress.duration(to: .now) >= .milliseconds(250) {
-                report(position + 1)
+            remainingCharacters -= characters
+            completed += positions.count
+            if lastProgress.duration(to: .now) >= .milliseconds(250) {
+                report(completed)
                 lastProgress = .now
             }
-            await Task.yield()
         }
+        for (offset, position) in pending.enumerated() { windows[position].vector = vectors[offset] }
         try Task.checkCancellation()
+        report(windows.count)
         try await index.persist(
             .init(space: model.space, meetingID: meetingID, revision: revision, windows: windows),
             fingerprint: fingerprint)
@@ -140,65 +141,18 @@ struct SemanticSearchProvider: SearchIndexProvider {
                     "speakerMatchBoost": String(configuration.boost), "retriever": "usearch-2.26.4-int8-hnsw",
                     "candidateLimit": "1000", "connectivity": "32", "expansionSearch": "2000",
                     "peopleResolver": "PeopleNameIndex-v1",
-                    "lexicalRetriever": "fts5-bm25-unicode61", "lexicalLimit": String(SemanticTermIndex.limit),
-                    "lexicalTokenizer": "SearchTermTokenizer-v\(SearchTermTokenizer.version)",
-                    "fusion": SemanticSearchIndex.fusionVersion,
                 ]
                 searchLog?.record(
                     .init(
                         kind: "search_started", requestID: request.id, submissionID: request.submissionID,
                         request: request, configuration: settings))
-                var failures: [String: String] = [:]
                 do {
                     guard request.mode == .semantic else { throw SearchProviderError.unsupportedMode }
                     let started = Date()
-                    // BM25 needs only the text, so it runs on its own connection while the
-                    // query is embedded. A lexical failure leaves the dense ranking.
-                    let terms = index.terms
-                    let space = model.space
-                    let query = request.query
-                    let excluded = request.excludingTagIDs
-                    terms.backfill.start()
-                    @Sendable func lookup() async -> Result<SemanticTermIndex.Ranking, Error> {
-                        do {
-                            return .success(
-                                try await terms.search(query: query, space: space, excludingTagIDs: excluded))
-                        }
-                        catch { return .failure(error) }
-                    }
-                    async let lexicalLookup = lookup()
                     let vector = try await encoder.embed(request.query, isQuery: true)
                     let embeddingMS = SearchLog.milliseconds(since: clock)
-                    let lexicalWaitStarted = ContinuousClock.now
-                    var lexical = await lexicalLookup
-                    let lexicalWaitMS = SearchLog.milliseconds(since: lexicalWaitStarted)
-                    var outcome: (results: [ProviderSearchResult], trace: SearchRetrievalTrace)
-                    var removed = 0
-                    while true {
-                        try Task.checkCancellation()
-                        if case .failure(let error) = lexical, error is CancellationError { throw error }
-                        outcome = try await index.searchWithTrace(
-                            vector: vector, model: configuration.selectedModel, request: request,
-                            boost: configuration.boost, lexical: try? lexical.get().keys)
-                        // Removing orphaned meetings changes the candidate pool: the lexical top
-                        // 200 may have held their windows, so a surviving exact match ranked
-                        // below them still lacks lexical evidence, even on a full page. Rerun
-                        // BM25 and search again; each pass removes at least one meeting.
-                        guard case .success = lexical, let count = outcome.trace.removedMeetings else { break }
-                        removed += count
-                        lexical = await lookup()
-                    }
-                    if removed > 0 { outcome.trace.removedMeetings = removed + (outcome.trace.removedMeetings ?? 0) }
-                    switch lexical {
-                    case .success(let ranking):
-                        outcome.trace.lexicalTerms = ranking.terms
-                        outcome.trace.lexicalMatches = ranking.keys.count
-                        outcome.trace.lexicalCommonTerms = ranking.commonTerms
-                        outcome.trace.timingsMS["lexical"] = ranking.milliseconds
-                        outcome.trace.timingsMS["lexicalWait"] = lexicalWaitMS
-                    case .failure(let error):
-                        failures["lexical"] = error.localizedDescription
-                    }
+                    let outcome = try await index.searchWithTrace(
+                        vector: vector, model: model, request: request, boost: configuration.boost)
                     let results = outcome.results
                     let snapshot = ProviderSearchSnapshot(
                         requestID: request.id, providerID: id, sequence: 0,
@@ -208,7 +162,7 @@ struct SemanticSearchProvider: SearchIndexProvider {
                         .init(
                             kind: "search_completed", requestID: request.id, submissionID: request.submissionID,
                             timingsMS: ["embedding": embeddingMS, "total": SearchLog.milliseconds(since: clock)],
-                            snapshot: snapshot, retrieval: outcome.trace, failures: failures.isEmpty ? nil : failures))
+                            snapshot: snapshot, retrieval: outcome.trace))
                     continuation.yield(
                         .init(
                             value: snapshot,

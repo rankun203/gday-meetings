@@ -34,13 +34,13 @@ enum LibraryFolderImport {
         guard values.isDirectory == true, values.isSymbolicLink != true else { return nil }
         try MeetingFolderLocation.validate(folder, directory: root)
         guard !manager.fileExists(atPath: folder.appendingPathComponent(".app-import").path) else { return nil }
-        let metadata = folder.appendingPathComponent("metadata.json")
+        let metadata = MeetingPaths(folder).metadata
         // Preserve referenced IDs when an agent drops an already-described meeting.
         if manager.fileExists(atPath: metadata.path) {
             let entry = try JSONDecoder().decode(MeetingListEntry.self, from: Data(contentsOf: metadata))
             if let id = MeetingFolderLocation.identity(folder.lastPathComponent),
                 folder.deletingLastPathComponent().standardizedFileURL.path
-                    == root.appendingPathComponent("meetings").standardizedFileURL.path
+                    == LibraryPaths(root).meetings.standardizedFileURL.path
             {
                 guard entry.id == id else { throw MeetingError.message("Meeting ID differs from its folder.") }
                 let existing = try MeetingFolderLocation.resolve(id: id, directory: root, date: entry.createdAt)
@@ -93,13 +93,13 @@ enum LibraryFolderImport {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(MeetingListEntry(meeting)).write(
-            to: target.appendingPathComponent("metadata.json"), options: .atomic)
+            to: MeetingPaths(target).metadata, options: .atomic)
         return target
     }
 
     /// Runs on the reconciliation worker, opens container headers without decoding the recording.
     static func updateDuration(_ folder: URL) throws {
-        let metadata = folder.appendingPathComponent("metadata.json")
+        let metadata = MeetingPaths(folder).metadata
         let original = try Data(contentsOf: metadata)
         var entry = try JSONDecoder().decode(MeetingListEntry.self, from: original)
         guard entry.duration == 0 else { return }

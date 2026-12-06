@@ -200,7 +200,9 @@ import Testing
             .appendingPathComponent(TranscriptStorage.filename)
         let original = try Data(contentsOf: transcript)
         var database: OpaquePointer?
-        #expect(sqlite3_open(root.appendingPathComponent("index.db").path, &database) == SQLITE_OK)
+        try FileManager.default.createDirectory(
+            at: LibraryPaths(root).index.directory, withIntermediateDirectories: true)
+        #expect(sqlite3_open(LibraryPaths(root).index.database.path, &database) == SQLITE_OK)
         defer { sqlite3_close(database) }
         let schema = """
             CREATE TABLE meetings(id TEXT PRIMARY KEY);

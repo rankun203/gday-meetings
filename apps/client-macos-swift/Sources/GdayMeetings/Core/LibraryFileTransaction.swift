@@ -6,16 +6,29 @@ struct LibraryFileTransaction {
     private struct Entry: Codable {
         let path: String
         let backup: String?
+        /// A folder the save is about to create. Restore removes it again when it is empty.
+        var createdFolder: Bool? = nil
     }
     let root: URL
     private var entries: [Entry] = []
-    private var journal: URL { root.appendingPathComponent(".document-transaction") }
+    private var journal: URL { LibraryPaths(root).documentTransaction }
     init(root: URL) { self.root = root }
     mutating func remember(_ url: URL) throws {
         guard url.path.hasPrefix(root.path + "/") else { throw MeetingError.message("Invalid document path.") }
         let relative = String(url.path.dropFirst(root.path.count + 1))
         guard !entries.contains(where: { $0.path == relative }) else { return }
         try FileManager.default.createDirectory(at: journal, withIntermediateDirectories: true)
+        // Record missing parents first, outermost first, so reversed restoration
+        // removes the file before its new folders.
+        var missing: [String] = []
+        var parent = url.deletingLastPathComponent()
+        while parent.path.hasPrefix(root.path + "/"), !FileManager.default.fileExists(atPath: parent.path) {
+            missing.insert(String(parent.path.dropFirst(root.path.count + 1)), at: 0)
+            parent = parent.deletingLastPathComponent()
+        }
+        for folder in missing where !entries.contains(where: { $0.path == folder }) {
+            entries.append(Entry(path: folder, backup: nil, createdFolder: true))
+        }
         let exists = FileManager.default.fileExists(atPath: url.path)
         let name = exists ? String(entries.count) : nil
         if let name { try FileManager.default.copyItem(at: url, to: journal.appendingPathComponent(name)) }
@@ -31,7 +44,13 @@ struct LibraryFileTransaction {
                 throw MeetingError.message("Invalid document journal.")
             }
             let destination = root.appendingPathComponent(entry.path)
-            if let backup = entry.backup {
+            if entry.createdFolder == true {
+                // rmdir leaves a folder that gained other files in place.
+                if rmdir(destination.path) != 0, errno != ENOENT, errno != ENOTEMPTY {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            else if let backup = entry.backup {
                 let saved = journal.appendingPathComponent(backup)
                 try Self.copyAtomically(saved, to: destination)
             }

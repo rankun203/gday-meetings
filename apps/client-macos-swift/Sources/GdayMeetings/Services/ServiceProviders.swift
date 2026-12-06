@@ -6,6 +6,7 @@ enum ThisMacProvider {
     static func transcriptionProvider(settings: AppSettings) -> ServiceProvider {
         var provider = ServiceProvider(kind: .appleSpeech)
         provider.id = id
+        provider.key = ProviderKey.thisMac
         provider.enabledCapabilities = settings.thisMacCapabilities
         return provider
     }
@@ -85,8 +86,52 @@ enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
     var isLocal: Bool { isLocalSpeaker || self == .localSearch || self == .appleSpeech }
 }
 
+/// A provider's readable folder name in the library, such as `openai` or `openai-2`.
+/// It is assigned once when the provider is created and never follows a rename.
+/// See docs/design/2026-12-06-library-storage-contract.md.
+enum ProviderKey {
+    static let thisMac = "this-mac"
+    /// The built-in quick search provider; the Swift kind is still named `localSearch`.
+    static let localSearch = "quick-search"
+    static let libraryTextSearch = "library-text-search"
+    /// Built-in providers that are not stored in settings still own these folder names.
+    static let builtIn: Set<String> = [thisMac, libraryTextSearch]
+
+    static func base(for kind: ServiceProviderKind) -> String {
+        switch kind {
+        case .appleSpeech: thisMac
+        case .runpod: "runpod"
+        case .openAICompatible: "openai"
+        case .gdayWebsite: "gday-website"
+        case .filedrop: "filedrop"
+        case .speakerLabeling: "speaker-diarization"
+        case .localSearch: localSearch
+        }
+    }
+
+    /// Lowercase ASCII words joined by single hyphens, so a key is always one safe path component.
+    static func isValid(_ key: String) -> Bool {
+        !key.isEmpty && key.count <= 64
+            && key.split(separator: "-", omittingEmptySubsequences: false).allSatisfy { word in
+                !word.isEmpty && word.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) }
+            }
+    }
+
+    /// The base itself when free, otherwise the first free `base-2`, `base-3`, …
+    /// Built-in keys are never free, so only ThisMacProvider uses `this-mac`.
+    static func unique(_ base: String, taken: some Sequence<String>) -> String {
+        let taken = Set(taken).union(builtIn)
+        guard taken.contains(base) else { return base }
+        var suffix = 2
+        while taken.contains("\(base)-\(suffix)") { suffix += 1 }
+        return "\(base)-\(suffix)"
+    }
+}
+
 struct ServiceProvider: Identifiable, Codable, Equatable {
     var id = UUID()
+    /// Names this provider's folders. Set at creation; renaming leaves it unchanged.
+    var key: String
     var kind: ServiceProviderKind
     var name: String
     var endpoint = ""
@@ -108,21 +153,29 @@ struct ServiceProvider: Identifiable, Codable, Equatable {
     var uploadProviderID: UUID?
     var isEnabled = true
     var enabledCapabilities: Set<ProviderCapability> = []
-    init(kind: ServiceProviderKind) {
+    /// Pass the providers in settings and the retired keys so the new key is unique among them;
+    /// `AppSettings.newProvider(kind:)` does both.
+    init(kind: ServiceProviderKind, among existing: [ServiceProvider] = [], retired: [String] = []) {
         self.kind = kind
+        key = ProviderKey.unique(ProviderKey.base(for: kind), taken: existing.map(\.key) + retired)
         name = kind.title
         enabledCapabilities = kind.capabilities
         if kind == .speakerLabeling { model = "community1" }
         if kind == .localSearch { localSearch = LocalSearchConfiguration() }
     }
     enum CodingKeys: String, CodingKey {
-        case id, kind, name, endpoint, model, isEnabled, enabledCapabilities, uploadProviderID, summarizationPrompt
+        case id, key, kind, name, endpoint, model, isEnabled, enabledCapabilities, uploadProviderID, summarizationPrompt
         case summaryImageOverride, localSearch, voiceMatching
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         kind = try values.decode(ServiceProviderKind.self, forKey: .kind)
         id = try values.decode(UUID.self, forKey: .id)
+        key = try values.decode(String.self, forKey: .key)
+        guard ProviderKey.isValid(key) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .key, in: values, debugDescription: "Provider keys use lowercase letters, digits and hyphens.")
+        }
         name = try values.decode(String.self, forKey: .name)
         endpoint = try values.decode(String.self, forKey: .endpoint)
         model = try values.decode(String.self, forKey: .model)

@@ -48,7 +48,7 @@ struct RecordingSelfIndexTests {
         try MeetingFolderStorage.write(other, directory: root)
         try LibraryIndex(directory: root).rebuild()
         try JSONEncoder().encode(FSEventsGetCurrentEventId()).write(
-            to: root.appendingPathComponent(".index-events.json"))
+            to: LibraryPaths(root).index.events)
         return Library(root: root, recording: recording, other: other)
     }
 
@@ -65,7 +65,7 @@ struct RecordingSelfIndexTests {
 
     static func cursor(_ library: Library) throws -> UInt64 {
         try JSONDecoder().decode(
-            UInt64.self, from: Data(contentsOf: library.root.appendingPathComponent(".index-events.json")))
+            UInt64.self, from: Data(contentsOf: LibraryPaths(library.root).index.events))
     }
 
     static func phrase(_ index: Int, session: UUID) -> LiveTranscriptPhrase {
@@ -98,7 +98,7 @@ struct RecordingSelfIndexTests {
                     paths: [
                         folder.appendingPathComponent(LiveTranscriptProjection.checkpointName),
                         folder.appendingPathComponent(TranscriptStorage.filename), audio,
-                        folder.appendingPathComponent(DataEventJournal.filename),
+                        MeetingPaths(folder).url(.dataEvents),
                     ], requiresScan: false, eventID: 0))
             await coordinator.waitUntilIdle()
         }
@@ -156,7 +156,7 @@ struct RecordingSelfIndexTests {
         let stop = started.duration(to: clock.now)
         let after = await controller.projectionStorage.activity
         let events =
-            (try? Data(contentsOf: directory.appendingPathComponent(DataEventJournal.filename)))?
+            (try? Data(contentsOf: MeetingPaths(directory).url(.dataEvents)))?
             .split(separator: 10).count ?? 0
         print(
             "MEASURE checkpoint during: saves=\(during.saves) rowSyncs=\(during.rowSyncs) checkpointWrites=\(during.checkpointWrites); total: saves=\(after.saves) rowSyncs=\(after.rowSyncs) checkpointWrites=\(after.checkpointWrites) dataEvents=\(events) finish=\(stop)"
@@ -384,7 +384,7 @@ struct RecordingSelfIndexTests {
         controller.receive(Self.phrase(0, session: session), final: true, token: token)
         await controller.flushCheckpoint()
         let saved = await controller.projectionStorage.activity
-        let journal = directory.appendingPathComponent(DataEventJournal.filename)
+        let journal = MeetingPaths(directory).url(.dataEvents)
         let events = try Data(contentsOf: journal)
         for part in 0..<12 {
             var provisional = Self.phrase(1, session: session)

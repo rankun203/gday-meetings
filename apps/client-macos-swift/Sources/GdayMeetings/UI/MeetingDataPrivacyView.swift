@@ -188,7 +188,7 @@ struct MeetingDataPrivacyView: View {
         var previousModified: Date?
         var first = true
         while !Task.isCancelled {
-            let file = folder.appendingPathComponent(DataEventJournal.filename)
+            let file = MeetingPaths(folder).url(.dataEvents)
             let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             if first || values?.fileSize != previousSize || values?.contentModificationDate != previousModified {
                 first = false

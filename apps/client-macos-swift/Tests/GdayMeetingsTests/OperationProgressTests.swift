@@ -25,7 +25,7 @@ struct OperationProgressTests {
         var meeting = Meeting(title: "Synthetic discussion")
         meeting.transcript = [.init(start: 0, end: 8, text: "A synthetic passage for indexing.")]
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root,
             index: index, encoder: MeasuredProgressEncoder())

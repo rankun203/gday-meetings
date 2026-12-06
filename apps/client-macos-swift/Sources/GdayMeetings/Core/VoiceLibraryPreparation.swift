@@ -112,6 +112,10 @@ final class VoiceLibraryPreparation: ObservableObject {
     private let discoverer: (any VoiceRecordingDiscovering)?
     private let inventoryReader = VoiceDiscoverySourceReader()
     private let discoveryCache = VoiceDiscoveryCache()
+    /// Voice analysis belongs to the speaker diarization provider's folder.
+    private var voiceAnalysisKey: String {
+        currentProvider?()?.key ?? ProviderKey.base(for: .speakerLabeling)
+    }
     private let people: () -> [Person]
     private let currentProvider: (() -> ServiceProvider?)?
     private let alternativePreparationAllowed: (() -> Bool)?
@@ -323,7 +327,8 @@ final class VoiceLibraryPreparation: ObservableObject {
         let input = VoiceDiscoveryInput(
             meetingID: meetingID, audioFiles: snapshot.meeting.audioFiles, audioRevisions: snapshot.revisions)
         guard
-            let analysis = try await discoveryCache.read(input: input, configuration: .community, directory: directory)
+            let analysis = try await discoveryCache.read(
+                input: input, configuration: .community, providerKey: voiceAnalysisKey, directory: directory)
         else { return .init(outcome: .scanNeeded) }
         try check()
         let current = library.examples.filter { example in
@@ -519,7 +524,7 @@ final class VoiceLibraryPreparation: ObservableObject {
             audioRevisions: snapshot.revisions)
         let configuration = VoiceDiscoveryConfiguration.community
         let retainedAnalysis = try await discoveryCache.read(
-            input: input, configuration: configuration, directory: directory)
+            input: input, configuration: configuration, providerKey: voiceAnalysisKey, directory: directory)
         try checkAlternativeRequest(request)
         guard let analysis = retainedAnalysis else { return .analysisUnavailable }
         guard let current = library.examples.first(where: { $0.id == exampleID }),
@@ -1221,7 +1226,8 @@ final class VoiceLibraryPreparation: ObservableObject {
                 let existing = library.examples.filter { $0.meetingID == input.meetingID && library.audioIsCurrent($0) }
                 // Saved labels can cover a few excerpts without analyzing all speech.
                 // Only a complete, revision-matched model result skips recording analysis.
-                let cached = try await discoveryCache.read(input: input, configuration: configuration, directory: root)
+                let cached = try await discoveryCache.read(
+                    input: input, configuration: configuration, providerKey: voiceAnalysisKey, directory: root)
                 try Task.checkCancellation()
                 guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
                 let result: LocalDiarizationResult
@@ -1274,7 +1280,9 @@ final class VoiceLibraryPreparation: ObservableObject {
                     throw ServiceError("The source audio changed during turn extraction. Start a new scan.")
                 }
                 // Persist refreshed PCM assessments without rerunning diarization.
-                try await discoveryCache.save(result, input: input, configuration: configuration, directory: root)
+                try await discoveryCache.save(
+                    result, input: input, configuration: configuration, providerKey: voiceAnalysisKey,
+                    directory: root)
                 try Task.checkCancellation()
                 guard library.jobs.first(where: { $0.id == jobID })?.state == .running else { return }
                 guard

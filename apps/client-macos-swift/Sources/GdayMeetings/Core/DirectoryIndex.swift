@@ -44,7 +44,7 @@ final class DirectoryIndex: @unchecked Sendable {
 
     init(root: URL, indexDirectory: URL) throws {
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
-        connection = try IndexDatabase.open(at: indexDirectory.appendingPathComponent("index.db"))
+        connection = try IndexDatabase.open(at: IndexPaths(indexDirectory).database)
         try connection.register(.library)
         try connection.register(.directory)
     }
@@ -106,7 +106,7 @@ final class DirectoryIndex: @unchecked Sendable {
                 url.lastPathComponent
             ).standardizedFileURL
             for kind in [DirectoryKind.people, .tags] {
-                let directory = root.appendingPathComponent(kind.rawValue)
+                let directory = LibraryPaths(root).directory(kind)
                 if path == root || path == directory {
                     full.insert(kind)
                 }
@@ -137,7 +137,7 @@ final class DirectoryIndex: @unchecked Sendable {
         do {
             for kind in full {
                 try execute("CREATE TEMP TABLE IF NOT EXISTS seen(id TEXT PRIMARY KEY); DELETE FROM seen;")
-                let directory = root.appendingPathComponent(kind.rawValue)
+                let directory = LibraryPaths(root).directory(kind)
                 try validateDirectory(kind)
                 if let files = FileManager.default.enumerator(
                     at: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
@@ -242,7 +242,7 @@ final class DirectoryIndex: @unchecked Sendable {
     }
 
     private func validateDirectory(_ kind: DirectoryKind) throws {
-        let directory = root.appendingPathComponent(kind.rawValue)
+        let directory = LibraryPaths(root).directory(kind)
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         let values = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         guard values.isDirectory == true, values.isSymbolicLink != true else {
@@ -259,7 +259,7 @@ final class DirectoryIndex: @unchecked Sendable {
     private func reconcile(kind: DirectoryKind, id: UUID) throws { try apply(load(kind: kind, id: id)) }
     private func load(kind: DirectoryKind, id: UUID) throws -> Mutation {
         try validateDirectory(kind)
-        let url = root.appendingPathComponent(kind.rawValue).appendingPathComponent(id.uuidString + ".json")
+        let url = LibraryPaths(root).record(kind, id: id)
         guard FileManager.default.fileExists(atPath: url.path) else {
             return Mutation(kind: kind, id: id, name: nil)
         }

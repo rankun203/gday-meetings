@@ -26,7 +26,45 @@ private actor FixtureSemanticEncoder: SemanticEmbedding {
     }
 }
 
+/// Query embeddings wait long enough for a test to cancel the search while it is in flight.
+private actor SlowQuerySemanticEncoder: SemanticEmbedding {
+    nonisolated let modelID: SemanticModelID = .granite97M
+    func prepare() {}
+    func unload() {}
+    func passageParts(_ text: String) -> [String] { [text] }
+    func embed(_ text: String, isQuery: Bool) async throws -> [Double] {
+        if isQuery { try await Task.sleep(for: .seconds(5)) }
+        var vector = Array(repeating: 0.0, count: modelID.dimensions)
+        vector[0] = 1
+        return vector
+    }
+}
+
 struct SemanticSearchTests {
+    /// Cancelling a search stops it promptly and publishes no results.
+    @Test func cancellingASearchStopsBeforeResults() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var meeting = Meeting(title: "Synthetic cancel")
+        meeting.transcript = [.init(start: 0, end: 8, text: "Cancel passage")]
+        try MeetingFolderStorage.write(meeting, directory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let provider = SemanticSearchProvider(
+            id: UUID(), configuration: .init(), directory: root, index: index, encoder: SlowQuerySemanticEncoder())
+        try await provider.updateIndex(meetingID: meeting.id) { _ in }
+        let task = Task {
+            var count = 0
+            for try await _ in provider.search(.init(query: "Cancel", mode: .semantic, limit: 10)) { count += 1 }
+            return count
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        task.cancel()
+        let started = ContinuousClock.now
+        let outcome = await task.result
+        #expect(started.duration(to: .now) < .seconds(2))
+        if case .success(let count) = outcome { #expect(count == 0) }
+    }
+
     /// Ranking reads only the index; displayed rows still skip a meeting whose folder
     /// was removed outside the app before the next indexing scan.
     @Test func resultsSkipMeetingsRemovedOutsideTheApp() async throws {
@@ -40,7 +78,7 @@ struct SemanticSearchTests {
         }
         try MeetingFolderStorage.write(kept, directory: root)
         try MeetingFolderStorage.write(removed, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: FixtureSemanticEncoder())
         try await provider.updateIndex(meetingID: kept.id) { _ in }
@@ -81,7 +119,7 @@ struct SemanticSearchTests {
         meeting.transcript.append(
             .init(start: 7260, end: 7268, text: "speaker passage", speakerID: speaker.id, source: .microphone))
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
@@ -151,7 +189,7 @@ struct SemanticSearchTests {
             .init(start: 0, end: 8, text: "speaker passage", speakerID: speaker.id, source: .microphone)
         ]
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
@@ -163,7 +201,8 @@ struct SemanticSearchTests {
             #expect(result.value.results.first?.excerpt == "speaker passage")
             #expect(result.value.results.first?.scoreBreakdown?.matchedPeople == 1)
         }
-        let reopened = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let reopened = try SemanticSearchIndex(
+            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         var queryVector = Array(repeating: 0.0, count: encoder.modelID.dimensions)
         queryVector[0] = 1
         let persisted = try await reopened.search(vector: queryVector, model: .granite97M, request: request, boost: 0.1)
@@ -298,7 +337,7 @@ extension SemanticSearchTests {
         var meeting = Meeting(title: "Synthetic discussion")
         meeting.summary = "- [ ] Send the report"
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)

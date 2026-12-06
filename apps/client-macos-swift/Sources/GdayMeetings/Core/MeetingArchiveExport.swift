@@ -52,7 +52,7 @@ enum MeetingArchiveExport {
         for index in snapshot.transcript.indices {
             if let label = labels[snapshot.transcript[index].id] { snapshot.transcript[index].speaker = label }
         }
-        let summary = directory.appendingPathComponent("summary.md")
+        let summary = MeetingPaths(directory).summary
         snapshot.summary = ""
         if manager.fileExists(atPath: summary.path) {
             let exported = content.appendingPathComponent("summary.md")

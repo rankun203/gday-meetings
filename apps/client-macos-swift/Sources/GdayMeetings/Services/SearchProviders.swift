@@ -39,8 +39,6 @@ struct ProviderSearchResult: Identifiable, Equatable, Codable, Sendable {
     var audio: ProviderSearchAudioRange? = nil
     var createdAt: Date? = nil
     var scoreBreakdown: SpeakerMatchScore? = nil
-    /// Rank fusion score that orders semantic results; nil when only one ranking was used.
-    var fusedScore: Double? = nil
 }
 
 struct ProviderSearchSnapshot: Codable, Sendable {
@@ -103,7 +101,9 @@ enum SearchProviderError: Error, LocalizedError {
 struct LocalTextSearchProvider: SearchProvider {
     static let id = UUID(uuidString: "838E72BD-5E66-4A76-956B-A90A979DEAB2")!
     let index: LibraryIndex
-    var searchLog: SearchLog? { .init(directory: index.directory, providerID: Self.id) }
+    var searchLog: SearchLog? {
+        .init(directory: index.directory, providerKey: ProviderKey.libraryTextSearch, providerID: Self.id)
+    }
     var descriptor: SearchProviderDescriptor {
         .init(id: Self.id, name: "Library Text Search", modes: [.text])
     }

@@ -14,13 +14,15 @@ struct SemanticHNSWTests {
             try? FileManager.default.removeItem(at: outside)
         }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         try await index.prepare(model: .granite97M)
         await index.unload()
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(
-            at: root.appendingPathComponent(".index-search-graphs"), withDestinationURL: outside)
-        #expect(throws: (any Error).self) { try SemanticSearchIndex(directory: root, indexDirectory: root) }
+            at: IndexPaths(root).searchGraphs, withDestinationURL: outside)
+        #expect(throws: (any Error).self) {
+            try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        }
     }
     private func vector(_ similarity: Double, dimensions: Int = 384) -> [Double] {
         var result = [Double](repeating: 0, count: dimensions)
@@ -74,13 +76,13 @@ struct SemanticHNSWTests {
     @Test func checkpointsBatchMeetingsAndReplayCommittedChangesAfterCrash() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let first = try fixture(root: root, title: "First", count: 12, similarity: 0.8)
         let second = try fixture(root: root, title: "Second", count: 7, similarity: 0.9)
         let request = ProviderSearchRequest(query: "Synthetic", mode: .semantic, limit: 100)
         try await index.persist(first.1, fingerprint: first.2)
         try await index.persist(second.1, fingerprint: second.2)
-        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".index-search-graphs").path))
+        #expect(!FileManager.default.fileExists(atPath: IndexPaths(root).searchGraphs.path))
         // Crash before the first checkpoint reconstructs from committed packed rows.
         await index.discardGraph()
         #expect(try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count == 19)
@@ -91,14 +93,15 @@ struct SemanticHNSWTests {
         // Repeat the already-applied journal on the same graph: additions and removals are idempotent.
         try await index.repeatUncheckpointedJournal()
         await index.discardGraph()
-        let reopened = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let reopened = try SemanticSearchIndex(
+            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let results = try await reopened.search(vector: vector(1), model: .granite97M, request: request, boost: 0)
         #expect(results.count == 12)
         #expect(results.allSatisfy { $0.meetingID != first.0.id })
         // Pruning after checkpoint must not strand an older connection's resident graph.
         try await reopened.saveGraph(force: true)
         #expect(try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count == 12)
-        let storage = try IndexDatabase.open(at: root.appendingPathComponent("index.db"))
+        let storage = try IndexDatabase.open(at: IndexPaths(root).database)
         let journal = try storage.prepare("SELECT count(*) FROM provider_semantic_journal")
         #expect(sqlite3_step(journal) == SQLITE_ROW)
         #expect(sqlite3_column_int(journal, 0) == 0)
@@ -108,7 +111,7 @@ struct SemanticHNSWTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let item = try fixture(root: root, title: "Two models", count: 2, similarity: 0.8)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         try await index.persist(item.1, fingerprint: item.2)
         var windows = item.1.windows
         for i in windows.indices { windows[i].vector = vector(0.9, dimensions: 768) }
@@ -134,7 +137,7 @@ struct SemanticHNSWTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let item = try fixture(root: root, title: "Incremental", count: 2, similarity: 0.8)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         try await index.persist(item.1, fingerprint: item.2)
         let initial = try #require(await index.state(space: item.1.space)).sequence
         var windows = item.1.windows
@@ -162,7 +165,7 @@ struct SemanticHNSWTests {
     @Test func speakerUnionAndTagPrefilterDoNotLoseCandidates() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let tag = UUID()
         let person = UUID()
         let hidden = try fixture(root: root, title: "Excluded", count: 1200, similarity: 0.99, tags: [tag])
@@ -183,6 +186,7 @@ struct SemanticHNSWTests {
         #expect(abs((results.first?.scoreBreakdown?.total ?? 0) - 0.86) < 0.000001)
         let stored = try PackedSemanticArtifact.read(
             folder: MeetingFolderLocation.resolve(id: spoken.0.id, directory: root),
+            providerKey: ProviderKey.localSearch,
             space: SemanticModelID.granite97M.space, meetingID: spoken.0.id)
         #expect(stored.windows.count == 1)
         let noBonus = try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0)
@@ -192,9 +196,9 @@ struct SemanticHNSWTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let item = try fixture(root: root, title: "Original", count: 32, similarity: 0.8)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         try await index.persist(item.1, fingerprint: item.2)
-        let storage = try IndexDatabase.open(at: root.appendingPathComponent("index.db"))
+        let storage = try IndexDatabase.open(at: IndexPaths(root).database)
         let sizes = try storage.prepare(
             "SELECT count(*),sum(length(fp32)),sum(length(int8)),min(typeof(fp32)),min(typeof(int8)) FROM provider_semantic_windows"
         )
@@ -205,7 +209,8 @@ struct SemanticHNSWTests {
         #expect(String(cString: sqlite3_column_text(sizes, 3)) == "blob")
         #expect(String(cString: sqlite3_column_text(sizes, 4)) == "blob")
         storage.release(sizes)
-        let observer = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let observer = try SemanticSearchIndex(
+            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let request = ProviderSearchRequest(query: "Synthetic", mode: .semantic, limit: 100)
         #expect(
             try await observer.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count == 32)
@@ -219,14 +224,16 @@ struct SemanticHNSWTests {
         await index.unload()
         await observer.unload()
         for file in try FileManager.default.contentsOfDirectory(
-            at: root.appendingPathComponent(".index-search-graphs"), includingPropertiesForKeys: nil)
+            at: IndexPaths(root).searchGraphs, includingPropertiesForKeys: nil)
         where file.pathExtension == "usearch" {
             try Data("corrupt".utf8).write(to: file)
         }
-        let recovered = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let recovered = try SemanticSearchIndex(
+            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         #expect(
             try await recovered.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count == 10)
-        let reopened = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let reopened = try SemanticSearchIndex(
+            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         #expect(
             try await reopened.search(vector: vector(1), model: .granite97M, request: request, boost: 0).count == 10)
         try await index.remove(item.0.id)
@@ -244,11 +251,12 @@ struct SemanticHNSWTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let item = try fixture(root: root, title: "Rebuild", count: 5, similarity: 0.8)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         try await index.persist(item.1, fingerprint: item.2)
         try await index.reset(space: item.1.space)
         let recovered = try PackedSemanticArtifact.read(
-            folder: MeetingFolderLocation.resolve(id: item.0.id, directory: root), space: item.1.space,
+            folder: MeetingFolderLocation.resolve(id: item.0.id, directory: root), providerKey: ProviderKey.localSearch,
+            space: item.1.space,
             meetingID: item.0.id)
         try await index.persist(recovered, fingerprint: item.2)
         let request = ProviderSearchRequest(query: "Synthetic", mode: .semantic, limit: 100)
@@ -272,7 +280,7 @@ extension SemanticHNSWTests {
         let baseline = await PerformanceResourceSnapshot.capture()
         let library = try LibraryIndex(directory: root)
         defer { withExtendedLifetime(library) {} }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let started = ContinuousClock.now
         try await index.prepare(model: .granite97M)
         let load = started.duration(to: .now)
@@ -307,7 +315,7 @@ extension SemanticHNSWTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
         defer { try? file.close() }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         var queries: [[Double]] = []
         var total = 0
         let buildStart = ContinuousClock.now
@@ -363,7 +371,7 @@ extension SemanticHNSWTests {
         let root = URL(fileURLWithPath: path, isDirectory: true)
         let library = try LibraryIndex(directory: root)
         defer { withExtendedLifetime(library) {} }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
         let manager = await LocalModelManager(root: root.appendingPathComponent("LocalModels", isDirectory: true))
         let encoder = CoreMLSemanticEmbedding(modelID: .granite97M, manager: manager)
         let provider = SemanticSearchProvider(
@@ -379,7 +387,8 @@ extension SemanticHNSWTests {
             // Production update verifies current content and associations before reusing embeddings.
             try await provider.updateIndex(meetingID: id) { _ in }
             let artifact = try PackedSemanticArtifact.read(
-                folder: folder, space: SemanticModelID.granite97M.space, meetingID: id)
+                folder: folder, providerKey: ProviderKey.localSearch, space: SemanticModelID.granite97M.space,
+                meetingID: id)
             meetings += 1
             windows += artifact.windows.count
             if queries.count < 12, let first = artifact.windows.first { queries.append(first.vector) }

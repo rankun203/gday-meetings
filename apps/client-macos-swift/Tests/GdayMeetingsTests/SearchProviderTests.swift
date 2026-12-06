@@ -280,35 +280,53 @@ extension SearchProviderTests {
 }
 
 extension SearchProviderTests {
-    private func snapshot(_ provider: UUID, _ ids: [String], fused: [Double?]) -> ProviderSearchSnapshot {
+    private func snapshot(_ provider: UUID, _ ids: [String], scores: [Double]) -> ProviderSearchSnapshot {
         .init(
             requestID: UUID(), providerID: provider, sequence: 0,
-            results: zip(ids, fused).map { id, score in
+            results: zip(ids, scores).map { id, score in
                 ProviderSearchResult(
                     id: id, meetingID: UUID(), title: "Fixture", excerpt: id, sourceRevision: nil, passage: nil,
-                    fusedScore: score)
+                    scoreBreakdown: .init(similarity: score, identified: [], speakers: [], boost: 0))
             }, total: ids.count, nextCursor: nil, isFinal: true)
     }
 
-    /// A hybrid provider's order includes tie-breaks the coordinator cannot reconstruct from scores.
+    /// A provider's order includes tie-breaks the coordinator cannot reconstruct from scores.
     @Test func semanticSearchKeepsASingleProvidersOrder() {
         let provider = UUID()
-        let tie = 1 / 61.0 + 1 / 62.0
         let results = SearchCoordinator.semanticResults(
-            [provider: snapshot(provider, ["z-dense-first", "a-dense-second"], fused: [tie, tie])], limit: 10)
-        #expect(results.map { $0.evidence[0].id } == ["z-dense-first", "a-dense-second"])
+            [provider: snapshot(provider, ["z-first", "a-second"], scores: [0.5, 0.5])], limit: 10)
+        #expect(results.map { $0.evidence[0].id } == ["z-first", "a-second"])
+        #expect(results.map(\.score) == [0.5, 0.5])
     }
 
-    /// Hybrid RRF scores (about 0.03) and cosine scores (up to 1) are not comparable; merge by rank.
+    /// Cosine scores from different embedding models are not comparable; merge by rank.
     @Test func semanticSearchMergesSeveralProvidersByRank() {
-        let hybrid = UUID()
-        let dense = UUID()
+        let first = UUID()
+        let second = UUID()
         let results = SearchCoordinator.semanticResults(
             [
-                hybrid: snapshot(hybrid, ["shared", "hybrid-only"], fused: [0.033, 0.032]),
-                dense: snapshot(dense, ["dense-only", "shared"], fused: [nil, nil]),
+                first: snapshot(first, ["shared", "first-only"], scores: [0.30, 0.29]),
+                second: snapshot(second, ["second-only", "shared"], scores: [0.90, 0.80]),
             ], limit: 10)
         #expect(results.first?.evidence[0].id == "shared")
-        #expect(Set(results.map { $0.evidence[0].id }) == ["shared", "hybrid-only", "dense-only"])
+        #expect(Set(results.map { $0.evidence[0].id }) == ["shared", "first-only", "second-only"])
+    }
+
+    /// Search logs written while Fast search used keyword matching must still decode.
+    @Test func searchLogDecodesRetiredKeywordFields() throws {
+        let line = """
+            {"kind":"search_completed","requestID":"\(UUID().uuidString)","schemaVersion":1,\
+            "eventID":"\(UUID().uuidString)","timestamp":"2026-12-01T00:00:00Z","appVersion":"1","appBuild":"1",\
+            "appRevision":"r","appBuiltAt":"t","failures":{"lexical":"failed"},\
+            "retrieval":{"indexSequence":3,"rounds":[{"candidates":[{"key":7,"resultID":"m:w","sourceRevision":"r",\
+            "sourceFingerprint":"f","speakerUnion":false,"accepted":true,"denseRank":2,"lexicalRank":1,\
+            "fusedScore":0.032}]}],"reranked":["m:w"],"timingsMS":{"lexical":1.5},"lexicalTerms":2,\
+            "lexicalMatches":5,"lexicalCommonTerms":0}}
+            """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let event = try decoder.decode(SearchLogEvent.self, from: Data(line.utf8))
+        #expect(event.retrieval?.rounds.first?.candidates.first?.denseRank == 2)
+        #expect(event.retrieval?.reranked == ["m:w"])
     }
 }

@@ -71,6 +71,8 @@ extension ManagedTaskRecord {
         TaskDescription.operation(kind)
     }
     var isMaintenance: Bool { kind == .searchIndex && isAutomatic }
+    /// A search-index attempt replaced because the meeting's saved content changed.
+    static let searchIndexRestartedMessage = "Meeting changed. Indexing restarted."
     mutating func recordTransition(from previous: Self?, now: Date = Date()) {
         if let previous { timeline = previous.timeline ?? timeline }
         guard previous?.state != state else { return }
@@ -97,6 +99,10 @@ extension ManagedTaskRecord {
                 }
                 else if previous.state == .running {
                     reason = "Recovered after interruption"
+                }
+                else if previous.state == .cancelled, previous.errorMessage == Self.searchIndexRestartedMessage {
+                    // The ended event already explains the restart; nobody asked for a retry.
+                    reason = nil
                 }
                 else if previous.state == .failed || previous.state == .cancelled {
                     reason = "Retry requested"

@@ -87,7 +87,7 @@ enum MeetingFolderLocation {
     static func registerIndex(_ index: LibraryIndex) { indexes.register(index) }
     static func registeredIndex(directory: URL) -> LibraryIndex? { indexes.latest(directory: directory) }
     static func validate(_ folder: URL, directory: URL) throws {
-        let root = directory.appendingPathComponent("meetings")
+        let root = LibraryPaths(directory).meetings
         guard folder.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path else {
             throw AccessError.invalidPath
         }
@@ -102,14 +102,14 @@ enum MeetingFolderLocation {
         URL(fileURLWithPath: "/dev/null").appendingPathComponent("meeting-" + id.uuidString)
     }
     static func newFolder(id: UUID, date: Date, directory: URL) throws -> URL {
-        let folder = directory.appendingPathComponent("meetings").appendingPathComponent(name(id: id, date: date))
+        let folder = LibraryPaths(directory).meetings.appendingPathComponent(name(id: id, date: date))
         try validate(folder, directory: directory)
         folders.countLimit = 512
         folders.setObject(Location(folder.lastPathComponent, reserved: true), forKey: key(id, directory))
         return folder
     }
     static func candidates(id: UUID, directory: URL) throws -> [URL] {
-        let root = directory.appendingPathComponent("meetings")
+        let root = LibraryPaths(directory).meetings
         try validate(root.appendingPathComponent(MeetingIdentity.string(id)), directory: directory)
         guard
             let entries = FileManager.default.enumerator(
@@ -127,7 +127,7 @@ enum MeetingFolderLocation {
         return result
     }
     static func resolve(id: UUID, directory: URL, date: Date = Date()) throws -> URL {
-        let root = directory.appendingPathComponent("meetings")
+        let root = LibraryPaths(directory).meetings
         let proposed = root.appendingPathComponent(name(id: id, date: date))
         try validate(proposed, directory: directory)
         if let name = try registeredIndex(directory: directory)?.folderName(id: id) {

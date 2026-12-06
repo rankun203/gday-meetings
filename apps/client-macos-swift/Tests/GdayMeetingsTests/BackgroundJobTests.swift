@@ -187,7 +187,8 @@ private final class BackgroundResponseGate: @unchecked Sendable {
         let store = MeetingStore(dataDirectory: root)
         let id = await store.createMeeting(title: "Pending transcription")
         let attempt = ProviderTranscriptionAttempt(
-            providerID: UUID(), endpoint: "https://example.test", kind: .runpod, title: "Pending transcription")
+            providerID: UUID(), providerKey: "runpod", endpoint: "https://example.test", kind: .runpod,
+            title: "Pending transcription")
         try await store.saveTranscriptionAttempt(attempt, meetingID: id)
         #expect(store.beginJob(.transcription, .meeting(id), progress: "Transcribing…"))
         #expect(!(await store.deleteMeeting(id: id)))

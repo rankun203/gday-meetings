@@ -205,7 +205,7 @@ struct ModelCapabilityLifecycleTests {
 
     @Test func oldWorkerConfigurationCannotReactivateRetiredCapability() throws {
         let data = Data(
-            #"{"id":"00000000-0000-0000-0000-000000000001","kind":"localSearch","name":"Local Voice Search","endpoint":"","model":"CLSP","isEnabled":true,"enabledCapabilities":["search"],"localSearch":{"executableURL":"file:///synthetic/worker","modelCacheURL":"file:///synthetic/cache"}}"#
+            #"{"id":"00000000-0000-0000-0000-000000000001","key":"quick-search","kind":"localSearch","name":"Local Voice Search","endpoint":"","model":"CLSP","isEnabled":true,"enabledCapabilities":["search"],"localSearch":{"executableURL":"file:///synthetic/worker","modelCacheURL":"file:///synthetic/cache"}}"#
                 .utf8)
         let provider = try JSONDecoder().decode(ServiceProvider.self, from: data)
         #expect(!provider.supports(.search))

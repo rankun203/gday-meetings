@@ -52,12 +52,8 @@ struct SearchRetrievalTrace: Codable, Sendable {
         let speakerUnion: Bool
         let accepted: Bool
         let score: SpeakerMatchScore?
-        /// Rank among all candidates by cosine plus speaker bonus. Absent in logs before fusion.
+        /// Rank among all candidates by cosine plus speaker bonus. Absent in older logs.
         var denseRank: Int? = nil
-        /// BM25 rank, when the window matched a query term.
-        var lexicalRank: Int? = nil
-        /// Reciprocal rank fusion score that ordered the results.
-        var fusedScore: Double? = nil
     }
     struct Round: Codable, Sendable {
         let candidates: [Candidate]
@@ -69,24 +65,20 @@ struct SearchRetrievalTrace: Codable, Sendable {
     var timingsMS: [String: Double] = [:]
     /// Meetings whose folders were gone at display time; their orphaned rows were removed.
     var removedMeetings: Int?
-    /// Distinct query terms and BM25 matches used for fusion; absent when lexical search did not run.
-    var lexicalTerms: Int?
-    var lexicalMatches: Int?
-    /// Query terms left out of BM25 because they occur in most windows.
-    var lexicalCommonTerms: Int?
 }
 
 /// A serial queue preserves event order without doing file I/O on the UI thread.
 /// The file lock also serializes appenders in other processes sharing this library.
 struct SearchLog: Sendable {
     let directory: URL
+    /// Names the folder; the provider ID is still recorded in each event.
+    let providerKey: String
     let providerID: UUID
     private static let queue = DispatchQueue(label: "com.gdaymeetings.search-log", qos: .utility)
     private static let logger = Logger(subsystem: "com.gdaymeetings.macos", category: "SearchLog")
 
     var fileURL: URL {
-        directory.appendingPathComponent("providers").appendingPathComponent(providerID.uuidString)
-            .appendingPathComponent("search-log.jsonl")
+        LibraryPaths(directory).url(.searchLog(providerKey: providerKey))
     }
     func record(_ event: SearchLogEvent) {
         var event = event
@@ -115,7 +107,8 @@ struct SearchLog: Sendable {
         data.append(0x0A)
         // Validate each owned directory before descending; never follow a provider symlink.
         var parent = directory
-        for component in ["providers", providerID.uuidString] {
+        let folders = LibraryFile.searchLog(providerKey: providerKey).relativePath.split(separator: "/").dropLast()
+        for component in folders.map(String.init) {
             parent.appendPathComponent(component)
             guard mkdir(parent.path, 0o700) == 0 || errno == EEXIST else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)

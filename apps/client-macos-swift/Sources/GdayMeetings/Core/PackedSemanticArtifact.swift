@@ -77,24 +77,22 @@ struct PackedSemanticArtifact: Codable {
         guard values.allSatisfy(\.isFinite), abs(norm - 1) < 0.0001 else { throw SearchProviderError.invalidResponse }
         return values
     }
-    static func url(folder: URL, space: String) throws -> URL {
-        let url = folder.appendingPathComponent(
-            "providers/local-search/" + SemanticSource.hash(Data(space.utf8)) + "/embeddings.packed")
-        guard url.resolvingSymlinksInPath().path.hasPrefix(folder.resolvingSymlinksInPath().path + "/providers/") else {
-            throw SearchProviderError.invalidResponse
-        }
-        return url
-    }
-    func save(folder: URL) throws {
-        let url = try Self.url(folder: folder, space: metadata.space)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    func save(folder: URL, providerKey: String) throws {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
-        try encoder.encode(self).write(to: url, options: .atomic)
+        // Reusable vectors are provider data: private, never a data event.
+        try PrivateTranscriptFile.write(
+            encoder.encode(self), file: .searchEmbeddings(providerKey: providerKey, modelSpace: metadata.space),
+            at: folder, recordEvent: false)
     }
-    static func read(folder: URL, space: String, meetingID: UUID) throws -> SemanticMeetingArtifact {
-        let packed = try PropertyListDecoder().decode(
-            Self.self, from: Data(contentsOf: url(folder: folder, space: space)))
+    static func read(folder: URL, providerKey: String, space: String, meetingID: UUID) throws
+        -> SemanticMeetingArtifact
+    {
+        guard
+            let bytes = try PrivateTranscriptFile.read(
+                .searchEmbeddings(providerKey: providerKey, modelSpace: space), at: folder)
+        else { throw CocoaError(.fileReadNoSuchFile) }
+        let packed = try PropertyListDecoder().decode(Self.self, from: bytes)
         guard packed.metadata.space == space, packed.metadata.meetingID == meetingID else {
             throw SearchProviderError.invalidResponse
         }

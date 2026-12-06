@@ -24,7 +24,7 @@ struct SearchEndpointIndexTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        let connection = try IndexDatabase.open(at: root.appendingPathComponent("index.db"))
+        let connection = try IndexDatabase.open(at: LibraryPaths(root).index.database)
         let current = IndexDatabase.Module.library
         let tables = current.tables.map { table in
             guard table.name == "search_passages" else { return table }

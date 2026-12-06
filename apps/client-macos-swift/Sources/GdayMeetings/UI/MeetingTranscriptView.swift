@@ -476,7 +476,6 @@ struct MeetingTranscriptView: View {
     }
 
     private func transcriptChoiceTitle(_ revision: TranscriptRevision, meeting: Meeting) -> String {
-        if TranscriptRevisions.isLegacyLabeling(revision) { return "Transcript and Labels" }
         let name = revision.source?.providerName ?? "Transcript"
         if revision.source?.id == meeting.transcriptSource?.id,
             revision.id != TranscriptRevisions.current(meeting).id
