@@ -10,6 +10,10 @@
    ],
    "also": [
     "pricing-followup"
+   ],
+   "facts": [
+    "The Team plan stays at $12 per seat.",
+    "Usage-based billing was parked until January."
    ]
   },
   {
@@ -18,6 +22,10 @@
    "query": "the meeting where customers were furious because nothing could be saved",
    "gold": [
     "db-incident"
+   ],
+   "facts": [
+    "The primary database ran out of disk and stopped accepting writes.",
+    "Writes were down for 46 minutes."
    ]
   },
   {
@@ -26,6 +34,10 @@
    "query": "when we talked about maybe moving somewhere else",
    "gold": [
     "office-move"
+   ],
+   "facts": [
+    "The lease ends in March.",
+    "The option is the Harbor Street building, to tour in September."
    ]
   },
   {
@@ -34,6 +46,10 @@
    "query": "nobody watches it anyway",
    "gold": [
     "design-onboarding"
+   ],
+   "facts": [
+    "The tutorial video had a 9% completion rate.",
+    "The video was dropped for three inline tips."
    ]
   },
   {
@@ -42,6 +58,10 @@
    "query": "the trip to the mountains",
    "gold": [
     "offsite"
+   ],
+   "facts": [
+    "The offsite is October 22-23 in the mountains.",
+    "The theme is product strategy for 2027."
    ]
   },
   {
@@ -50,6 +70,9 @@
    "query": "someone said they were exhausted and wanted a calmer month",
    "gold": [
     "one-on-one"
+   ],
+   "facts": [
+    "Sam said launch week was exhausting and asked for a quieter December."
    ]
   },
   {
@@ -66,6 +89,10 @@
    "query": "I need the incident review from October about the primary database running out of disk, including how long writes were down and who owns the runbook",
    "gold": [
     "db-incident"
+   ],
+   "facts": [
+    "Writes were down for 46 minutes.",
+    "Tomás owns the runbook."
    ]
   },
   {
@@ -77,6 +104,10 @@
    ],
    "also": [
     "hiring-plan-oct"
+   ],
+   "facts": [
+    "Revenue is 4% ahead of plan.",
+    "The 2027 headcount request is the main ask."
    ]
   },
   {
@@ -85,6 +116,11 @@
    "query": "Customer renewal call where the customer asked for single sign-on by the second quarter and got a ten percent discount for a two year term",
    "gold": [
     "customer-acme"
+   ],
+   "facts": [
+    "The customer is Northwind Logistics.",
+    "They renew for two years at 10% off.",
+    "They want SSO by Q2."
    ]
   },
   {
@@ -101,6 +137,10 @@
    "query": "INC-4502",
    "gold": [
     "cache-incident"
+   ],
+   "facts": [
+    "The CDN served stale prices for about three hours.",
+    "A cache purge step was added to the deploy checklist."
    ]
   },
   {
@@ -109,6 +149,9 @@
    "query": "ship it behind a flag",
    "gold": [
     "launch-retro"
+   ],
+   "facts": [
+    "Dana said to ship it behind a flag in the Bluefin launch retrospective."
    ]
   },
   {
@@ -117,6 +160,9 @@
    "query": "NW-2027-118",
    "gold": [
     "customer-acme"
+   ],
+   "facts": [
+    "NW-2027-118 is the Northwind renewal contract reference."
    ]
   },
   {
@@ -125,6 +171,9 @@
    "query": "Harbor Street",
    "gold": [
     "office-move"
+   ],
+   "facts": [
+    "Harbor Street is cheaper per desk but farther from the train."
    ]
   },
   {
@@ -141,6 +190,9 @@
    "query": "rounded icons hallway test",
    "gold": [
     "design-icons"
+   ],
+   "facts": [
+    "Rounded icons won the hallway test 7 to 2."
    ]
   },
   {
@@ -154,6 +206,10 @@
    "also": [
     "board-prep",
     "cn-launch"
+   ],
+   "facts": [
+    "Dana was a go for the October 1 launch and owns the checklist.",
+    "Dana's lesson was to ship behind a flag."
    ]
   },
   {
@@ -172,6 +228,10 @@
    "gold": [
     "db-incident",
     "cache-incident"
+   ],
+   "facts": [
+    "Tomás will move the disk alert to 80% and write a failover runbook.",
+    "A cache purge step goes into the deploy checklist."
    ]
   },
   {
@@ -180,6 +240,10 @@
    "query": "Sam's career goals",
    "gold": [
     "one-on-one"
+   ],
+   "facts": [
+    "Sam wants to lead the support tooling project.",
+    "The promotion timeline is discussed in January."
    ]
   },
   {
@@ -188,6 +252,9 @@
    "query": "Ingrid's view on cutting marketing spend",
    "gold": [
     "budget-cut"
+   ],
+   "facts": [
+    "Ingrid would cut paid ads before conferences."
    ]
   },
   {
@@ -245,6 +312,10 @@
    ],
    "also": [
     "budget-cut"
+   ],
+   "facts": [
+    "差旅预算削减百分之二十。",
+    "培训预算保持不变。"
    ]
   },
   {
@@ -261,6 +332,10 @@
    "query": "中文版为什么延后发布",
    "gold": [
     "cn-launch"
+   ],
+   "facts": [
+    "机器翻译不够准确。",
+    "中文版延后两周发布。"
    ]
   },
   {
@@ -301,6 +376,9 @@
    "query": "培训预算 training budget decision",
    "gold": [
     "cn-budget"
+   ],
+   "facts": [
+    "培训预算保持不变。"
    ]
   },
   {
@@ -364,6 +442,9 @@
    ],
    "also": [
     "security-review"
+   ],
+   "facts": [
+    "Northwind Logistics asked for SSO as a renewal condition."
    ]
   },
   {
@@ -372,6 +453,9 @@
    "query": "what replaced the tutorial video",
    "gold": [
     "design-onboarding"
+   ],
+   "facts": [
+    "Three inline tips replaced the tutorial video."
    ]
   },
   {
@@ -388,6 +472,9 @@
    "query": "who prepares the offer letter for the designer",
    "gold": [
     "hiring-design"
+   ],
+   "facts": [
+    "Ingrid prepares the offer letter."
    ]
   },
   {
@@ -407,6 +494,9 @@
    ],
    "also": [
     "board-prep"
+   ],
+   "facts": [
+    "The 2027 plan sets six new roles."
    ]
   },
   {
@@ -415,6 +505,9 @@
    "query": "the meeting where something won seven to two",
    "gold": [
     "design-icons"
+   ],
+   "facts": [
+    "Rounded icons won the hallway test 7 to 2."
    ]
   },
   {
@@ -423,6 +516,9 @@
    "query": "how many customers are in the add-on pilot",
    "gold": [
     "pricing-followup"
+   ],
+   "facts": [
+    "The add-on pilot has 20 customers."
    ]
   },
   {
@@ -431,6 +527,9 @@
    "query": "the conversation where we learned that people commute by train",
    "gold": [
     "office-move"
+   ],
+   "facts": [
+    "Half the support team commutes by train."
    ]
   }
  ]

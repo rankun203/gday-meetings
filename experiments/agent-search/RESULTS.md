@@ -9,13 +9,32 @@ scope: experiment
 
 ## Findings
 
+Findings from the copy of a real library come first. Findings on the synthetic library follow; its scores sit near the ceiling.
+
+- **Keep the app's configuration: the Responses API at low reasoning effort, the current instructions (`v7.md`) and the full time context.** On the real library, with the final tools, two runs of this configuration reached MRR 0.77 and 0.84, nDCG@5 0.64 and 0.67, and precision 0.89–0.91, for $0.0032–0.0034 per query. The first passages arrived at a median of 2.4–2.5 seconds, the first answer text at 12.4–13.0 seconds, and the whole run took 13.8–14.8 seconds (p90 26–30 seconds).
+- **The Responses API beats Chat Completions.** On the earlier tools, Chat Completions with reasoning off reached MRR 0.68 against 0.76 for the Responses API at low effort, and its first answer text arrived about 5 seconds later at the median. No reasoning (effort none) lowered MRR to 0.71. Medium effort matched low on retrieval and was slightly more faithful, but took about 4 seconds longer and cost 38% more.
+- **Bounding tool output fixed most failed runs.** On the earlier tools, 15 of 105 low-effort runs ended on a limit and returned nothing. Ten were a library-wide `grep` that didn't return within 90 seconds; five used up the 100,000-token budget with long reads. With a fast grep that has a 20-second deadline, reads bounded to about 3,000 characters and search passages capped at 500 characters, limit endings fell to 8–9 and total-time p90 from 76 to 26–30 seconds. Quality held, at 0.6 more turns per run. Showing 10 passages per search instead of 20 didn't lower recall: coverage was 0.45–0.47 against 0.44 before.
+- **One grep call can still use up the token budget.** All 8–9 remaining limit endings ran out of tokens. In 3 of them, a single `grep` with `limit` up to 1,000 returned hundreds of thousands of characters after only 2 turns. Grep output needs a character bound like reads.
+- **None of the shorter instruction variants beat the current instructions.** Two runs of the same configuration differed by 0.07 MRR and 0.22 no-answer accuracy, which is larger than the retrieval gains of every variant.
+  - **Dropping the grep line** made runs about 5 seconds faster to the first answer text (median 7.3 against 12.4–13.0 seconds). But 3 of 9 no-answer searches then returned a meeting, and one answer accepted the false premise of the search.
+  - **Dropping "don't return loosely related meetings"** gave the best ranking (MRR 0.88, coverage 0.51). It was the least trustworthy: 5 of 9 no-answer searches returned meetings, 7% of answer points were unsupported, and the latest state was conveyed in 42% of searches.
+  - **Loosening the answer limits** (no "one point per meeting", no 30-word guideline) didn't help topics that change across many meetings. Points per answer rose from 1.7–1.8 to 2.2, but fact coverage (0.39) and latest state (0.46) didn't improve.
+- **Topics that change across many meetings remain the main gap.** For these searches the agent returns about 2 meetings out of about 11 relevant ones, and the answer conveys the labelled latest state in 42–58% of them. The answer limits aren't the cause, because loosening them didn't help. The agent stops after finding the first few relevant meetings. Searches for a specific fact do well (nDCG@5 0.85–0.92).
+- **The full time context makes answers correct about time, but its week boundary misleads.** On 31 time-sensitive and evolving searches, every date and relative time stated with the full context was correct, against 92% with plain dates or no time context. The latest state was conveyed in 58% of searches, against 56% and 43%. Retrieval differences between the three were within run-to-run variation. The relative phrases count weeks from Sunday. On a Sunday evening, "last Wednesday" therefore labelled the Wednesday four days earlier, and "上周三" (Wednesday of last week, counting Monday-start weeks) led the model to the wrong meeting.
+- **The model rarely shows an early answer.** The `glance` tool, which shows a first cited answer while the search continues, was called once in about 1,000 runs. The instructions don't mention it, and adding a rule to force it was ruled out.
+- **About 1 run in 100 ends with a plain-text answer.** The model sometimes writes a correct, cited answer as text instead of calling finish, and the run ends without results.
+- **Answers on real meetings are less fully supported than on the synthetic library.** With the app's configuration, 62–64% of answer points were fully supported by their cited passages, 31–32% partly and 6% unsupported. Answers covered about 42% of the labelled facts, against 90% on the synthetic library. Real transcripts state facts less directly than the invented ones.
 - **gpt-6-luna is a good default for Smart search.** With the final design it finds the right meeting first in about 92% of queries and in the top 3 in 99%. It returns nothing for every no-answer query. A query costs about $0.0008 and takes about 6 seconds, in 2.7 turns. gpt-6.1-terra and gpt-6-sol are no more accurate on this set and cost 14–22 times as much. gpt-5.4-nano costs more than gpt-6-luna and is worse: it took 5.2 turns, precision dropped to 0.79, and it returned meetings for 1 of 4 no-answer queries.
-- **Use native tools with `reasoning_effort: "none"` for gpt-6 and gpt-5.6 models.** On Chat Completions these models reject function tools unless reasoning is off (HTTP 400). Without it, the core falls back to JSON replies. That fallback works (MRR 0.99) but writes 60% more output tokens and is about 2 seconds slower.
+- **On Chat Completions, native tools need `reasoning_effort: "none"` for gpt-6 and gpt-5.6 models.** These models reject function tools there unless reasoning is off (HTTP 400). The Responses API accepts tools with reasoning on, which is why it is now the default. Without it, the core falls back to JSON replies. That fallback works (MRR 0.99) but writes 60% more output tokens and is about 2 seconds slower.
 - **Prompt caching needs byte-identical requests.** The first native runs had 0% cached input, because the request body encoded the tool list with unsorted dictionary keys. Sorting keys raised the cached share to 70% and cut cost per query from $0.0021 to $0.0008, with unchanged quality.
 - **Listings that carry names answer structure questions.** Showing tags and people beside each meeting folder in `list` raised MRR on tag, people and date questions from 0.80 to 1.00. Before, the model had to join tag IDs across files.
 - **Forgiving tool inputs reduce wasted calls.** Models often write `grep` patterns like `A|B` without `regex: true`. Treating `|` as alternatives in literal search cut zero-match greps from 63% to 44% for gpt-6-luna.
 - **Finish must come alone, and be checkable.** A model sometimes sent `finish` in the same turn as a `grep` and ended the run before seeing the results. The loop now runs the other calls and asks for finish again. Separately, a model once mistyped a 25-character meeting folder ID (1 of about 1,200 candidates). Tasks can now validate the finish arguments, and errors go back to the model.
 - **AGENTS.md and task instructions both help.** Without AGENTS.md, structure MRR fell to 0.90 and runs took 0.5 more turns. With minimal task instructions, precision fell from 0.97 to 0.94 and structure MRR to 0.80.
+- **Smart Search answers stay faithful to their citations.** Across two runs of the app's Smart Search task (v5), a gpt-6-sol judge rated no answer point unsupported. 71% of points were fully supported, 29% partly, and 0% unsupported. Partly supported points state a detail, such as a quarter, a percentage or an owner, from a passage the model read but didn't cite. Answers covered 90% of the labelled facts, and every no-answer query returned neither meetings nor an answer.
+- **Adding answers doesn't hurt retrieval.** With items and an answer in one finish call, MRR stayed at 0.99–1.00 and precision at 0.97–0.98. Cost rose from $0.0008 to $0.0010 per query, and median time from 5.9 to about 7.4 seconds, mainly from writing the answer (about 150 more output tokens).
+- **Stricter attribution wording didn't help reliably.** An instruction that every fact must appear in a cited passage (v6) scored 0.81 and 0.68 fully supported over two runs, against 0.73 and 0.69 for v5. The difference is within run-to-run variation, and v6 made more tool calls, so the app keeps v5.
+- **Citation validation rarely fires with labelled passages.** Short labels (`p12`) replaced folder IDs in citations. Across 522 citations in four runs, validation dropped none. 95–98% of answer points were about a gold or acceptable meeting.
 - **The terse-output policy holds.** Every model averaged 160–350 output tokens per query over the whole run, against about 20,000 input tokens. Candidate reasons stayed at 4–8 words.
 
 ## References
@@ -23,6 +42,9 @@ scope: experiment
 - Yao et al., *ReAct: Synergizing Reasoning and Acting in Language Models* (2022): interleaving tool calls with model turns; the basis of the loop.
 - OpenAI, *Function calling* and *Prompt caching* guides: parallel tool calls, and caching that matches an exact prompt prefix of at least 1,024 tokens. This explains why stable tool and system bytes matter.
 - Anthropic, *Building effective agents* (2024) and *Writing effective tools for agents* (2025): few general tools over many narrow ones, high-signal tool responses, forgiving inputs, and evaluation-driven iteration.
+- Gao et al., *Enabling Large Language Models to Generate Text with Citations* (ALCE, 2023): citation recall and precision, judged against the cited passages only. The support ratings here follow that definition.
+- Es et al., *RAGAS: Automated Evaluation of Retrieval Augmented Generation* (2023): faithfulness as the share of answer claims supported by retrieved context.
+- Zheng et al., *Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena* (2023): strong models as judges agree well with people but share biases, such as leniency toward their own family's output.
 - Robertson and Zaragoza, *The Probabilistic Relevance Framework: BM25 and Beyond* (2009), and Cormack et al., *Reciprocal Rank Fusion* (2009): the stand-in search ranking.
 
 ## Experiment setup
@@ -33,7 +55,36 @@ scope: experiment
 
 **Search backend.** A stand-in for Quick search, because the Core ML embedding model isn't available to the test harness without the real library. Passages are 3-row transcript windows (stride 2), summaries and notes. The ranking fuses OpenAI `text-embedding-3-small` (256 dimensions) cosine similarity with BM25 (CJK characters and bigrams) by reciprocal rank (k = 60). This matches the app's fusion of local embeddings with BM25, but the embedding model differs.
 
-**Queries.** 51 labelled queries in 9 categories: vague (6), long multi-constraint (5), specific names, codes, dates and phrases (6), person and topic (5), structure, such as tags, people and dates (5), Chinese (4), mixed Chinese and English (4), no-answer (4), and hard multi-hop or indirect (12). Each query has gold meetings and optional acceptable extras.
+**Smart Search task.** The app's `SmartSearchTask`, run unchanged through the harness with `"task": "smart"`. Tools label each passage they return (`p1`, `p2`, …). The finish call returns ranked `items` and an optional `answer`: one lead sentence and up to 5 points of about 30 words, each citing 1–3 labels. The app's check drops unknown folders and citations and trims to the limits. Problems go back to the model while turns remain; on the last turn the repaired answer is accepted. Instructions are `instructions/v5-answer.md`: v2 plus three answer lines. `v6-answer.md` replaces the last two lines with stricter attribution wording.
+
+**Queries.** 51 labelled queries in 9 categories: vague (6), long multi-constraint (5), specific names, codes, dates and phrases (6), person and topic (5), structure, such as tags, people and dates (5), Chinese (4), mixed Chinese and English (4), no-answer (4), and hard multi-hop or indirect (12). Each query has gold meetings and optional acceptable extras. 28 queries also list 1–3 facts that a correct answer should state, such as “Writes were down for 46 minutes.”
+
+**Real library copy.** An APFS clone of a person's library, used with their consent. It has 495 meetings from March to December 2026. About three quarters of the transcripts are mostly Chinese, and the rest are mostly English, often with English terms inside Chinese speech. Everything with real content stays in an ignored folder; this document reports aggregates only. Search uses the app's Quick Search over the clone's own index and local embedding model (granite97M), with batched multi-query search, exactly as Smart Search uses it. The clock is fixed at a Sunday evening in the Mac's time zone, so relative phrases resolve the same way in every run. Limits are the app defaults: 6 turns, 32 tool calls, 90 seconds and 100,000 tokens. Queries ran 4 at a time on the earlier tools and 8 at a time on the final tools.
+
+**Real-library queries.** 105 queries:
+
+| Category | Queries |
+| --- | --- |
+| Topics that evolved across meetings (latest state, how something changed) | 19 |
+| Vague or half-remembered | 13 |
+| Real past searches from the library's search log | 13 |
+| Specific facts or numbers | 12 |
+| Person and topic | 10 |
+| Decisions or action items | 10 |
+| Time-relative ("last Friday", "前天", "上周三", "before the workshop") | 10 |
+| Long multi-constraint | 8 |
+| No answer | 9 |
+| False premise | 1 |
+
+By language: 53 English, 37 mixed Chinese and English, 15 Chinese. The categories exist only to cover the test set; the app's instructions name none of them.
+
+They were built in four steps:
+1. gpt-6-luna condensed each meeting's metadata and summary.
+2. gpt-6-sol found 30 topics that changed across meetings, and wrote queries by type from the condensed records.
+3. Candidate meetings were pooled from the query sources, a BM25 search over the clone and a gpt-6-luna pass over the whole catalog, about 23 per query.
+4. gpt-6.1-terra graded each candidate from 0 to 3 and wrote 1–4 key facts and, where relevant, the latest state with its date. Grade 3 directly answers the search, 2 holds part of the answer, 1 shares the topic only, and 0 is unrelated.
+
+A person spot-checked 12 sampled queries and corrected three time phrases and four labels. After the runs, meetings that agents returned but nobody had graded went to the same grader, which added 14 meetings graded 2 or 3. Every run is scored against these final labels. Answerable queries have on average 2.1 grade-3 and 5.3 grade-2-or-higher meetings. Answers can be checked against 313 key facts, and 41 queries have a labelled latest state.
 
 **Metrics.**
 - *R@k*: the share of gold meetings among the first k returned candidates, averaged over answerable queries.
@@ -43,6 +94,86 @@ scope: experiment
 - *Turns*, *calls*, *input and output tokens*: whole-run averages from the API's usage fields.
 - *Seconds*: median wall time from start to finish, including network. Queries ran 6 at a time.
 - *Cost*: from usage, with standard published prices read on 2026-12-06. Cached input is billed at the cached rate.
+- *Point support*: `judge.py` sends gpt-6-sol (reasoning effort low) the query, the lead, and each point with its meeting title and date and the exact text the agent saw under each cited label. The judge rates each point *fully supported* (every claim stated or directly implied by the cited passages), *partly supported* (the main claim is supported but a detail isn't), or *unsupported*.
+- *Lead supported*: the judge's verdict that the cited passages of all points together support the lead.
+- *Facts covered*: the share of labelled facts that the lead or a point states, over answers to queries with facts.
+- *Words per point*: whitespace words, with two CJK characters counted as one word.
+
+Metrics for the real library, which has graded labels:
+- *R@k* (capped): grade-3 meetings among the first k results, divided by the smaller of k and the number of grade-3 meetings. A query with 6 grade-3 meetings can reach 1.0 at k = 3. When a query has no grade-3 meeting, grade 2 counts as gold.
+- *nDCG@5*: discounted gain over the first 5 results, with gain 2^grade − 1 for grades 2 and 3, and none for grade 1.
+- *Coverage*: the share of grade-2-and-up meetings returned anywhere in the results.
+- *Precision*: the share of results graded 2 or 3. Results nobody graded count as not relevant, so precision is a lower bound; the number of such results is reported.
+- *Limit endings*: runs stopped by a time, token or turn limit. Results are scored from the agent's finish items only, so these runs count as returning nothing. The app shows the passages they gathered.
+- *Latest state conveyed*: the judge's verdict that the answer states the labelled latest state, without presenting an earlier state as current.
+- *Dates correct*: the judge's verdict that every date, weekday and relative time the answer states fits the meetings it names.
+- *First result*, *first answer text*, *total*: seconds from the start to the first search that returned passages, to the first streamed answer text, and to the end of the run.
+
+## Real library: API and reasoning effort
+
+gpt-6-luna, the app's instructions (`instructions/v7.md`), full time context, 105 queries, one run each, on the earlier tools: unbounded reads, 20 passages per search, and a grep without a deadline. Scores use the labels after the pool update.
+
+| API | Reasoning effort | R@1 | MRR | nDCG@5 | Coverage | Precision | No-answer empty | Limit endings | Turns | Input tokens | Output tokens | Cost per query |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Responses | low (app default) | 0.74 | 0.76 | 0.62 | 0.44 | 0.90 | 0.78 | 15 | 3.3 | 51,600 | 534 | $0.0032 |
+| Responses | none | 0.69 | 0.71 | 0.59 | 0.43 | 0.91 | 1.00 | 23 | 3.3 | 55,000 | 502 | $0.0038 |
+| Responses | medium | 0.76 | 0.76 | 0.61 | 0.41 | 0.92 | 0.89 | 21 | 3.2 | 58,900 | 881 | $0.0044 |
+| Chat Completions | off | 0.67 | 0.68 | 0.58 | 0.45 | 0.89 | 1.00 | 26 | 2.9 | 54,000 | 524 | $0.0040 |
+
+No-answer accuracy is noisy here, because a no-answer search that ends on a limit counts as empty.
+
+Answers, judged by gpt-6-sol. Chat Completions wasn't judged.
+
+| Reasoning effort | Answers (answerable) | Fully supported | Partly | Unsupported | Facts covered | Latest state conveyed | Dates correct | Points per answer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| low | 83 of 96 | 0.64 | 0.31 | 0.06 | 0.44 | 0.44 (34) | 1.00 (73) | 2.0 |
+| none | 79 of 96 | 0.67 | 0.29 | 0.04 | 0.43 | 0.53 (34) | 0.99 (67) | 2.0 |
+| medium | 78 of 96 | 0.70 | 0.27 | 0.03 | 0.42 | 0.58 (33) | 0.98 (64) | 1.9 |
+
+## Real library: tools and instructions
+
+Responses API at low effort, full time context, 105 queries, on the final tools: grep with a fast matcher and a 20-second deadline, reads bounded to about 3,000 characters, and search passages capped at 500 characters, 10 per search. Each variant removes lines from `v7.md`. `v7 (b)` repeats `v7` to show run-to-run variation.
+
+| Instructions | R@1 | MRR | nDCG@5 | Coverage | Precision | No-answer empty | Limit endings | Turns | Input tokens | Output tokens | Cost per query |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| v7 (app) | 0.74 | 0.77 | 0.64 | 0.45 | 0.91 | 1.00 | 9 | 3.9 | 55,900 | 574 | $0.0032 |
+| v7 (b) | 0.80 | 0.84 | 0.67 | 0.47 | 0.89 | 0.78 | 8 | 4.0 | 58,900 | 610 | $0.0034 |
+| Without the grep line (`v8-nogrep`) | 0.80 | 0.82 | 0.66 | 0.47 | 0.87 | 0.67 | 4 | 4.2 | 53,600 | 558 | $0.0029 |
+| Also looser answer limits (`v9-nogrep-loose`) | 0.82 | 0.86 | 0.68 | 0.49 | 0.90 | 0.78 | 4 | 3.6 | 70,600 | 555 | $0.0053 |
+| Also returning loosely related meetings (`v9-nogrep-noloose`) | 0.84 | 0.88 | 0.72 | 0.51 | 0.87 | 0.44 | 2 | 4.2 | 59,300 | 596 | $0.0035 |
+
+The looser variant's higher cost comes from a lower cached share in that run (31%, against 53–58%). It isn't caused by the shorter prompt.
+
+| Instructions | Answers (answerable) | No-answer without answer | Fully supported | Unsupported | Facts covered | Latest state conveyed | Dates correct | Points per answer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| v7 (app) | 88 of 96 | 9 of 9 | 0.62 | 0.06 | 0.42 | 0.56 (36) | 0.99 (75) | 1.7 |
+| Without the grep line | 88 of 96 | 6 of 9 | 0.58 | 0.05 | 0.41 | 0.53 (38) | 0.97 (71) | 1.8 |
+| Also looser answer limits | 90 of 96 | 7 of 9 | 0.61 | 0.03 | 0.39 | 0.46 (37) | 0.99 (77) | 2.2 |
+| Also returning loosely related meetings | 95 of 96 | 5 of 9 | 0.56 | 0.07 | 0.38 | 0.42 (40) | 0.98 (81) | 1.9 |
+
+Latency in seconds (mean / median / p90). Queries ran 8 at a time on the final tools and 4 at a time on the earlier ones.
+
+| Configuration | First result | First answer text | Total |
+| --- | --- | --- | --- |
+| Earlier tools, Responses low | 2.3 / 2.1 / 3.2 | 15.2 / 11.3 / 33.0 | 24.1 / 13.5 / 76.1 |
+| Earlier tools, Chat Completions | 2.8 / 2.4 / 3.5 | 21.1 / 16.5 / 32.4 | 36.4 / 20.1 / 91.2 |
+| Final tools, v7 (app) | 3.1 / 2.5 / 4.0 | 13.8 / 12.4 / 24.9 | 16.0 / 13.8 / 29.8 |
+| Final tools, v7 (b) | 2.8 / 2.4 / 3.3 | 13.9 / 13.0 / 24.0 | 15.9 / 14.8 / 26.1 |
+| Final tools, without the grep line | 2.7 / 2.1 / 3.4 | 9.2 / 7.3 / 15.7 | 10.8 / 9.9 / 18.0 |
+| Final tools, looser answer limits | 2.8 / 2.3 / 4.2 | 9.1 / 8.1 / 13.5 | 10.7 / 9.5 / 16.4 |
+| Final tools, loosely related meetings | 2.7 / 2.1 / 3.4 | 9.9 / 8.4 / 17.4 | 11.4 / 10.0 / 20.4 |
+
+## Real library: time context
+
+v7 on the final tools, 31 time-sensitive and evolving queries. *Full* gives the current time with weekday and time zone, and a relative phrase on every date. *Absolute* gives today's date and plain dates. *None* gives no current time and plain dates. The full row is the matching subset of the `v7 (app)` run.
+
+| Time context | R@1 | MRR | nDCG@5 | Coverage | Fully supported | Facts covered | Latest state conveyed | Dates correct | Cost per query |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Full | 0.74 | 0.76 | 0.55 | 0.26 | 0.67 | 0.45 | 0.58 (19) | 1.00 (24) | $0.0040 |
+| Absolute | 0.77 | 0.80 | 0.61 | 0.33 | 0.63 | 0.39 | 0.56 (18) | 0.92 (25) | $0.0043 |
+| None | 0.84 | 0.87 | 0.64 | 0.34 | 0.61 | 0.47 | 0.43 (21) | 0.92 (25) | $0.0043 |
+
+On 31 queries one query moves MRR by about 0.03, so the retrieval differences are within run-to-run variation. Among the 10 time-relative queries, the full context lost one to the week boundary (上周三) and one to a plain-text ending.
 
 ## Model comparison
 
@@ -57,6 +188,24 @@ Final design (v4: names in listings, sorted request keys, `|` alternatives in gr
 | gpt-5.4-nano | native, default | 0.88 | 0.98 | 0.96 | 0.79 | 0.75 | 5.2 | 9.4 | 60,700 | 613 | 11.4 | $0.0054 |
 
 Remaining misses for the larger models are mostly ranking choices between two related meetings, such as the SSO roadmap ranked above the customer call that requested SSO. gpt-6-luna's misses vary between runs: an occasional empty finish on a structure question, or an extra related meeting.
+
+## Answer faithfulness
+
+gpt-6-luna, native tools with reasoning off, the Smart Search task, all 51 queries. Two runs per instruction version.
+
+| Instructions | Run | MRR | Precision | Answers (answerable) | No-answer without answer | Fully supported | Partly | Unsupported | Lead supported | Facts covered | Words per point | Citations per point | Over 30 words | Output tokens | Seconds (median) | Cost per query |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| v5 (app) | a | 0.99 | 0.98 | 46 of 47 | 4 of 4 | 0.73 | 0.27 | 0.00 | 0.80 | 0.93 | 20.9 | 2.3 | 2 of 56 | 342 | 7.2 | $0.0009 |
+| v5 (app) | b | 1.00 | 0.97 | 47 of 47 | 4 of 4 | 0.69 | 0.31 | 0.00 | 0.83 | 0.88 | 21.3 | 2.3 | 2 of 58 | 373 | 7.6 | $0.0010 |
+| v6 | a | 0.98 | 0.98 | 46 of 47 | 4 of 4 | 0.81 | 0.19 | 0.00 | 0.80 | 0.91 | 21.8 | 2.2 | 4 of 57 | 399 | 8.1 | $0.0011 |
+| v6 | b | 0.97 | 0.99 | 46 of 47 | 4 of 4 | 0.68 | 0.32 | 0.00 | 0.87 | 0.88 | 21.2 | 2.4 | 3 of 57 | 395 | 8.0 | $0.0011 |
+
+The missing answer is a structure query (both named people present) where the model returned the meeting without an answer. Typical partly supported points:
+- Adding “in the first quarter” from a summary that wasn't cited.
+- Naming the Team plan when the cited row says only “twelve dollars per seat”.
+- Calling a threshold a disk alert when the cited row says only “the alert threshold”.
+
+The judge's first input showed points without their meeting titles. It then rated titles and dates, which the app shows beside each point, as unsupported: 0.64 fully supported for v5 run a. The table uses the corrected input.
 
 ## Design iterations
 
@@ -90,14 +239,27 @@ AGENTS.md adds about 3,000 input tokens per request but saves half a turn, so it
 
 ## Spend
 
-Chat completions: $6.60 across all runs, from the API's usage fields and published prices: gpt-6-sol $2.59, gpt-6.1-terra $2.75, gpt-5.4-nano $0.49, and gpt-6-luna $0.77. Embeddings for the stand-in search cost under $0.01. The budget was $10.
+Agent design and model comparison: $6.60 in chat completions across all runs, from the API's usage fields and published prices: gpt-6-sol $2.59, gpt-6.1-terra $2.75, gpt-5.4-nano $0.49, and gpt-6-luna $0.77. Embeddings for the stand-in search cost under $0.01. The budget was $10.
+
+Answer evaluation: $0.21 for four gpt-6-luna Smart Search runs, and $0.34 for gpt-6-sol judging, including one discarded judge pass. Total $0.55, within a $2 budget.
+
+Real library: $8.99 of a $10 budget:
+- Building and labelling the test set: $2.24. Condensing $0.20, topic discovery $0.10, query generation $0.39, pooling $0.04, labelling $1.42, and grading meetings the runs returned that the pool missed $0.10.
+- Agent runs: $3.82, for 9 full runs, 2 time-context runs and a smoke run.
+- Judging with gpt-6-sol: $2.93.
 
 ## Limitations
 
-- The library is small and synthetic: 62 meetings, with facts written to be findable. Scores are near the ceiling and separate models weakly. A real library has thousands of meetings, longer transcripts and more ambiguity.
+- The synthetic library is small: 62 meetings, with facts written to be findable. Scores are near the ceiling and separate models weakly. A real library has thousands of meetings, longer transcripts and more ambiguity.
 - The search backend is a stand-in. OpenAI embeddings are likely stronger than the local Core ML model on vague queries, so the agent may need more searches with Quick search.
 - Most configurations ran once. Run-to-run variance (±0.03 MRR) is as large as most differences between configurations.
 - Gold labels involve judgment. Several "misses" return a related meeting, such as the SSO roadmap, first.
-- Only Chat Completions was tested. The Responses API may allow tools with reasoning on gpt-6 models; that wasn't tested.
+- The real-library labels come from an LLM judge over a pooled candidate set, with only a small hand-checked sample. Meetings that no pooling source found are unlabelled, so coverage and precision may be understated.
+- The real library is one person's: mostly work meetings on a few projects, in Chinese and English. Results may differ for other libraries.
+- On the earlier tools, the slow grep and the token budget stopped 14–25% of runs before they finished. On the final tools they stop 2–9%, nearly all by the token budget. Limit endings count as returning nothing, while the app shows the passages gathered so far.
+- Most configurations on the real library ran once. Two runs of the same configuration differed by 0.07 MRR and 0.22 no-answer accuracy.
+- The 9 no-answer queries count only an empty result as correct. Some answers that return a related meeting say plainly that no meeting answers the search.
 - Latency includes OpenAI network time and 6 concurrent queries. It doesn't include warming the local search model.
+- Answer support is judged by one model, gpt-6-sol, from the same family as the agent model. No person checked the verdicts. The judge sees only the text under cited labels, so a point is partly supported when it uses context from a passage the agent read but didn't cite, even if the fact is true.
+- Transcripts in the synthetic library are short and explicit. Real meetings bury facts in longer, less direct speech, which likely lowers answer coverage and support.
 - Costs use list prices read on 2026-12-06 and the API's usage fields. Billing could differ slightly.
