@@ -174,7 +174,11 @@ actor LiveTranscriptProjectionStorage {
                         overrides: metadata.overrides ?? [], finished: finished)
                 }
                 if !finished { draft.complete = false }
-                let checkpoint = try JSONEncoder().encode(
+                // The skip below compares bytes, and JSONEncoder's key order is not stable between
+                // calls, so the checkpoint is encoded with sorted keys.
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                let checkpoint = try encoder.encode(
                     LiveTranscriptProjection.Checkpoint(
                         bytes: nextBytes, rows: nextCount,
                         draft: draft, segments: finished ? [] : recent.map { TranscriptSegment(live: $0) },
