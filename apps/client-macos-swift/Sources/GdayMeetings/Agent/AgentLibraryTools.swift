@@ -91,20 +91,20 @@ struct AgentReadTool: AgentTool {
     let library: AgentLibrary
     let formats: AgentFormats
     var capability: AgentToolCapability { .read }
-    static let totalLimit = 120_000
+    /// Characters one call returns across all its items.
+    static let totalLimit = 36_000
     var spec: AgentToolSpec {
         let selector = AgentSelector.schema
         return AgentToolSpec(
             name: "read",
             description:
-                "Read any library file, whole or in part. Transcripts and audio accept time ranges in seconds and return rows with speakers; audio returns the transcript of that range. Read several files in one call with items.",
+                "Read a piece of a library file; the header says where it sits and how to read earlier or later. Transcripts return rows with speakers; audio returns the transcript of a time range. Read several files in one call with items.",
             parameters: AgentSchema.object([
-                "path": AgentSchema.string("File to read."),
+                "path": AgentSchema.string("File to read; optional with an around label."),
                 "selector": selector,
                 "items": [
                     "type": "array", "description": "Several reads at once, up to 12.",
-                    "items": AgentSchema.object(
-                        ["path": AgentSchema.string("File."), "selector": selector], required: ["path"]),
+                    "items": AgentSchema.object(["path": AgentSchema.string("File."), "selector": selector]),
                 ],
             ]))
     }
@@ -116,6 +116,9 @@ struct AgentReadTool: AgentTool {
 
     func summarize(_ arguments: AgentJSON) -> String {
         let items = items(arguments)
+        if items.count == 1, case .around(.label(let label), _, _)? = try? AgentSelector.parse(items[0]["selector"]) {
+            return "read \(label)"
+        }
         guard items.count == 1, let path = items[0]["path"]?.stringValue else { return "read \(items.count) files" }
         let name = (path as NSString).lastPathComponent
         let meeting = AgentText.meetingFolder(path).map { ($0 as NSString).lastPathComponent + "/" } ?? ""
@@ -129,7 +132,8 @@ struct AgentReadTool: AgentTool {
     func execute(_ arguments: AgentJSON) async throws -> AgentToolResult {
         let items = items(arguments)
         let context = AgentReadContext(
-            library: library, formats: formats, limit: max(8_000, Self.totalLimit / max(1, items.count)))
+            library: library, formats: formats,
+            limit: min(AgentPiece.maximumSize, max(AgentPiece.defaultSize, Self.totalLimit / max(1, items.count))))
         var sections: [String] = []
         var paths: [String] = []
         var payloads: [AgentJSON] = []
@@ -138,10 +142,20 @@ struct AgentReadTool: AgentTool {
         for item in items {
             try Task.checkCancellation()
             do {
-                let entry = try library.entry(try item.requiredString("path"))
+                var selector = try AgentSelector.parse(item["selector"])
+                var path = item["path"]?.stringValue
+                // A label names a passage from this run; it resolves to its file and position.
+                if case .around(.label(let label), let before, let after)? = selector {
+                    guard let passage = AgentRunContext.evidence?.entry(label) else {
+                        throw AgentToolError("No passage \(label) in this run.")
+                    }
+                    path = passage.path
+                    selector = .around(passage.anchor, before: before, after: after)
+                }
+                guard let path, !path.isEmpty else { throw AgentToolError("Missing path.") }
+                let entry = try library.entry(path)
                 guard !entry.isDirectory else { throw AgentToolError("\(entry.path) is a folder. Use list.") }
-                let output = try formats.reader(for: entry).read(
-                    entry, selector: try AgentSelector.parse(item["selector"]), context: context)
+                let output = try formats.reader(for: entry).read(entry, selector: selector, context: context)
                 sections.append(output.text)
                 paths += output.paths
                 count += output.count ?? 0
@@ -228,6 +242,9 @@ struct AgentFindTool: AgentTool {
 struct AgentGrepTool: AgentTool {
     let library: AgentLibrary
     let formats: AgentFormats
+    /// One call's wall-clock budget. A library-wide search over long transcripts stops here and
+    /// returns what it found, so it can't consume the run's time limit.
+    var timeLimit: Duration = .seconds(20)
     var capability: AgentToolCapability { .read }
     var spec: AgentToolSpec {
         AgentToolSpec(
@@ -256,28 +273,11 @@ struct AgentGrepTool: AgentTool {
         let start = try library.entry(arguments["path"]?.stringValue ?? "")
         let glob = arguments["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
         let limit = arguments.optionalInt("limit", default: 200, range: 1...1000)
-        let caseSensitive = arguments["caseSensitive"]?.boolValue ?? false
-        let expression: NSRegularExpression?
-        if arguments["regex"]?.boolValue == true {
-            do {
-                expression = try NSRegularExpression(
-                    pattern: pattern, options: caseSensitive ? [] : [.caseInsensitive])
-            }
-            catch { throw AgentToolError("The regular expression is invalid.") }
-        }
-        else {
-            expression = nil
-        }
-        // Models often write `a|b` without regex; literal search treats | as alternatives.
-        let alternatives = pattern.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        func matches(_ text: Substring) -> Bool {
-            if let expression {
-                let string = String(text)
-                return expression.firstMatch(in: string, range: NSRange(string.startIndex..., in: string)) != nil
-            }
-            return alternatives.contains { text.range(of: $0, options: caseSensitive ? [] : [.caseInsensitive]) != nil }
-        }
+        let matcher = try AgentGrepMatcher(
+            pattern: pattern, regex: arguments["regex"]?.boolValue == true,
+            caseSensitive: arguments["caseSensitive"]?.boolValue ?? false)
+        let deadline = ContinuousClock.now + timeLimit
+        let shouldStop = { Task.isCancelled || ContinuousClock.now >= deadline }
 
         var files: [AgentEntry] = []
         if start.isDirectory {
@@ -295,32 +295,74 @@ struct AgentGrepTool: AgentTool {
         var paths: [String] = []
         var matched = 0
         var truncated = false
+        var searched = 0
+        var stoppedEarly = false
+        // Output shares the read tool's per-call cap, so one grep can't fill the token budget.
+        var characters = 0
+        var omitted: (count: Int, path: String, line: Int)? = nil
         for entry in files {
             try Task.checkCancellation()
+            guard !shouldStop() else {
+                stoppedEarly = true
+                break
+            }
+            searched += 1
             let reader = formats.reader(for: entry)
+            // Matching runs on the file as stored; only the lines shown are redacted. A file
+            // re-rendered by structural redaction is searched in its redacted form instead.
+            let structural = library.isStructurallyRedacted(entry)
             guard !(reader is AgentAudioReader), entry.size <= AgentLibrary.textLimit,
-                let text = try? library.text(entry), matches(text[...])
+                let text = try? (structural ? library.text(entry) : library.unredactedText(entry))
             else { continue }
-            var fileLines: [String] = []
-            for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()
-            where matches(line) {
-                guard matched < limit else {
-                    truncated = true
-                    break
+            // One extra line tells whether the limit cut the results.
+            let found = matcher.matchingLines(in: text, limit: limit - matched + 1, shouldStop: shouldStop)
+            try Task.checkCancellation()
+            if !found.lines.isEmpty {
+                let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+                var fileLines: [String] = []
+                characters += entry.path.count + 1
+                for (position, index) in found.lines.enumerated() where index < lines.count {
+                    guard matched < limit else {
+                        truncated = true
+                        break
+                    }
+                    let line = structural ? String(lines[index]) : AgentSecrets.redactText(String(lines[index]))
+                    // A match inside a redacted secret doesn't count, so grep can't probe secret values.
+                    guard structural || matcher.matches(line) else { continue }
+                    matched += 1
+                    var rendered = reader.renderLine(line[...])
+                    if rendered.count > 400 { rendered = String(rendered.prefix(400)) + "…" }
+                    let shown = "  \(index + 1): \(rendered)"
+                    guard characters + shown.count < AgentReadTool.totalLimit else {
+                        matched -= 1
+                        omitted = (found.lines.count - position, entry.path, index + 1)
+                        break
+                    }
+                    characters += shown.count + 1
+                    fileLines.append(shown)
                 }
-                matched += 1
-                var rendered = reader.renderLine(line)
-                if rendered.count > 400 { rendered = String(rendered.prefix(400)) + "…" }
-                fileLines.append("  \(index + 1): \(rendered)")
+                if !fileLines.isEmpty {
+                    output.append(entry.path + "\n" + fileLines.joined(separator: "\n"))
+                    paths.append(entry.path)
+                }
             }
-            if !fileLines.isEmpty {
-                output.append(entry.path + "\n" + fileLines.joined(separator: "\n"))
-                paths.append(entry.path)
+            if found.stopped {
+                stoppedEarly = true
+                break
             }
-            if truncated { break }
+            if truncated || omitted != nil { break }
         }
         var header = matched == 0 ? "No matches." : "\(matched) matching lines in \(paths.count) files"
+        if let omitted {
+            header +=
+                ". Output limit reached; at least \(omitted.count) more matches from \(omitted.path) line \(omitted.line) on were left out. Narrow pattern, path or name, or read around that line"
+            truncated = false
+        }
         if truncated { header += ". Limit reached; narrow path or name, or raise limit" }
+        if stoppedEarly {
+            header +=
+                ". Stopped after \(timeLimit.components.seconds) seconds with \(searched) of \(files.count) files searched; narrow path or name to search the rest"
+        }
         return AgentToolResult(
             text: header + "\n" + output.joined(separator: "\n"), summary: "\(matched) matches", count: matched,
             counts: ["files": paths.count], paths: paths)

@@ -6,17 +6,15 @@ import Testing
 
 struct AppleTranscriptionAccuracyTests {
     @Test func existingSettingsKeepFastLiveResults() throws {
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        #expect(!settings.thisMacFavorAccuracy)
-        #expect(!AppSettings().thisMacFavorAccuracy)
+        #expect(!AppSettings().thisMac.favorAccuracy)
     }
 
     @Test(arguments: [false, true])
     func preferenceSurvivesReload(_ enabled: Bool) throws {
         var settings = AppSettings()
-        settings.thisMacFavorAccuracy = enabled
+        settings.thisMac.favorAccuracy = enabled
         let data = try JSONEncoder().encode(settings)
-        #expect(try JSONDecoder().decode(AppSettings.self, from: data).thisMacFavorAccuracy == enabled)
+        #expect(try JSONDecoder().decode(AppSettings.self, from: data).thisMac.favorAccuracy == enabled)
     }
 
     @Test(arguments: [false, true])

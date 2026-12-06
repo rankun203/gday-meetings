@@ -12,7 +12,17 @@ struct LibrarySearchResultsView: View {
     var selectMatch: (SearchDisplayResult) -> Void = { _ in }
     var canPlay = true
     var index: LibraryIndex?
+    /// The Smart Search answer inspector, owned by the window so it survives navigation.
+    var answerPresented: Binding<Bool> = .constant(false)
+    var searchWithQuickSearch: () -> Void = {}
+    var openSmartSearchSettings: () -> Void = {}
+    var downloadQuickSearchModel: () -> Void = {}
+    /// Changes when meetings are added or removed, so citations to deleted meetings disable.
+    var libraryRevision: UUID?
     @AppStorage("showSearchRankingDetails") private var showRankingDetails = false
+    /// Wide enough for the answer inspector beside the results.
+    @ViewState private var fitsAnswer = true
+    @ViewState private var missingMeetings: Set<UUID> = []
     @ViewState private var summaries: [UUID: String] = [:]
     @ViewState private var playableMeetings: Set<UUID> = []
     @ViewState private var timelines: [String: SearchResultTimeline] = [:]
@@ -30,15 +40,82 @@ struct LibrarySearchResultsView: View {
         return session.total.map { "\($0.formatted()) \($0 == 1 ? "match" : "matches")" } ?? "Searching…"
     }
 
+    private var isSmart: Bool { session.provider == .smart }
+
     var body: some View {
+        results
+            .inspector(isPresented: isSmart ? answerPresented : .constant(false)) {
+                SmartSearchAnswerView(
+                    model: session.smart, missingMeetings: missingMeetings, open: open, play: selectMatch,
+                    navigate: navigate, retry: retry, searchWithQuickSearch: searchWithQuickSearch
+                )
+                .inspectorColumnWidth(min: 280, ideal: 340, max: 440)
+            }
+            // Measures the whole detail column, inspector included.
+            .onGeometryChange(for: Bool.self) {
+                $0.size.width >= Self.answerMinimumWidth
+            } action: {
+                fitsAnswer = $0
+            }
+            .onChange(of: session.smart.runID) {
+                // Each Smart Search opens the answer beside wide results, unless hidden this session.
+                guard isSmart else { return }
+                answerPresented.wrappedValue = fitsAnswer && !SearchProviderSwitch.shared.answerHidden
+            }
+            .onChange(of: isSmart) { _, smart in if !smart { answerPresented.wrappedValue = false } }
+            .toolbar {
+                if isSmart {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(action: toggleAnswer) {
+                            Label(
+                                answerPresented.wrappedValue ? "Hide Answer" : "Show Answer",
+                                systemImage: "sidebar.trailing")
+                        }
+                        .help(answerPresented.wrappedValue ? "Hide Answer" : "Show Answer")
+                    }
+                }
+            }
+            .focusedSceneValue(
+                \.answerInspector,
+                isSmart ? AnswerInspectorCommand(isPresented: answerPresented.wrappedValue, toggle: toggleAnswer) : nil)
+    }
+
+    static let answerMinimumWidth: CGFloat = 760
+
+    private func toggleAnswer() {
+        answerPresented.wrappedValue.toggle()
+        SearchProviderSwitch.shared.answerHidden = !answerPresented.wrappedValue
+    }
+
+    private var results: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text(status).font(.headline)
-                    if session.isLoading { ProgressView().controlSize(.small) }
+                    if isSmart {
+                        SmartSearchStatus(
+                            model: session.smart, completion: session.completion, failure: session.smartFailure,
+                            isRunning: session.isLoading, stop: session.stopSmart)
+                        if session.smartFailure != nil, !session.isLoading {
+                            Button("Try Again", action: retry)
+                            Button("Search with Quick Search", action: searchWithQuickSearch)
+                        }
+                    }
+                    else {
+                        Text(status).font(.headline)
+                        if session.isLoading { ProgressView().controlSize(.small) }
+                    }
                     Spacer()
                     Toggle("Show Ranking Details", isOn: $showRankingDetails).toggleStyle(.checkbox)
                         .disabled(session.mode != .semantic || !session.usesRankedSearch)
+                }
+                if isSmart {
+                    SmartSearchSteps(model: session.smart, downloadQuickSearchModel: downloadQuickSearchModel)
+                    if !fitsAnswer && !answerPresented.wrappedValue {
+                        SmartSearchAnswerSummaryRow(model: session.smart) {
+                            answerPresented.wrappedValue = true
+                            SearchProviderSwitch.shared.answerHidden = false
+                        }
+                    }
                 }
                 if !matchedPeople.isEmpty {
                     ViewThatFits(in: .horizontal) {
@@ -69,8 +146,12 @@ struct LibrarySearchResultsView: View {
             )
             .frame(maxWidth: .infinity)
             .overlay {
-                if session.isLoading && session.displayResults.isEmpty {
+                // Smart Search shows its steps instead of a centered spinner.
+                if session.isLoading && session.displayResults.isEmpty && !isSmart {
                     ProgressView("Searching…")
+                }
+                else if session.isLoading && isSmart {
+                    EmptyView()
                 }
                 else if session.total == 0 && session.error == nil && !session.contentQuery.isEmpty {
                     ContentUnavailableView.search(text: session.contentQuery)
@@ -82,6 +163,10 @@ struct LibrarySearchResultsView: View {
                         Text(error)
                     } actions: {
                         Button("Try Again", action: retry)
+                        if isSmart {
+                            Button("Search with Quick Search", action: searchWithQuickSearch)
+                            Button("Open Smart Search Settings", action: openSmartSearchSettings)
+                        }
                     }
                 }
             }
@@ -116,6 +201,25 @@ struct LibrarySearchResultsView: View {
                 playableMeetings = Set(values.0.values.filter { !$0.audioFiles.isEmpty }.map(\.id))
             }
         }
+        .task(id: AnswerMeetingsKey(meetings: answerMeetings, revision: libraryRevision)) {
+            let ids = answerMeetings
+            guard !ids.isEmpty, let index else {
+                missingMeetings = []
+                return
+            }
+            let missing = await Task.detached(priority: .utility) {
+                ids.filter { (try? index.entry(id: $0)) == nil }
+            }.value
+            if !Task.isCancelled { missingMeetings = missing }
+        }
+    }
+
+    /// Keyed by meetings so a streaming draft checks the library only when a meeting is added.
+    private var answerMeetings: Set<UUID> { Set(session.smart.answer.shownAnswer?.points.map(\.meetingID) ?? []) }
+
+    private struct AnswerMeetingsKey: Equatable {
+        let meetings: Set<UUID>
+        let revision: UUID?
     }
 
     private func peopleRow(_ candidates: [PeopleNameCandidate], limit: Int) -> some View {

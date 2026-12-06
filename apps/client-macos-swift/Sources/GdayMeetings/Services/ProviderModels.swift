@@ -11,26 +11,29 @@ struct ProviderModel: Codable, Equatable, Identifiable {
 enum ProviderModelList {
     static let maximumModels = 5_000
 
-    /// The list depends on the endpoint only. Keys are excluded so the cache file
-    /// holds no credential-derived value.
-    static func fingerprint(_ provider: ServiceProvider) -> String {
+    /// The list depends on the endpoint only. Keys are excluded so the cache holds no
+    /// credential-derived value.
+    static func fingerprint(endpoint: String) -> String {
         ProviderMetadataCache<[ProviderModel]>.fingerprint([
-            provider.kind.rawValue, provider.endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
+            ConnectionKind.openAICompatible.rawValue, endpoint.trimmingCharacters(in: .whitespacesAndNewlines),
         ])
     }
 
-    static func request(_ provider: ServiceProvider) throws -> URLRequest {
-        let url = try ProviderEndpoint.base(provider.endpoint).appendingPathComponent("models")
-        return ProviderEndpoint.authorized(url, key: provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+    static func request(endpoint: String, apiKey: String) throws -> URLRequest {
+        let url = try ProviderEndpoint.base(endpoint).appendingPathComponent("models")
+        return ProviderEndpoint.authorized(url, key: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    static func fetch(_ provider: ServiceProvider) async throws -> ProviderResult<[ProviderModel]> {
+    /// `targetID` and `name` identify the connection or provider whose endpoint is listed.
+    static func fetch(targetID: UUID, name: String, endpoint: String, apiKey: String) async throws
+        -> ProviderResult<[ProviderModel]>
+    {
         try await ProviderDataOperation.perform(
-            targetID: provider.id, target: provider.name, endpoint: provider.endpoint,
+            targetID: targetID, target: name, endpoint: endpoint,
             bodies: ["model discovery"], purpose: "Load models"
         ) {
             let response = try await ServiceHTTP.json(
-                request(provider), trace: .init(provider: provider.name, data: "model list"))
+                request(endpoint: endpoint, apiKey: apiKey), trace: .init(provider: name, data: "model list"))
             return try parse(response)
         }
     }
@@ -71,9 +74,9 @@ enum ProviderModelList {
     }
 }
 
-/// When the provider panel may list models automatically. Listing is free
-/// metadata, so it may run without a button, but never for a disabled provider
-/// unless the person is entering that provider's endpoint or key.
+/// When a pane may list models automatically. Listing is free metadata, so it may
+/// run without a button, but never for a disabled connection or provider unless the
+/// person is entering its endpoint or key.
 enum ProviderModelListPolicy {
     enum Plan: Equatable {
         case none
@@ -84,13 +87,15 @@ enum ProviderModelListPolicy {
     }
     static let debounce: Duration = .milliseconds(800)
 
-    static func plan(draft: ServiceProvider, saved: ServiceProvider?) -> Plan {
-        guard draft.kind == .openAICompatible,
-            !draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+    /// `draft` and `saved` are endpoint and key pairs; `enabled` is the saved on/off state.
+    static func plan(
+        draft: (endpoint: String, apiKey: String), saved: (endpoint: String, apiKey: String)?, enabled: Bool
+    ) -> Plan {
+        guard !draft.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             (try? ProviderEndpoint.base(draft.endpoint)) != nil
         else { return .none }
         let editing = saved.map { draft.endpoint != $0.endpoint || draft.apiKey != $0.apiKey } ?? true
         if editing { return .debounced }
-        return draft.isEnabled ? .immediate : .none
+        return enabled ? .immediate : .none
     }
 }

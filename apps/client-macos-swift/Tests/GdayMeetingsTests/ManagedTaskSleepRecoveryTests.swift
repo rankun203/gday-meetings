@@ -49,12 +49,12 @@ private final class SleepResponseCounter: @unchecked Sendable {
     }
 
     private func setup(_ store: MeetingStore, origin: String) async -> UUID {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = origin + "/v1"
         provider.model = "fixture"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         let id = await store.createMeeting(title: "Synthetic sleep summary")
         var meeting = store.meetings[0]
         meeting.notes = "Send the report."

@@ -37,7 +37,7 @@ struct PipelineStepTests {
 
     @Test func tableProducesTheHandWiredGraphForEverySettingsCombination() {
         let meeting = Meeting(title: "Synthetic graph fixture")
-        let remote = ServiceProvider(kind: .openAICompatible)
+        let remote = ServiceProvider(kind: .summarization)
         for mask in 0..<(1 << 8) {
             var settings = AppSettings()
             settings.autoTranscribe = mask & 1 != 0
@@ -47,10 +47,10 @@ struct PipelineStepTests {
             settings.autoExtractTodos = mask & 16 != 0
             settings.autoTranscribeEvenWithLiveTranscript = mask & 32 != 0
             if mask & 128 != 0 {
-                settings.serviceProviders = [remote]
-                settings.transcriptionProviderID = ThisMacProvider.id
-                settings.summaryProviderID = remote.id
-                settings.diarizationProviderID = remote.id
+                settings.providers = [ThisMacProvider.record(), remote]
+                settings.defaultProviders.transcription = ThisMacProvider.id
+                settings.defaultProviders.summarization = remote.id
+                settings.defaultProviders.diarization = remote.id
             }
             let transcribeAfter = mask & 64 != 0
             let table = RecordingPipeline.tasks(meeting: meeting, settings: settings, transcribeAfter: transcribeAfter)
@@ -173,7 +173,7 @@ struct PipelineStepTests {
             task.providerName =
                 provider == ThisMacProvider.id
                 ? "This Mac"
-                : settings.serviceProviders.first(where: { $0.id == provider })?.name
+                : settings.providers.first(where: { $0.id == provider })?.name
             task.isAutomatic = true
             task.extractTodosAfterSummary = false
             if !enabled {
@@ -192,17 +192,17 @@ struct PipelineStepTests {
         records[0].state = .running
         let transcript = node(
             .transcription, enabled: transcribeAfter && settings.autoTranscribe,
-            dependencies: [saved], provider: settings.transcriptionProviderID)
+            dependencies: [saved], provider: settings.defaultProviders.transcription)
         records[records.count - 1].preferFinalizedLiveTranscript = !settings.autoTranscribeEvenWithLiveTranscript
         let labels = node(
             .diarization, enabled: settings.automaticDiarizationEnabled,
-            dependencies: [saved, transcript], provider: settings.diarizationProviderID)
+            dependencies: [saved, transcript], provider: settings.defaultProviders.diarization)
         let people = node(
             .speakerAssociation, enabled: settings.recognizeSpeakers,
             dependencies: [saved, labels])
         let summary = node(
             .summary, enabled: settings.autoSummarize,
-            dependencies: [saved, transcript, labels, people], provider: settings.summaryProviderID)
+            dependencies: [saved, transcript, labels, people], provider: settings.defaultProviders.summarization)
         _ = node(
             .todoExtraction, enabled: settings.autoExtractTodos,
             dependencies: [saved, summary])

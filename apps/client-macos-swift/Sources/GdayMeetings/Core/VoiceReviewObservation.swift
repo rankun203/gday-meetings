@@ -63,7 +63,7 @@ final class VoiceReviewObservation: ObservableObject {
     {
         Snapshot(
             people: store.people,
-            policy: store.settings.serviceProviders.first { $0.id == store.settings.diarizationProviderID }?
+            policy: store.settings.providers.first { $0.id == store.settings.defaultProviders.diarization }?
                 .voiceMatchingPolicy ?? .default, libraryWritable: store.libraryWritable,
             canUndo: library.canUndo, reviewUndoID: library.reviewUndoID,
             reviewEvidenceRevision: library.reviewEvidenceRevision,

@@ -104,7 +104,7 @@ struct PeopleScanPresentation: Equatable {
             if busy != active { busy = active }
         }.store(in: &subscriptions)
         store.$settings.sink { [weak self] settings in
-            let value = settings.serviceProviders.first { $0.id == settings.diarizationProviderID }
+            let value = settings.providers.first { $0.id == settings.defaultProviders.diarization }
             if self?.provider != value { self?.provider = value }
         }.store(in: &subscriptions)
         Publishers.CombineLatest3(store.$recordingID, store.$isStartingRecording, store.$isFinalizingRecording)

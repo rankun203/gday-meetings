@@ -58,7 +58,7 @@ struct MeetingDataPrivacyView: View {
     }
 
     private var destinations: [UUID: ServiceProvider] {
-        Dictionary(store.settings.serviceProviders.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        Dictionary(store.settings.providers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     private func destination(_ flow: DataFlow) -> String {

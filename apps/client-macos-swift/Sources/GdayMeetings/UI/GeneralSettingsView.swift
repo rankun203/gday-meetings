@@ -61,14 +61,15 @@ struct GeneralSettingsView: View {
                         group("Recording") {
                             feature(
                                 "Automatically Transcribe", enabled: setting(\.showLiveTranscript),
-                                capability: .liveTranscription, provider: store.settings.liveTranscriptionProviderID)
+                                capability: .liveTranscription,
+                                provider: store.settings.defaultProviders.liveTranscription)
                             Text("Speaker labels are added after recording.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         group("After Recording") {
                             feature(
                                 "Automatically Transcribe", enabled: setting(\.autoTranscribe),
-                                capability: .transcription, provider: store.settings.transcriptionProviderID)
+                                capability: .transcription, provider: store.settings.defaultProviders.transcription)
                             if store.settings.autoTranscribe {
                                 switchRow(
                                     "Automatically Replace Live Transcripts",
@@ -78,7 +79,7 @@ struct GeneralSettingsView: View {
                             }
                             feature(
                                 "Automatically Diarize", enabled: .constant(store.settings.automaticDiarizationEnabled),
-                                capability: .diarization, provider: store.settings.diarizationProviderID,
+                                capability: .diarization, provider: store.settings.defaultProviders.diarization,
                                 prerequisite: recordedLabelingPrerequisite, togglesFeature: false)
                             Group {
                                 switchRow(
@@ -99,10 +100,10 @@ struct GeneralSettingsView: View {
                                 "Automatically Associate People", enabled: setting(\.recognizeSpeakers), status: .ready)
                             feature(
                                 "Automatically Summarize", enabled: setting(\.autoSummarize),
-                                capability: .summarization, provider: store.settings.summaryProviderID)
+                                capability: .summarization, provider: store.settings.defaultProviders.summarization)
+                            // To-dos are parsed from the saved summary on this Mac; they need no provider.
                             feature(
-                                "Automatically Extract To-Dos", enabled: setting(\.autoExtractTodos),
-                                capability: .summarization, provider: store.settings.summaryProviderID,
+                                "Automatically Extract To-Dos", enabled: setting(\.autoExtractTodos), status: .ready,
                                 prerequisite: store.settings.autoSummarize ? nil : "Turn on Automatically Summarize.")
                             Text("Extracts to-dos from completed summaries.").font(.caption).foregroundStyle(.secondary)
                         }
@@ -118,20 +119,21 @@ struct GeneralSettingsView: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .topLeading)
                     VStack(alignment: .leading, spacing: AppTheme.sectionSpacing) {
-                        group("Capability Providers") {
+                        group("Default Providers") {
                             provider(
                                 "Live Transcription", capability: .liveTranscription,
-                                selected: store.settings.liveTranscriptionProviderID)
+                                selected: store.settings.defaultProviders.liveTranscription)
                             provider(
                                 "Recorded Transcription", capability: .transcription,
-                                selected: store.settings.transcriptionProviderID)
+                                selected: store.settings.defaultProviders.transcription)
                             provider(
                                 "Speaker Diarization", capability: .diarization,
-                                selected: store.settings.diarizationProviderID)
+                                selected: store.settings.defaultProviders.diarization)
                             provider(
-                                "Summarization", capability: .summarization, selected: store.settings.summaryProviderID)
-                            provider("Search", capability: .search, selected: store.settings.searchProviderID)
-                            Button("Configure Capability Providers") { settingsTab = "providers" }
+                                "Summarization", capability: .summarization,
+                                selected: store.settings.defaultProviders.summarization)
+                            provider("Search", capability: .search, selected: store.settings.defaultProviders.search)
+                            Button("Configure Providers") { settingsTab = "providers" }
                                 .buttonStyle(.link).font(.callout)
                         }
                         Text(
@@ -161,14 +163,11 @@ struct GeneralSettingsView: View {
     }
 
     private var recordedLabelingPrerequisite: String? {
-        guard
-            let provider = store.settings.serviceProviders.first(where: {
-                $0.id == store.settings.diarizationProviderID
-            }),
+        guard let provider = store.settings.provider(store.settings.defaultProviders.diarization),
             provider.kind == .runpod || provider.kind == .gdayWebsite
         else { return nil }
         guard store.settings.autoTranscribe else { return "Turn on Automatically Transcribe." }
-        guard store.settings.transcriptionProviderID == provider.id else {
+        guard store.settings.defaultProviders.transcription == provider.id else {
             return "Choose the same provider for Recorded Transcription and Speaker Diarization."
         }
         return nil
@@ -188,9 +187,10 @@ struct GeneralSettingsView: View {
         HealthIdentity(
             configuration: .init(store.settings),
             selections: [
-                store.settings.liveTranscriptionProviderID,
-                store.settings.transcriptionProviderID,
-                store.settings.diarizationProviderID, store.settings.summaryProviderID, store.settings.searchProviderID,
+                store.settings.defaultProviders.liveTranscription,
+                store.settings.defaultProviders.transcription,
+                store.settings.defaultProviders.diarization, store.settings.defaultProviders.summarization,
+                store.settings.defaultProviders.search,
             ])
     }
 
@@ -290,9 +290,11 @@ private struct GeneralProviderPicker: View {
     }
 
     private var candidates: [(id: UUID, name: String)] {
-        var result = store.settings.serviceProviders.filter { $0.kind.capabilities.contains(capability) }
+        var result = store.settings.providers.filter { $0.kind.capabilities.contains(capability) }
             .map { (id: $0.id, name: $0.name) }
-        if ThisMacProvider.capabilities.contains(capability) { result.insert((ThisMacProvider.id, "This Mac"), at: 0) }
+        if capability == .search, store.settings.isTextSearchEnabled {
+            result.append((TextSearchProvider.id, "Text Search"))
+        }
         return result
     }
     private var selectedName: String {

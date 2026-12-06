@@ -40,20 +40,22 @@ import Testing
         process.waitUntilExit()
         guard process.terminationStatus == 0 else { throw ServiceError("Couldn't generate test speech.") }
         let store = MeetingStore(dataDirectory: root.appendingPathComponent("library"))
-        var upload = ServiceProvider(kind: .filedrop)
+        var upload = ServiceConnection(kind: .filedrop)
         upload.endpoint = filedropURL
         upload.apiKey = filedropKey
-        upload.enabledCapabilities = [.fileTransfer]
-        var runpod = ServiceProvider(kind: .runpod)
-        runpod.endpoint = runpodURL
-        runpod.apiKey = runpodKey
+        var connection = ServiceConnection(kind: .runpod)
+        connection.endpoint = runpodURL
+        connection.apiKey = runpodKey
+        connection.uploadConnectionID = upload.id
+        var runpod = store.settings.newProvider(kind: .runpod)
+        runpod.connectionID = connection.id
         runpod.enabledCapabilities = [.transcription]
-        runpod.uploadProviderID = upload.id
         store.settings.defaultLanguage = "en"
-        store.settings.serviceProviders = [upload, runpod]
-        store.settings.transcriptionProviderID = runpod.id
+        store.settings.connections = [connection, upload]
+        store.settings.providers.append(runpod)
+        store.settings.defaultProviders.transcription = runpod.id
         _ = try await ProviderConnectionChecker.check(upload)
-        _ = try await ProviderConnectionChecker.check(runpod)
+        _ = try await ProviderConnectionChecker.check(connection)
         let imported = try await store.importAudioFiles([speech])
         let id = try #require(imported.first)
         await store.transcribe(id: id)

@@ -62,8 +62,8 @@ struct MeetingTranscriptView: View {
                 })
     }
     private var scanProvider: ServiceProvider? {
-        store.settings.serviceProviders.first {
-            $0.id == store.settings.diarizationProviderID
+        store.settings.providers.first {
+            $0.id == store.settings.defaultProviders.diarization
         }
     }
     private struct ScanReadinessRequest: Equatable {
@@ -76,7 +76,7 @@ struct MeetingTranscriptView: View {
     private var scanReadinessRequest: ScanReadinessRequest {
         .init(
             directory: store.dataDirectory, configuration: .init(store.settings),
-            providerID: store.settings.diarizationProviderID,
+            providerID: store.settings.defaultProviders.diarization,
             model: localModels.state(for: .community1).healthIdentity, active: scenePhase == .active)
     }
     private var canRestore: Bool {

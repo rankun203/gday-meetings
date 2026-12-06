@@ -181,8 +181,8 @@ extension TaskAttentionTimingTests {
         await store.flushManagedTaskCommands()
         let meetingID = await store.createMeeting(title: "Synthetic meeting")
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         var recordingBegan = false
         let observation = store.managedTaskUpdates.sink { tasks in
             if tasks.contains(where: { $0.kind == .diarization && $0.state == .running }) {
@@ -206,8 +206,8 @@ extension TaskAttentionTimingTests {
         await store.flushManagedTaskCommands()
         let meetingID = await store.createMeeting(title: "Synthetic meeting")
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.recordingID = UUID()
         let id = try #require(await store.queueSpeakerLabelingCommand(id: meetingID))
         let task = try #require(store.managedTask(id: id))
@@ -225,8 +225,8 @@ extension TaskAttentionTimingTests {
         await store.flushManagedTaskCommands()
         let meetingID = await store.createMeeting(title: "Synthetic meeting")
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         store.recordingID = UUID()
         #expect(await store.queueSearchIndexCommand(id: meetingID, revision: "synthetic-source", force: false) == nil)
         let id = try #require(

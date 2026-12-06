@@ -665,7 +665,7 @@ private struct PersonMatchReviewContent: View, Equatable {
             guard store.dataDirectory == root,
                 snapshot.revision == library.reviewEvidenceRevision,
                 policy
-                    == (store.settings.serviceProviders.first(where: { $0.id == store.settings.diarizationProviderID })?
+                    == (store.settings.providers.first(where: { $0.id == store.settings.defaultProviders.diarization })?
                         .voiceMatchingPolicy ?? .default),
                 dependencies.matches(library.reviewEvidence(for: evidenceIDs))
             else {

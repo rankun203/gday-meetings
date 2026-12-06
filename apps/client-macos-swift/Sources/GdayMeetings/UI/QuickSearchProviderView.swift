@@ -9,20 +9,14 @@ struct QuickSearchProviderView: View {
     @Binding var draft: ServiceProvider
     @ViewState private var failure: String?
 
-    private var changed: Bool { store.settings.serviceProviders.first { $0.id == draft.id } != draft }
-    private var readiness: ProviderHealth { health.validationState(providerID: draft.id, capability: .search) }
+    private var changed: Bool { store.settings.providers.first { $0.id == draft.id } != draft }
 
     var body: some View {
         Form {
-            Section {
-                Label(draft.kind.title, systemImage: draft.kind.systemImage).font(.title2.weight(.semibold))
-                TextField("Name", text: $draft.name)
-                Toggle("Enabled", isOn: $draft.isEnabled)
-                Text(
-                    "Searches meeting titles, notes, summaries, and transcripts by meaning on this Mac."
-                )
-                .font(.callout).foregroundStyle(.secondary)
-            }
+            ProviderPaneHeader(
+                title: draft.kind.title, systemImage: draft.kind.systemImage, name: $draft.name,
+                isEnabled: $draft.isEnabled,
+                description: "Searches meeting titles, notes, summaries, and transcripts by meaning on this Mac.")
             Section("Search Model") {
                 Picker("Model", selection: modelBinding) {
                     ForEach(SemanticModelID.allCases) { model in Text(model.title).tag(model) }
@@ -40,30 +34,13 @@ struct QuickSearchProviderView: View {
                 )
                 .font(.callout).foregroundStyle(.secondary)
             }
-            Section("Readiness") {
-                ProviderHealthSummary(title: "Search", health: readiness)
-                Button("Refresh") { Task { await store.refreshProviderHealth(providerID: draft.id) } }
-                    .disabled(changed)
-            }
-            Section {
-                if let failure { AppInlineMessage(text: failure, systemImage: "exclamationmark.circle", tint: .orange) }
-                HStack {
-                    Button("Save", action: save)
-                        .disabled(!changed || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    Button(
-                        store.settings.searchProviderID == draft.id
-                            ? "Selected for Search" : "Use for Search"
-                    ) {
-                        let previous = store.settings
-                        store.settings.selectProvider(draft.id, for: .search)
-                        if !store.saveSettings() {
-                            store.settings = previous
-                            failure = store.errorMessage ?? "Couldn’t save the search provider selection."
-                        }
-                    }
-                    .disabled(changed || !readiness.isReady || store.settings.searchProviderID == draft.id)
-                }
-            }
+            ProviderReadinessSection(
+                provider: draft, refresh: { Task { await store.refreshProviderHealth(providerID: draft.id) } },
+                refreshDisabled: changed)
+            ProviderUsedInGeneralSection(providerID: draft.id, capabilities: draft.kind.capabilities)
+            ProviderSaveSection(
+                failure: failure,
+                canSave: changed && !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, save: save)
         }
         .formStyle(.grouped)
         .task(id: localModels.state(for: configuration.selectedModel.localID).healthIdentity) {
@@ -92,13 +69,8 @@ struct QuickSearchProviderView: View {
             })
     }
     private func save() {
-        guard let index = store.settings.serviceProviders.firstIndex(where: { $0.id == draft.id }) else { return }
-        let previous = store.settings
-        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.settings.serviceProviders[index] = draft
-        guard store.saveSettings() else {
-            store.settings = previous
-            failure = store.errorMessage ?? "Couldn’t save provider settings."
+        if let error = store.saveProvider(draft) {
+            failure = error
             return
         }
         drafts.clear(draft.id)

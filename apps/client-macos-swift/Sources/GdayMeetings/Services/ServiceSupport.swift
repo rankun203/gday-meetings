@@ -223,7 +223,7 @@ struct LLMImage: Codable, Sendable {
 enum LLMService {
     static func complete(
         baseURL: String, apiKey: String, model: String, messages: [LLMMessage],
-        provider: String = ServiceProviderKind.openAICompatible.title
+        provider: String = ConnectionKind.openAICompatible.title
     ) async throws -> String {
         guard let base = URL(string: baseURL),
             base.scheme == "https"

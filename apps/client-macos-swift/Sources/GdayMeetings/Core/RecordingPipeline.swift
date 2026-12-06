@@ -48,7 +48,7 @@ enum RecordingPipeline {
         PipelineStep(
             kind: .transcription, needs: [.succeeded(.recordingFinalization)], writes: [.transcript],
             enabled: { $0.transcribeAfter && $0.settings.autoTranscribe },
-            provider: \.transcriptionProviderID,
+            provider: \.defaultProviders.transcription,
             configure: { $0.preferFinalizedLiveTranscript = !$1.autoTranscribeEvenWithLiveTranscript },
             prepare: { input in
                 let meeting = input.meeting
@@ -65,7 +65,7 @@ enum RecordingPipeline {
         PipelineStep(
             kind: .diarization, needs: [.succeeded(.recordingFinalization), .settled(.transcription)],
             writes: [.speakerLabels], enabled: { $0.settings.automaticDiarizationEnabled },
-            provider: \.diarizationProviderID,
+            provider: \.defaultProviders.diarization,
             prepare: { input in
                 let meeting = input.meeting
                 if meeting.audioFiles.isEmpty { return .skip("There is no saved audio to diarize.") }
@@ -87,7 +87,7 @@ enum RecordingPipeline {
                 .succeeded(.recordingFinalization), .settled(.transcription), .settled(.diarization),
                 .settled(.speakerAssociation),
             ],
-            writes: [.summary], enabled: { $0.settings.autoSummarize }, provider: \.summaryProviderID,
+            writes: [.summary], enabled: { $0.settings.autoSummarize }, provider: \.defaultProviders.summarization,
             prepare: { input in
                 // A prepared request has its input; later edits cannot turn it into a no-data step.
                 if try input.hasPreparedSummary() { return .run }
@@ -303,8 +303,8 @@ extension MeetingStore {
         }
         setJobProgress(.speakerAssociation, .meeting(id), "Comparing voices with the People Library…")
         let policy =
-            settings.serviceProviders.first {
-                $0.id == settings.diarizationProviderID
+            settings.providers.first {
+                $0.id == settings.defaultProviders.diarization
             }?.voiceMatchingPolicy ?? .default
         try await voiceLibrary.suggestReviewedPeopleResult(from: people, policy: policy)
         try Task.checkCancellation()

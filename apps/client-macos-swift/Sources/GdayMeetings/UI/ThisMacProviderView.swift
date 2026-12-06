@@ -8,55 +8,19 @@ struct ThisMacProviderView: View {
     @ViewState private var message = "Checking speech models…"
     var body: some View {
         Form {
-            Section {
-                Label("This Mac", systemImage: "desktopcomputer").font(.title2.weight(.semibold))
-                Text("Transcription audio stays on this Mac.")
-                Text(
-                    "Speech models are downloaded from Apple when needed. Recording continues while a model downloads."
-                )
-                .font(.caption).foregroundStyle(.secondary)
-            }
+            ProviderPaneHeader(
+                title: "This Mac", systemImage: "desktopcomputer", isEnabled: binding(\.isEnabled),
+                description:
+                    "Transcription audio stays on this Mac. Speech models are downloaded from Apple when needed. Recording continues while a model downloads."
+            )
             Section("Capabilities") {
-                Toggle(
-                    "Transcription",
-                    isOn: Binding(
-                        get: { store.settings.thisMacCapabilities.contains(.transcription) },
-                        set: { enabled in
-                            if enabled {
-                                store.settings.thisMacCapabilities.insert(.transcription)
-                            }
-                            else {
-                                store.settings.thisMacCapabilities.remove(.transcription)
-                            }
-                            store.saveSettings()
-                            Task { await store.refreshProviderHealth(providerID: ThisMacProvider.id) }
-                        }))
+                Toggle("Transcription", isOn: capabilityBinding(.transcription))
                 Text("Transcribes saved audio.").font(.caption).foregroundStyle(.secondary)
-                Toggle(
-                    "Live Transcription",
-                    isOn: Binding(
-                        get: { store.settings.thisMacCapabilities.contains(.liveTranscription) },
-                        set: { enabled in
-                            if enabled {
-                                store.settings.thisMacCapabilities.insert(.liveTranscription)
-                            }
-                            else {
-                                store.settings.thisMacCapabilities.remove(.liveTranscription)
-                            }
-                            store.saveSettings()
-                            Task { await store.refreshProviderHealth(providerID: ThisMacProvider.id) }
-                        }))
+                Toggle("Live Transcription", isOn: capabilityBinding(.liveTranscription))
                 Text("Transcribes audio during recording.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Live Transcription") {
-                Toggle(
-                    "Favor Accuracy",
-                    isOn: Binding(
-                        get: { store.settings.thisMacFavorAccuracy },
-                        set: { value in
-                            store.settings.thisMacFavorAccuracy = value
-                            store.saveSettings()
-                        }))
+                Toggle("Favor Accuracy", isOn: binding(\.favorAccuracy))
                 Text("May improve accuracy with slower results, starting with the next live transcription session.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -75,6 +39,7 @@ struct ThisMacProviderView: View {
                     }
                 }
             }
+            ProviderUsedInGeneralSection(providerID: ThisMacProvider.id, capabilities: ThisMacProvider.capabilities)
         }
         .formStyle(.grouped)
         .task {
@@ -86,6 +51,32 @@ struct ThisMacProviderView: View {
             await refreshModels()
             if models.isEmpty { message = "No speech models are available on this Mac." }
         }
+    }
+
+    /// This Mac has no Save button: each change saves at once, as before connections existed.
+    private func binding<T>(_ path: WritableKeyPath<ServiceProvider, T>) -> Binding<T> {
+        Binding(
+            get: { store.settings.thisMac[keyPath: path] },
+            set: { value in
+                store.settings.thisMac[keyPath: path] = value
+                store.saveSettings()
+                Task { await store.refreshProviderHealth(providerID: ThisMacProvider.id) }
+            })
+    }
+
+    private func capabilityBinding(_ capability: ProviderCapability) -> Binding<Bool> {
+        Binding(
+            get: { store.settings.thisMac.enabledCapabilities.contains(capability) },
+            set: { enabled in
+                if enabled {
+                    store.settings.thisMac.enabledCapabilities.insert(capability)
+                }
+                else {
+                    store.settings.thisMac.enabledCapabilities.remove(capability)
+                }
+                store.saveSettings()
+                Task { await store.refreshProviderHealth(providerID: ThisMacProvider.id) }
+            })
     }
 
     @MainActor

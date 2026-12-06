@@ -37,13 +37,13 @@ struct VoiceMatchingPolicyTests {
         candidate.audioRevision = VoiceLibraryStore.revision(url: candidateFile)
         #expect(store.voiceLibrary.upsert([reference, candidate]))
         let provider = try #require(
-            store.settings.serviceProviders.firstIndex { $0.id == store.settings.diarizationProviderID })
-        store.settings.serviceProviders[provider].voiceMatchingPolicy = .init(
+            store.settings.providers.firstIndex { $0.id == store.settings.defaultProviders.diarization })
+        store.settings.providers[provider].voiceMatchingPolicy = .init(
             suggestionThreshold: 0.55, automaticThreshold: 0.75, minimumMargin: 0.08)
         #expect(store.saveSettings())
         await store.flushVoiceAssignmentRefresh()
         #expect(store.voiceLibrary.examples.first { $0.id == candidate.id }?.suggestedPersonID == person)
-        store.settings.serviceProviders[provider].voiceMatchingPolicy = .default
+        store.settings.providers[provider].voiceMatchingPolicy = .default
         #expect(store.saveSettings())
         await store.flushVoiceAssignmentRefresh()
         #expect(store.voiceLibrary.examples.first { $0.id == candidate.id }?.suggestedPersonID == nil)

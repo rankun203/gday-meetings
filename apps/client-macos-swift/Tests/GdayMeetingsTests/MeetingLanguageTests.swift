@@ -25,7 +25,7 @@ import Testing
 
     @Test func missingLanguageDefaultsToEnglish() throws {
         #expect(try JSONDecoder().decode(Meeting.self, from: Data("{}".utf8)).language == "en")
-        #expect(try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)).defaultLanguage == "en")
+        #expect(try AppSettings.decoding("{}").defaultLanguage == "en")
     }
 
     @Test func defaultAppliesOnlyToNewMeetingsAndSurvivesRestart() async throws {

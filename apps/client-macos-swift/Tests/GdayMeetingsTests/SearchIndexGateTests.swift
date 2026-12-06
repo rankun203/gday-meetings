@@ -67,8 +67,8 @@ private final class SummaryGate: @unchecked Sendable {
     private func enableSearch(_ store: MeetingStore) {
         var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
-        store.settings.serviceProviders.append(provider)
-        store.settings.searchProviderID = provider.id
+        store.settings.providers.append(provider)
+        store.settings.defaultProviders.search = provider.id
     }
 
     private func journalRows(_ store: MeetingStore, kind: BackgroundJob.Kind) async throws -> [ManagedTaskRecord] {
@@ -136,12 +136,12 @@ private final class SummaryGate: @unchecked Sendable {
         }
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         let store = fixture.store
-        var summaryProvider = ServiceProvider(kind: .openAICompatible)
+        var summaryProvider = ServiceProvider(kind: .summarization)
         summaryProvider.endpoint = server.origin + "/v1"
         summaryProvider.model = "fixture-model"
         summaryProvider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [summaryProvider]
-        store.settings.summaryProviderID = summaryProvider.id
+        store.settings.providers = [ThisMacProvider.record(), summaryProvider]
+        store.settings.defaultProviders.summarization = summaryProvider.id
         store.settings.autoTranscribe = true
         store.settings.autoTranscribeEvenWithLiveTranscript = false
         store.settings.autoDiarizeOnPowerAdapter = true
@@ -293,8 +293,8 @@ private final class SummaryGate: @unchecked Sendable {
         let store = fixture.store
         var labeler = ServiceProvider(kind: .speakerLabeling)
         labeler.enabledCapabilities = [.diarization]
-        store.settings.serviceProviders = [labeler]
-        store.settings.diarizationProviderID = labeler.id
+        store.settings.providers = [ThisMacProvider.record(), labeler]
+        store.settings.defaultProviders.diarization = labeler.id
         // Another meeting's diarization holds the single slot, so this request stays queued.
         var occupying = producer(.diarization, meetingID: UUID(), state: .running)
         occupying.providerID = labeler.id

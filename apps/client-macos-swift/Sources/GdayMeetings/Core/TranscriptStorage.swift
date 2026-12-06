@@ -13,51 +13,83 @@ enum TranscriptStorage {
     }
 
     static func read(at directory: URL) throws -> [TranscriptSegment] {
-        try coordinated(at: directory) {
+        // The lock covers only the consistent byte snapshot. Decoding runs outside it, so one
+        // large transcript does not hold back every other transcript read and write.
+        let snapshot = try coordinated(at: directory) { () -> (Data, LiveTranscriptProjection.TranscriptCommit?)? in
             let url = MeetingPaths(directory).transcript
             guard FileManager.default.fileExists(atPath: url.path) else {
                 guard !FileManager.default.fileExists(atPath: MeetingPaths(directory).transcriptCheckpoint.path) else {
                     throw MeetingError.message("The saved transcript is missing. Its checkpoint was kept.")
                 }
-                return []
+                return nil
             }
             if let checkpoint = try LiveTranscriptProjection.transcriptCommit(at: directory), !checkpoint.finished {
-                return try readRows(url, bytes: checkpoint.bytes, count: checkpoint.rows) + checkpoint.segments
+                return (try readBytes(url, limit: checkpoint.bytes), checkpoint)
             }
-            return try readRows(url)
+            return (try readBytes(url, limit: nil), nil)
         }
+        guard let (data, checkpoint) = snapshot else { return [] }
+        guard let checkpoint else { return try decodeRows(data, bounded: false, count: nil) }
+        return try decodeRows(data, bounded: true, count: checkpoint.rows) + checkpoint.segments
     }
 
     static func readRows(_ url: URL, bytes: UInt64? = nil, count: Int? = nil) throws -> [TranscriptSegment] {
+        try decodeRows(readBytes(url, limit: bytes), bounded: bytes != nil, count: count)
+    }
+
+    /// `limit` is the committed length of an interrupted recording; the file must hold at least that much.
+    private static func readBytes(_ url: URL, limit: UInt64?) throws -> Data {
+        guard let limit else { return try Data(contentsOf: url) }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        var remaining = bytes
-        var pending = Data()
-        var rows: [TranscriptSegment] = []
-        let decoder = JSONDecoder()
-        while remaining == nil || remaining! > 0 {
-            let data = try handle.read(upToCount: Int(min(remaining ?? 65536, 65536))) ?? Data()
-            if data.isEmpty { break }
-            if remaining != nil { remaining! -= UInt64(data.count) }
-            pending.append(data)
-            while let newline = pending.firstIndex(of: 10) {
-                let row = try decoder.decode(TranscriptSegment.self, from: pending[..<newline])
-                guard row.start.isFinite, row.end.isFinite, row.start >= 0, row.end >= row.start else {
-                    throw MeetingError.message("The transcript contains an invalid time range.")
+        let data = try handle.read(upToCount: Int(limit)) ?? Data()
+        guard data.count == Int(limit) else {
+            throw MeetingError.message("The transcript contains an incomplete segment.")
+        }
+        return data
+    }
+
+    /// Rows are independent JSON lines, and decoding them dominates opening a meeting, so
+    /// large transcripts decode in parallel. A bounded read must end on a row boundary.
+    static func decodeRows(_ data: Data, bounded: Bool, count: Int?) throws -> [TranscriptSegment] {
+        // memchr finds row boundaries without per-byte Data indexing, which dominated debug builds.
+        var lines: [Range<Int>] = []
+        let lineEnd = data.withUnsafeBytes { buffer -> Int in
+            guard let base = buffer.baseAddress else { return 0 }
+            var start = 0
+            while start < buffer.count, let newline = memchr(base + start, 10, buffer.count - start) {
+                let end = base.distance(to: UnsafeRawPointer(newline))
+                lines.append(data.startIndex + start..<data.startIndex + end)
+                start = end + 1
+            }
+            return start
+        }
+        if lineEnd < data.count {
+            guard !bounded else { throw MeetingError.message("The transcript contains an incomplete segment.") }
+            lines.append(data.startIndex + lineEnd..<data.endIndex)
+        }
+        let chunkCount = min(max(1, lines.count / 128), ProcessInfo.processInfo.activeProcessorCount)
+        let chunkSize = (lines.count + chunkCount - 1) / max(chunkCount, 1)
+        var chunks = [Result<[TranscriptSegment], Error>](repeating: .success([]), count: chunkCount)
+        chunks.withUnsafeMutableBufferPointer { results in
+            DispatchQueue.concurrentPerform(iterations: chunkCount) { chunk in
+                let decoder = JSONDecoder()
+                let range = min(chunk * chunkSize, lines.count)..<min((chunk + 1) * chunkSize, lines.count)
+                results[chunk] = Result {
+                    try lines[range].map { line in
+                        let row = try decoder.decode(TranscriptSegment.self, from: data[line])
+                        guard row.start.isFinite, row.end.isFinite, row.start >= 0, row.end >= row.start else {
+                            throw MeetingError.message("The transcript contains an invalid time range.")
+                        }
+                        return row
+                    }
                 }
-                rows.append(row)
-                pending.removeSubrange(...newline)
             }
         }
-        if bytes == nil && !pending.isEmpty {
-            let row = try decoder.decode(TranscriptSegment.self, from: pending)
-            guard row.start.isFinite, row.end.isFinite, row.start >= 0, row.end >= row.start else {
-                throw MeetingError.message("The transcript contains an invalid time range.")
-            }
-            rows.append(row)
-            pending = Data()
-        }
-        guard pending.isEmpty, remaining == nil || remaining == 0, count == nil || rows.count == count else {
+        var rows: [TranscriptSegment] = []
+        rows.reserveCapacity(lines.count)
+        for chunk in chunks { rows += try chunk.get() }
+        guard count == nil || rows.count == count else {
             throw MeetingError.message("The transcript contains an incomplete segment.")
         }
         return rows

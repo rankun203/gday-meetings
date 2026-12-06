@@ -5,7 +5,7 @@ import Testing
 
 @MainActor struct RecordingDefaultsTests {
     @Test func defaultLanguageModeResolvesAndPersists() throws {
-        var settings = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"defaultLanguage":"de"}"#.utf8))
+        var settings = try AppSettings.decoding(#"{"defaultLanguage":"de"}"#)
         #expect(settings.useLastRecordingLanguage)
         #expect(settings.effectiveDefaultLanguage == "de")
         settings.lastRecordingLanguage = "fr"

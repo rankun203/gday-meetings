@@ -18,7 +18,7 @@ struct GeneralSettingsPolicyTests {
         settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         let provider = UUID()
         settings.assignInitiallyHealthyProvider(provider, capabilities: [.summarization])
-        #expect(settings.summaryProviderID == provider)
+        #expect(settings.defaultProviders.summarization == provider)
         #expect(!settings.recognizeSpeakers)
         #expect(!settings.autoSummarize)
         #expect(settings.autoExtractTodos)
@@ -35,8 +35,8 @@ struct GeneralSettingsPolicyTests {
 
     @Test func firstDiarizationProviderTurnsOnPowerAdapterOnly() {
         var settings = AppSettings()
-        settings.diarizationProviderID = nil
-        settings.initializedProviderCapabilities.remove(.diarization)
+        settings.defaultProviders.diarization = nil
+        settings.initializedCapabilities.remove(.diarization)
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = false
         settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
@@ -51,8 +51,8 @@ struct GeneralSettingsPolicyTests {
         settings.recordExplicitFeatureChoice(\.autoDiarizeOnBattery, enabled: true)
         settings.autoDiarizeOnPowerAdapter = false
         settings.recordExplicitFeatureChoice(\.autoDiarizeOnPowerAdapter, enabled: false)
-        settings.diarizationProviderID = nil
-        settings.initializedProviderCapabilities.remove(.diarization)
+        settings.defaultProviders.diarization = nil
+        settings.initializedCapabilities.remove(.diarization)
         settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
         #expect(!settings.automaticDiarizationEnabled)
         #expect(!settings.automaticallyDiarizesOnBattery)
@@ -73,29 +73,30 @@ struct GeneralSettingsPolicyTests {
         var next = restored
         let restoredAssignment = next.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
         #expect(!restoredAssignment)
-        #expect(next.diarizationProviderID == nil)
+        #expect(next.defaultProviders.diarization == nil)
         #expect(!next.automaticDiarizationEnabled)
     }
 
-    @Test func legacyExplicitOffSurvivesFirstHealthyProvider() throws {
-        var settings = try JSONDecoder().decode(
-            AppSettings.self,
-            from: Data(
-                """
-                {"autoSummarize":false,"autoExtractTodos":false,"recognizeSpeakers":false}
-                """.utf8))
+    /// settings_connections.py records earlier explicit off switches in explicitlyDisabledFeatures.
+    @Test func explicitOffSurvivesReloadAndFirstHealthyProvider() throws {
+        var saved = AppSettings()
+        saved.recordExplicitFeatureChoice(\.autoSummarize, enabled: false)
+        saved.recordExplicitFeatureChoice(\.autoExtractTodos, enabled: false)
+        saved.recordExplicitFeatureChoice(\.recognizeSpeakers, enabled: false)
+        saved.autoExtractTodos = false
+        var settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(saved))
         let provider = UUID()
         settings.assignInitiallyHealthyProvider(
             provider, capabilities: [.summarization, .diarization])
-        #expect(settings.summaryProviderID == provider)
+        #expect(settings.defaultProviders.summarization == provider)
         #expect(!settings.autoSummarize)
         #expect(!settings.autoExtractTodos)
         #expect(!settings.recognizeSpeakers)
         #expect(settings.automaticDiarizationEnabled)
     }
 
-    @Test func missingLegacyPreferencesAllowInitialSetup() throws {
-        var settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+    @Test func freshSettingsAllowInitialSetup() throws {
+        var settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(AppSettings()))
         settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.summarization, .diarization])
         #expect(settings.autoSummarize)
         #expect(settings.automaticDiarizationEnabled)
@@ -104,7 +105,7 @@ struct GeneralSettingsPolicyTests {
     @Test func remoteLabelingRequiresDesiredSwitchAndSelectedProvider() {
         var settings = AppSettings()
         let provider = UUID()
-        settings.diarizationProviderID = provider
+        settings.defaultProviders.diarization = provider
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = false
         #expect(!settings.shouldLabelDuringTranscription(providerID: provider))

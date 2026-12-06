@@ -23,7 +23,7 @@ enum AgentGuides {
         <!-- gday:library-storage-v2 -->
         ## File map
 
-        This section supersedes earlier file maps. Paths are relative to this library folder. Optional files appear only when used. Library-wide data is in library-wide folders; data about one meeting is in that meeting's folder. Each level separates content (named files), history (`history/`), provider data (`providers/<provider-key>/`), and app state (dot-prefixed names). A provider key, such as `this-mac`, `openai`, or `openai-2`, names one configured provider and doesn't change when the provider is renamed.
+        This section supersedes earlier file maps. Paths are relative to this library folder. Optional files appear only when used. Library-wide data is in library-wide folders; data about one meeting is in that meeting's folder. Each level separates content (named files), history (`history/`), provider data (`providers/<provider-key>/`), and app state (dot-prefixed names). A provider key, such as `this-mac`, `summarization`, or `runpod-transcription-3f9a2c`, names one configured provider and doesn't change when the provider is renamed.
 
         ```text
         AGENTS.md                      This guide
@@ -33,7 +33,6 @@ enum AgentGuides {
         tags/<UUID>.json               Tag names and exclusion flags
         voice-library/                 Voice examples and review decisions
         models/                        Downloaded local models
-        providers/<provider-key>/models.json
         providers/<provider-key>/languages.json
         providers/<provider-key>/search-log.jsonl
         history/task-performance.json

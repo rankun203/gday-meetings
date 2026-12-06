@@ -225,8 +225,8 @@ private final class ModelDownloadObservations: @unchecked Sendable {
         try writeModel(manager.modelDirectory(for: .community1))
         let provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
-        settings.diarizationProviderID = provider.id
+        settings.providers = [ThisMacProvider.record(), provider]
+        settings.defaultProviders.diarization = provider.id
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = false
         let health = ProviderHealthStore { _, capability, captured in
@@ -255,9 +255,9 @@ private final class ModelDownloadObservations: @unchecked Sendable {
         let manager = LocalModelManager(root: root, descriptor: descriptor, preparer: { _, _ in [:] })
         var provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         let health = ProviderHealthStore { id, capability, captured in
-            guard let selected = captured.serviceProviders.first(where: { $0.id == id }) else {
+            guard let selected = captured.providers.first(where: { $0.id == id }) else {
                 return .notReady("Provider is unavailable.")
             }
             return await selected.health(for: capability, settings: captured, models: manager)
@@ -267,7 +267,7 @@ private final class ModelDownloadObservations: @unchecked Sendable {
         #expect(!readiness.isReady(for: provider))
         #expect(readiness.result.reason?.contains("missing or incomplete") == true)
         provider.isEnabled = false
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         await readiness.refresh(provider: provider, settings: settings, health: health)
         #expect(readiness.result == .notReady("Provider is turned off."))
         await readiness.refresh(provider: nil, settings: settings, health: health)

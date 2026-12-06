@@ -23,7 +23,7 @@ struct PeopleVoiceReviewBar: View {
     private var request: Request {
         Request(
             people: Set(store.people.map(\.id)),
-            policy: store.settings.serviceProviders.first { $0.id == store.settings.diarizationProviderID }?
+            policy: store.settings.providers.first { $0.id == store.settings.defaultProviders.diarization }?
                 .voiceMatchingPolicy ?? .default, revision: library.reviewEvidenceRevision,
             metadataRevision: library.reviewMetadataRevision, reviewingVoices: reviewingVoices)
     }

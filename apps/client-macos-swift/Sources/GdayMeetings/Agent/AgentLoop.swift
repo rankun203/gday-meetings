@@ -10,6 +10,8 @@ struct AgentLimits: Sendable, Equatable {
     var maxConcurrentTools = 6
     /// Unusable replies, such as unparseable JSON, tolerated before the run stops.
     var maxMalformedReplies = 2
+    /// Input plus output tokens across the whole run. The default favours reading more passages.
+    var maxTotalTokens = 100_000
 }
 
 enum AgentToolMode: String, Sendable, Equatable {
@@ -29,10 +31,15 @@ struct AgentTask: Sendable {
     var input: String
     var limits = AgentLimits()
     var mode: AgentToolMode = .native
+    /// Label passages that tools return (`p1`, `p2`, …) so the finish arguments can cite them.
+    /// The labels are recorded in `AgentRun.evidence`.
+    var labelsPassages = false
+    /// The clock and time zone for dates tools show; nil leaves plain UTC dates.
+    var time: AgentTimeContext? = nil
 }
 
 enum AgentLimitKind: String, Sendable, Equatable {
-    case turns, toolCalls, time, malformedReplies
+    case turns, toolCalls, time, tokens, malformedReplies
 }
 
 struct AgentOutcome: Sendable, Equatable {
@@ -72,6 +79,10 @@ struct AgentToolActivity: Sendable, Equatable, Identifiable {
 enum AgentEvent: Sendable, Equatable {
     case started(runID: UUID)
     case turnStarted(turn: Int)
+    /// A tool call's name arrived while the reply still streams, such as `finish` before its arguments.
+    case modelCalling(turn: Int, tool: String)
+    /// A streaming tool's arguments so far, usually incomplete JSON, such as an answer being written.
+    case modelWriting(turn: Int, tool: String, arguments: String)
     case modelReplied(turn: Int, toolCalls: Int, usage: AgentUsage?)
     case toolStarted(AgentToolActivity)
     case toolFinished(AgentToolActivity, AgentToolResult)
@@ -97,6 +108,8 @@ struct AgentRun: Sendable {
     let id: UUID
     let events: AsyncStream<AgentEvent>
     let outcome: Task<AgentOutcome, Never>
+    /// The passages tools labelled, when the task asked for labels.
+    var evidence: AgentEvidence? = nil
     func cancel() { outcome.cancel() }
 }
 
@@ -118,9 +131,13 @@ actor AgentRunner {
         let id = UUID()
         let (events, continuation) = AsyncStream.makeStream(of: AgentEvent.self)
         let loop = AgentLoop(model: model, tools: tools, recorder: recorder, task: task, emit: continuation)
+        let evidence = task.labelsPassages ? AgentEvidence() : nil
         let run = Task.detached(priority: .userInitiated) {
             continuation.yield(.started(runID: id))
-            let outcome = await loop.run()
+            // Tool calls run in child tasks, which inherit the run's context.
+            let outcome = await AgentRunContext.$evidence.withValue(evidence) {
+                await AgentRunContext.$time.withValue(task.time) { await loop.run() }
+            }
             switch outcome.ending {
             case .cancelled: continuation.yield(.cancelled(outcome))
             case .failed: continuation.yield(.failed(outcome))
@@ -134,13 +151,21 @@ actor AgentRunner {
             if case .cancelled = termination { run.cancel() }
         }
         current = run
-        return AgentRun(id: id, events: events, outcome: run)
+        return AgentRun(id: id, events: events, outcome: run, evidence: evidence)
     }
 
     func cancel() { current?.cancel() }
 }
 
 private struct AgentDeadlineError: Error {}
+
+/// Holds the receipt a client reports while its request fails, for the loop to record.
+private final class AgentTransferReceipt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flow: DataFlow?
+    func set(_ flow: DataFlow) { lock.withLock { self.flow = flow } }
+    var value: DataFlow? { lock.withLock { flow } }
+}
 
 /// The turn loop. It runs on one task; only tool calls within a turn run concurrently.
 struct AgentLoop: Sendable {
@@ -157,6 +182,14 @@ struct AgentLoop: Sendable {
         var recordedPaths: Set<String> = []
         var pendingPaths: [String] = []
         var malformed = 0
+        /// Tokens the run has used: reported usage, or an estimate when a reply has none.
+        var spentTokens = 0
+        /// The last request's input tokens and the size of the conversation it sent, so the next
+        /// request's input is estimated as that plus what was appended since.
+        var lastInputTokens = 0
+        var lastRequestBytes = 0
+        /// A plain-text reply was answered with a request to call finish.
+        var askedForFinish = false
         let started = ContinuousClock.now
         init(mode: AgentToolMode) { outcome = AgentOutcome(ending: .answered, mode: mode) }
         func trace(_ kind: String, _ detail: String) {
@@ -199,15 +232,43 @@ struct AgentLoop: Sendable {
             state.outcome.turns = turn
             // The last turn offers only the finish tool so a run that runs out of budget still answers.
             let budgetSpent = state.outcome.toolCalls >= limits.maxToolCalls
-            let finalTurn = (turn == limits.maxTurns || budgetSpent) && !tools.finishSpecs.isEmpty && turn > 1
+            // A turn may spend its estimated input plus the output cap. An ordinary turn also
+            // leaves room for a finish turn of about the same size, so a budget-limited run answers.
+            let tokensLeft = limits.maxTotalTokens - state.spentTokens
+            let turnCost = estimatedInput(state) + limits.maxOutputTokens
+            guard tokensLeft >= turnCost else { return .limit(.tokens) }
+            let tokensSpent = tokensLeft < 2 * turnCost
+            let finalTurn =
+                (turn == limits.maxTurns || budgetSpent || tokensSpent) && !tools.finishSpecs.isEmpty && turn > 1
+            if tokensSpent, !finalTurn { return .limit(.tokens) }
             if finalTurn {
                 state.messages.append(
                     AgentMessage(role: .user, content: "Budget reached. Call finish now with what you have."))
             }
+            else {
+                appendBudget(state, turn: turn, deadline: deadline)
+            }
             emit.yield(.turnStarted(turn: turn))
             let reply = try await request(
-                state, offered: finalTurn ? tools.finishSpecs : tools.specs, deadline: deadline)
-            if let usage = reply.usage { state.outcome.usage = state.outcome.usage + usage }
+                state, turn: turn, offered: finalTurn ? tools.finishSpecs : tools.specs, deadline: deadline)
+            state.lastRequestBytes = conversationBytes(state)
+            if let usage = reply.usage {
+                state.outcome.usage = state.outcome.usage + usage
+                state.lastInputTokens = usage.inputTokens
+                state.spentTokens += usage.inputTokens + usage.outputTokens
+            }
+            else {
+                // No usage reported: count the request and reply by size, erring high.
+                let input = Self.tokens(bytes: state.lastRequestBytes + Self.specBytes(tools.specs))
+                state.lastInputTokens = input
+                state.spentTokens +=
+                    input
+                    + max(
+                        limits.maxOutputTokens / 4,
+                        Self.tokens(
+                            bytes: reply.content.utf8.count + reply.toolCalls.reduce(0) { $0 + $1.arguments.utf8.count }
+                        ))
+            }
             var calls = reply.toolCalls
             // JSON replies are the protocol in JSON mode. In native mode, accept them only when
             // every call names a known tool, so an ordinary JSON answer isn't mistaken for calls.
@@ -223,12 +284,22 @@ struct AgentLoop: Sendable {
                     reply.finishReason == "length" || state.outcome.mode == .json
                     || reply.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 guard unusable else {
+                    // A task with a finish tool expects its answer there; ask once while turns
+                    // remain. A second plain reply is kept as the answer.
+                    if !tools.finishSpecs.isEmpty, !finalTurn, turn < limits.maxTurns, !state.askedForFinish {
+                        state.askedForFinish = true
+                        state.messages.append(
+                            AgentMessage(role: .assistant, content: reply.content, reasoning: reply.reasoning))
+                        state.messages.append(AgentMessage(role: .user, content: "Call finish with your answer."))
+                        continue
+                    }
                     state.outcome.answer = reply.content
                     return .answered
                 }
                 state.malformed += 1
                 guard state.malformed <= limits.maxMalformedReplies else { return .limit(.malformedReplies) }
-                state.messages.append(AgentMessage(role: .assistant, content: reply.content))
+                state.messages.append(
+                    AgentMessage(role: .assistant, content: reply.content, reasoning: reply.reasoning))
                 state.messages.append(
                     AgentMessage(
                         role: .user,
@@ -237,45 +308,109 @@ struct AgentLoop: Sendable {
                             : "Reply with tool calls as instructed."))
                 continue
             }
-            state.messages.append(AgentMessage(role: .assistant, content: reply.content, toolCalls: calls))
-            if let ending = try await execute(calls, turn: turn, state: state, deadline: deadline) { return ending }
-            if finalTurn { return budgetSpent ? .limit(.toolCalls) : .limit(.turns) }
+            state.messages.append(
+                AgentMessage(role: .assistant, content: reply.content, toolCalls: calls, reasoning: reply.reasoning))
+            // The finish tool may repair its arguments instead of asking again when no turn remains.
+            let lastChance = finalTurn || turn == limits.maxTurns
+            if let ending = try await execute(
+                calls, turn: turn, lastChance: lastChance, state: state, deadline: deadline)
+            {
+                return ending
+            }
+            if finalTurn { return budgetSpent ? .limit(.toolCalls) : tokensSpent ? .limit(.tokens) : .limit(.turns) }
         }
         return state.outcome.toolCalls >= limits.maxToolCalls ? .limit(.toolCalls) : .limit(.turns)
     }
 
+    /// Bytes per token, chosen low so estimates err high: English averages about 4, CJK about 3.
+    private static func tokens(bytes: Int) -> Int { (bytes + 2) / 3 }
+
+    private static func specBytes(_ specs: [AgentToolSpec]) -> Int {
+        specs.reduce(0) { $0 + $1.name.utf8.count + $1.description.utf8.count + $1.parameters.text.utf8.count }
+    }
+
+    private func conversationBytes(_ state: State) -> Int {
+        state.messages.reduce(0) { total, message in
+            total + message.content.utf8.count + message.toolCalls.reduce(0) { $0 + $1.arguments.utf8.count + 32 }
+        }
+    }
+
+    /// The next request's input: the last request's reported input plus everything appended since,
+    /// such as the reply and tool results; before any reply, the whole conversation by size.
+    private func estimatedInput(_ state: State) -> Int {
+        let bytes = conversationBytes(state)
+        guard state.lastInputTokens > 0 else { return Self.tokens(bytes: bytes + Self.specBytes(tools.specs)) }
+        return state.lastInputTokens + Self.tokens(bytes: max(0, bytes - state.lastRequestBytes))
+    }
+
+    /// Tells the model what remains, at the end of the newest message: earlier messages never
+    /// change, so the cached request prefix stays byte-identical.
+    private func appendBudget(_ state: State, turn: Int, deadline: ContinuousClock.Instant) {
+        guard let last = state.messages.indices.last else { return }
+        let limits = task.limits
+        let seconds = max(0, Int(ContinuousClock.now.duration(to: deadline) / .seconds(1)))
+        let tokens = max(0, limits.maxTotalTokens - state.spentTokens)
+        let calls = max(0, limits.maxToolCalls - state.outcome.toolCalls)
+        state.messages[last].content +=
+            "\n\n[Budget: turn \(turn) of \(limits.maxTurns); \(calls) tool calls, \(seconds) seconds and \(tokens) tokens left.]"
+    }
+
     /// Sends one turn. A provider that rejects tool definitions switches the run to JSON replies once.
-    private func request(_ state: State, offered: [AgentToolSpec], deadline: ContinuousClock.Instant) async throws
-        -> AgentModelReply
-    {
+    private func request(
+        _ state: State, turn: Int, offered: [AgentToolSpec], deadline: ContinuousClock.Instant
+    ) async throws -> AgentModelReply {
+        let emit = emit
+        let streamed = Set(offered.map(\.name).filter { tools.tool(named: $0)?.streamsArguments == true })
+        var onArguments: (@Sendable (Int, String, String) -> Void)?
+        if !streamed.isEmpty {
+            onArguments = { (_: Int, name: String, arguments: String) in
+                guard streamed.contains(name) else { return }
+                let event = AgentEvent.modelWriting(turn: turn, tool: name, arguments: arguments)
+                emit.yield(event)
+            }
+        }
         while true {
             let mode = state.outcome.mode
+            let unfinished = AgentTransferReceipt()
             let request = AgentModelRequest(
                 messages: AgentPrompt.messages(state.messages, mode: mode, tools: offered),
                 tools: mode == .native ? offered : [], maxOutputTokens: task.limits.maxOutputTokens,
                 bodies: AgentPrompt.bodies(task: task, hasToolResults: state.outcome.toolCalls > 0),
-                purpose: task.name)
+                purpose: task.name, onToolCall: { emit.yield(.modelCalling(turn: turn, tool: $0)) },
+                onToolArguments: onArguments,
+                onUnfinishedTransfer: { unfinished.set($0) })
             do {
                 let model = model
                 let reply = try await Self.withDeadline(deadline) { try await model.respond(request) }
-                if let flow = reply.dataFlow {
-                    let fresh = state.pendingPaths.filter { state.recordedPaths.insert($0).inserted }
-                    recorder?.record(flow, newPaths: fresh)
-                }
+                if let flow = reply.dataFlow { record(flow, state: state) }
                 state.pendingPaths = []
                 return reply
             }
-            catch AgentModelError.toolsRejected(let code, let detail) where mode == .native {
+            catch {
+                // A failed, timed-out or stopped request may already have carried meeting content.
+                if let flow = unfinished.value {
+                    record(flow, state: state)
+                    state.pendingPaths = []
+                }
+                guard case AgentModelError.toolsRejected(let code, let detail) = error, mode == .native else {
+                    throw error
+                }
                 state.trace("fallback", "tools rejected with HTTP \(code): \(detail) Using JSON replies.")
                 state.outcome.mode = .json
             }
         }
     }
 
+    /// Records the files whose content reached the provider for the first time in this request.
+    private func record(_ flow: DataFlow, state: State) {
+        let fresh = state.pendingPaths.filter { state.recordedPaths.insert($0).inserted }
+        recorder?.record(flow, newPaths: fresh)
+    }
+
     /// Runs one turn's calls. Returns an ending when the finish tool succeeded.
-    private func execute(_ calls: [AgentToolCall], turn: Int, state: State, deadline: ContinuousClock.Instant)
-        async throws -> AgentOutcome.Ending?
-    {
+    private func execute(
+        _ calls: [AgentToolCall], turn: Int, lastChance: Bool, state: State, deadline: ContinuousClock.Instant
+    ) async throws -> AgentOutcome.Ending? {
         let limits = task.limits
         struct Prepared: Sendable {
             let call: AgentToolCall
@@ -329,7 +464,13 @@ struct AgentLoop: Sendable {
             let tool = finish.tool, let arguments = finish.arguments
         {
             emit.yield(.toolStarted(finish.activity))
-            let result = await Self.invoke(tool, arguments)
+            let result =
+                if let finishTool = tool as? AgentFinishTool {
+                    await Self.invoke { try await finishTool.finish(arguments, lastChance: lastChance) }
+                }
+                else {
+                    await Self.invoke(tool, arguments)
+                }
             emit.yield(.toolFinished(finish.activity, result))
             if !result.isError {
                 state.outcome.result = result.payload
@@ -402,7 +543,11 @@ struct AgentLoop: Sendable {
     }
 
     private static func invoke(_ tool: any AgentTool, _ arguments: AgentJSON) async -> AgentToolResult {
-        do { return try await tool.execute(arguments) }
+        await invoke { try await tool.execute(arguments) }
+    }
+
+    private static func invoke(_ operation: () async throws -> AgentToolResult) async -> AgentToolResult {
+        do { return try await operation() }
         catch is CancellationError { return .failure("Cancelled.") }
         catch { return .failure(error.localizedDescription) }
     }

@@ -25,8 +25,8 @@ private final class RecoveryResponseCounter: @unchecked Sendable {
         provider.endpoint = origin + "/v2/fixture"
         provider.apiKey = "fixture-key"
         provider.enabledCapabilities = [.transcription]
-        store.settings.serviceProviders = [provider]
-        store.settings.transcriptionProviderID = provider.id
+        store.settings.addConnected(provider)
+        store.settings.defaultProviders.transcription = provider.id
         store.transcriptionPollDelay = .milliseconds(1)
         let id = await store.createMeeting(title: "Recover task")
         let meeting = try #require(store.meetings.first { $0.id == id })
@@ -137,14 +137,9 @@ private final class RecoveryResponseCounter: @unchecked Sendable {
         defer { server.stop() }
         let store = MeetingStore(dataDirectory: root)
         var (provider, id, attempt) = try await seed(store, origin: server.origin)
-        var upload = ServiceProvider(kind: .filedrop)
-        upload.name = "Example Uploads"
-        upload.endpoint = server.origin + "/uploads"
-        upload.apiKey = "fixture-key"
-        upload.enabledCapabilities = [.fileTransfer]
+        let upload = ServiceConnection.filedrop(endpoint: server.origin + "/uploads", name: "Example Uploads")
         provider.name = "Example Transcription"
-        provider.uploadProviderID = upload.id
-        store.settings.serviceProviders = [provider, upload]
+        store.settings.addConnected(provider, upload: upload)
         attempt.taskID = nil
         attempt.inputs = []
         try await store.saveTranscriptionAttempt(attempt, meetingID: id)
@@ -170,12 +165,12 @@ private final class RecoveryResponseCounter: @unchecked Sendable {
         try await server.start()
         defer { server.stop() }
         let store = MeetingStore(dataDirectory: root)
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = server.origin + "/v1"
         provider.model = "fixture"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         let id = await store.createMeeting(title: "Endpoint error")
         var meeting = try #require(store.meetings.first)
         meeting.notes = "Summarize these notes."
@@ -275,12 +270,12 @@ private final class RecoveryResponseCounter: @unchecked Sendable {
         // task reloads from its still-unwinding file observer callbacks.
         do {
             let store = MeetingStore(dataDirectory: root)
-            var provider = ServiceProvider(kind: .openAICompatible)
+            var provider = ServiceProvider(kind: .summarization)
             provider.endpoint = server.origin + "/v1"
             provider.model = "fixture"
             provider.enabledCapabilities = [.summarization]
-            store.settings.serviceProviders = [provider]
-            store.settings.summaryProviderID = provider.id
+            store.settings.providers = [ThisMacProvider.record(), provider]
+            store.settings.defaultProviders.summarization = provider.id
             store.saveSettings()
             for (title, state) in [("Unsent", ManagedTaskState.queued), ("Possibly submitted", .running)] {
                 let id = await store.createMeeting(title: title)
@@ -328,7 +323,7 @@ private final class RecoveryResponseCounter: @unchecked Sendable {
         let before = server.requests.count
         let recovered = MeetingStore(dataDirectory: root)
         // Test stores deliberately do not read credentials from Keychain.
-        recovered.settings.serviceProviders = [provider]
+        recovered.settings.addConnected(provider)
         recovered.transcriptionPollDelay = .milliseconds(1)
         await recovered.managedTaskPreparation?.value
         try await waitUntil { server.requests.count > before }

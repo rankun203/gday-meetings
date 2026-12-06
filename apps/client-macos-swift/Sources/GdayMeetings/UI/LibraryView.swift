@@ -79,6 +79,9 @@ struct LibraryView: View {
     @ViewState private var presentedSearchResult: SearchDisplayResult?
     @ViewState private var searchFocused = false
     @ViewState private var searchModelNotice: ServiceProvider?
+    /// The Smart Search answer inspector; kept here so it survives opening a result.
+    @ViewState private var answerPresented = false
+    @ViewState private var smartSearchStartedAt: TimeInterval?
     @ViewState private var promptedSearchModels: Set<String> = []
     @ViewState private var deleting: Meeting?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -168,10 +171,19 @@ struct LibraryView: View {
                             search = ""
                         },
                         play: openSearchResult, navigate: navigateToSearchResult, selectMatch: playSearchResult,
-                        canPlay: !recordingActive, index: store.libraryIndex
+                        canPlay: !recordingActive, index: store.libraryIndex, answerPresented: $answerPresented,
+                        searchWithQuickSearch: { submitSearch(searchSession.query, provider: .quick) },
+                        openSmartSearchSettings: { openProviderSettings(.smart) },
+                        downloadQuickSearchModel: { openProviderSettings(.quick) },
+                        libraryRevision: store.meetingIndexRevision
                     )
                     .navigationTitle("Search Results")
                     .onExitCommand {
+                        // Escape stops a running Smart Search before it leaves the results.
+                        if searchSession.isSmartSearchRunning {
+                            searchSession.stopSmart()
+                            return
+                        }
                         showsSearchResults = false
                         search = ""
                     }
@@ -407,6 +419,9 @@ struct LibraryView: View {
         ToolbarItem(id: "library-search", placement: .primaryAction) {
             LibrarySearchField(
                 controller: store.quickSearch, text: $search, focused: $searchFocused,
+                provider: activeSearchChoice, listed: listedSearchChoices, menuItems: searchMenuItems,
+                selectProvider: selectSearchProvider, openSearchSettings: { openProviderSettings(activeSearchChoice) },
+                searchingSince: searchSession.isSmartSearchRunning ? smartSearchStartedAt : nil,
                 activate: activateLibrarySearch,
                 submit: submitSearch)
         }
@@ -483,9 +498,14 @@ struct LibraryView: View {
         .onChange(of: store.people) { previous, people in
             let records = people.map { PeopleNameRecord(id: $0.id, name: $0.name) }
             guard records != previous.map({ PeopleNameRecord(id: $0.id, name: $0.name) }) else { return }
+            // Smart Search sends the library to a model; it reruns only when the person asks.
+            guard searchSession.provider != .smart else {
+                searchSession.updatePeople(records, refreshSearch: false)
+                return
+            }
             let preparesProviders = showsSearchResults && searchSession.mode != .text && !searchSession.query.isEmpty
             searchSession.updatePeople(records, refreshSearch: !preparesProviders)
-            if preparesProviders { submitSearch(searchSession.query) }
+            if preparesProviders { submitSearch(searchSession.query, provider: searchSession.provider) }
         }
         .onAppear {
             workspace.selectMeeting(selectedMeeting)
@@ -523,6 +543,9 @@ struct LibraryView: View {
             }
         }
         .onChange(of: store.recordingID) { _, id in if let id { showMeeting(id) } }
+        .onChange(of: store.availableSearchChoices) { _, available in
+            SearchProviderSwitch.shared.reconcile(listed: available)
+        }
         .alert(
             "Download a Search Model",
             isPresented: Binding(
@@ -606,15 +629,104 @@ struct LibraryView: View {
         }
     }
 
-    private func submitSearch() { submitSearch(search) }
+    // MARK: Search providers
 
-    private func submitSearch(_ submittedQuery: String) {
+    /// Providers in the field's menu: those General lists, plus Smart Search, which is always
+    /// present and disabled with a reason until it is set up.
+    private var listedSearchChoices: [SearchProviderChoice] {
+        let available = Set(store.availableSearchChoices).union([.smart])
+        return SearchProviderChoice.allCases.filter(available.contains)
+    }
+
+    /// The session's switch while that provider can run, otherwise the General default.
+    private var activeSearchChoice: SearchProviderChoice {
+        SearchProviderSwitch.shared.active(listed: store.availableSearchChoices, default: store.defaultSearchChoice)
+    }
+
+    private var smartSearchProvider: ServiceProvider? {
+        store.settings.providers.first { $0.kind == .smartSearch }
+    }
+
+    private func searchMenuItems() -> [SearchProviderMenuItem] {
+        let available = store.availableSearchChoices
+        return listedSearchChoices.map { choice in
+            guard !available.contains(choice) else { return SearchProviderMenuItem(choice: choice) }
+            return SearchProviderMenuItem(choice: choice, unavailableReason: "Requires an LLM provider")
+        }
+    }
+
+    private func selectSearchProvider(_ choice: SearchProviderChoice) {
+        SearchProviderSwitch.shared.choose(choice, default: store.defaultSearchChoice)
+        // A query on Search Results runs again with the new provider.
+        if showsSearchResults, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            submitSearch(search, provider: choice)
+        }
+    }
+
+    private func openProviderSettings(_ choice: SearchProviderChoice) {
+        let id: UUID? =
+            switch choice {
+            case .quick: store.selectedSearchProvider?.id
+            case .smart: smartSearchProvider?.id
+            case .text: TextSearchProvider.id
+            }
+        searchFocused = false
+        if let id { ProviderHealthStore.shared.settingsProviderID = id }
+        settingsTab = "providers"
+        openSettings()
+    }
+
+    private func submitSearch() { submitSearch(search, provider: activeSearchChoice) }
+
+    private func submitSearch(_ submittedQuery: String, provider: SearchProviderChoice) {
         let query = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         searchSession.updatePeople(store.people.map { .init(id: $0.id, name: $0.name) })
         showsSearchResults = true
         openedSearchResult = nil
         searchFocused = false
+        switch provider {
+        case .quick: submitQuickSearch(query)
+        case .text:
+            searchSession.submit(query, index: store.libraryIndex, excludingTagIDs: store.excludedTagIDs)
+        case .smart: submitSmartSearch(query)
+        }
+    }
+
+    private func submitSmartSearch(_ query: String) {
+        smartSearchStartedAt = ProcessInfo.processInfo.systemUptime
+        // The Quick Search provider serves Smart Search's meaning search.
+        let quickProvider = store.selectedSearchProvider
+        searchSession.submitSmart(
+            query,
+            log: store.libraryWritable
+                ? store.resolvedSmartSearch().map {
+                    SearchLog(directory: store.dataDirectory, providerKey: $0.providerKey, providerID: $0.providerID)
+                }
+                : nil
+        ) { [store] query, people in
+            guard let configuration = store.resolvedSmartSearch() else { throw SmartSearchSetupError() }
+            let library = AgentLibrary(root: store.dataDirectory)
+            // Without the Quick Search model, Smart Search still runs with exact text and reads.
+            var backend: (any AgentSearchBackend)?
+            if let quickProvider, var provider = try? await store.quickSearch.prepare(quickProvider) {
+                provider.logsSearch = store.libraryWritable
+                backend = AgentProviderSearchBackend(provider: provider, library: library)
+            }
+            let connection = AgentConnection(
+                providerID: configuration.providerID, name: SmartSearchTask.name,
+                endpoint: configuration.endpoint.absoluteString, apiKey: configuration.apiKey ?? "",
+                model: configuration.model)
+            let environment = SmartSearchEnvironment(
+                library: library, model: OpenAIAgentModelClient(connection: connection), search: backend,
+                recorder: store.libraryWritable ? AgentMeetingDataRecorder(library: library) : nil,
+                excludedTags: store.excludedTagIDs, limits: configuration.limits,
+                time: AgentTimeContext(now: Date(), timeZone: .current))
+            return SmartSearchRuntime.start(query: query, people: people, environment: environment)
+        }
+    }
+
+    private func submitQuickSearch(_ query: String) {
         searchSession.submit(
             query, mode: .semantic,
             log: store.libraryWritable
@@ -632,14 +744,20 @@ struct LibraryView: View {
     }
 
     private func retrySearch() {
+        // Retry uses the provider that ran the search, shown by its status line.
+        if searchSession.provider == .smart {
+            search = searchSession.query
+            searchSession.retry()
+            return
+        }
         if searchSession.usesRankedSearch {
             search = searchSession.query
-            submitSearch()
+            submitSearch(searchSession.query, provider: searchSession.provider)
             return
         }
         if searchSession.results.isEmpty {
             search = searchSession.query
-            submitSearch()
+            submitSearch(searchSession.query, provider: searchSession.provider)
         }
         else {
             searchSession.retry()
@@ -674,7 +792,8 @@ struct LibraryView: View {
     }
 
     private func activateLibrarySearch() {
-        guard let provider = store.selectedSearchProvider else { return }
+        // Only Quick Search needs its model before the first search; Smart Search notes it in its steps.
+        guard activeSearchChoice == .quick, let provider = store.selectedSearchProvider else { return }
         Task { @MainActor in
             let model = (provider.quickSearch ?? .init()).selectedModel
             let manager = LocalModelManager.shared
@@ -1022,4 +1141,9 @@ private struct LibraryMeetingListColumn<AddMenu: View>: View {
             if let id, !store.visibleMeetingIDs.contains(id) { store.resetMeetingPages() }
         }
     }
+}
+
+/// Smart Search was chosen in the field but its provider or connection isn't ready.
+struct SmartSearchSetupError: LocalizedError {
+    var errorDescription: String? { "Add an OpenAI-compatible LLM connection to use Smart Search." }
 }

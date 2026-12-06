@@ -50,7 +50,7 @@ import Testing
         #expect(paths.index.events.path == "/library/.index/events.json")
         #expect(paths.taskPerformance.path == "/library/history/task-performance.json")
         #expect(paths.models.path == "/library/models")
-        #expect(paths.url(.providerModels(providerKey: "openai")).path == "/library/providers/openai/models.json")
+        #expect(paths.url(.providerLanguages(providerKey: "runpod")).path == "/library/providers/runpod/languages.json")
         #expect(
             paths.url(.searchLog(providerKey: "quick-search")).path
                 == "/library/providers/quick-search/search-log.jsonl")
@@ -126,15 +126,29 @@ import Testing
     // MARK: Provider keys
 
     @Test func providerKeysAreReadableUniqueAndStable() throws {
-        let first = ServiceProvider(kind: .openAICompatible)
-        var second = ServiceProvider(kind: .openAICompatible, among: [first])
-        #expect(first.key == "openai")
-        #expect(second.key == "openai-2")
-        #expect(ServiceProvider(kind: .appleSpeech).key == "this-mac-2")
-        second.name = "Renamed"
-        let decoded = try JSONDecoder().decode(ServiceProvider.self, from: JSONEncoder().encode(second))
-        #expect(decoded.key == "openai-2")
-        for key in ["openai", "openai-2", "a1"] { #expect(ProviderKey.isValid(key)) }
+        // Single-instance kinds use their kind key.
+        #expect(ServiceProvider(kind: .quickSearch).key == "quick-search")
+        #expect(ServiceProvider(kind: .smartSearch).key == "smart-search")
+        #expect(ServiceProvider(kind: .gdayWebsite).key == "gday-meetings-website")
+        // A library has one Summarization provider, which switches connection and model.
+        let first = ServiceProvider(kind: .summarization)
+        #expect(first.key == "summarization")
+        // RunPod, which a library can hold more than once, adds 6 hex digits of the ID.
+        let runpod = ServiceProvider(kind: .runpod)
+        let hex = runpod.id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        #expect(runpod.key == "runpod-transcription-\(hex.prefix(6))")
+        // A taken key extends the suffix; a taken single-instance key falls back to the instance form.
+        let id = UUID(uuidString: "ABCDEF12-3456-7890-ABCD-EF1234567890")!
+        #expect(
+            ProviderKey.make(kind: .runpod, id: id, taken: ["runpod-transcription-abcdef"])
+                == "runpod-transcription-abcdef12")
+        #expect(ProviderKey.make(kind: .appleSpeech, id: id, taken: [ProviderKey.thisMac]) == "this-mac-abcdef")
+        // The key never follows a rename.
+        var renamed = first
+        renamed.name = "Renamed"
+        let decoded = try JSONDecoder().decode(ServiceProvider.self, from: JSONEncoder().encode(renamed))
+        #expect(decoded.key == first.key)
+        for key in ["openai", "runpod-transcription-3f9a2c", "a1"] { #expect(ProviderKey.isValid(key)) }
         for key in ["", "OpenAI", "open_ai", "-a", "a-", "a--b", String(repeating: "a", count: 65), "../x"] {
             #expect(!ProviderKey.isValid(key))
         }
@@ -143,8 +157,9 @@ import Testing
     @Test func settingsRequireValidDistinctKeys() throws {
         var object = try #require(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(ServiceProvider(kind: .runpod))) as? [String: Any])
+        let thisMac = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ThisMacProvider.record()))
         func settings(_ providers: [[String: Any]]) throws -> Data {
-            try JSONSerialization.data(withJSONObject: ["serviceProviders": providers])
+            try JSONSerialization.data(withJSONObject: ["connections": [], "providers": [thisMac] + providers])
         }
         object.removeValue(forKey: "key")
         #expect(throws: (any Error).self) { try JSONDecoder().decode(AppSettings.self, from: settings([object])) }
@@ -156,9 +171,14 @@ import Testing
         }
         object["key"] = ProviderKey.thisMac
         #expect(throws: (any Error).self) { try JSONDecoder().decode(AppSettings.self, from: settings([object])) }
+        object["key"] = ProviderKey.textSearch
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(AppSettings.self, from: settings([object])) }
         object["key"] = "runpod"
         let decoded = try JSONDecoder().decode(AppSettings.self, from: settings([object]))
-        #expect(decoded.serviceProviders.contains { $0.key == "runpod" })
+        #expect(decoded.providers.contains { $0.key == "runpod" })
+        // Settings need exactly one This Mac provider.
+        let missing = try JSONSerialization.data(withJSONObject: ["connections": [], "providers": [object]])
+        #expect(throws: (any Error).self) { try JSONDecoder().decode(AppSettings.self, from: missing) }
     }
 
     // MARK: References
@@ -168,7 +188,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         let id = await store.createMeeting(title: "Synthetic")
-        let provider = ServiceProvider(kind: .openAICompatible)
+        let provider = ServiceProvider(kind: .summarization)
         let request = try await store.prepareSummaryGeneration(
             meetingID: id, taskID: UUID(), provider: provider, messages: [.init(role: "user", content: "Input")],
             bodies: [], filePaths: [], extractTodos: false)
@@ -249,15 +269,17 @@ import Testing
 
     @Test func deletedProviderKeysAreNotReused() throws {
         var settings = AppSettings()
-        let first = settings.newProvider(kind: .openAICompatible)
-        settings.serviceProviders.append(first)
-        settings.serviceProviders.removeAll { $0.id == first.id }
-        #expect(settings.retiredProviderKeys == ["openai"])
-        #expect(settings.newProvider(kind: .openAICompatible).key == "openai-2")
+        let first = settings.newProvider(kind: .runpod)
+        settings.providers.append(first)
+        settings.providers.removeAll { $0.id == first.id }
+        #expect(settings.retiredProviderKeys == [first.key])
         let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(decoded.retiredProviderKeys == ["openai"])
+        #expect(decoded.retiredProviderKeys == [first.key])
+        // A new provider whose ID starts with the same digits gets a longer key.
+        let again = ProviderKey.make(kind: .runpod, id: first.id, taken: settings.retiredProviderKeys)
+        #expect(again != first.key && again.hasPrefix(first.key))
         // Restoring the provider, as Undo does, takes its key back.
-        settings.serviceProviders.append(first)
+        settings.providers.append(first)
         #expect(settings.retiredProviderKeys.isEmpty)
     }
 

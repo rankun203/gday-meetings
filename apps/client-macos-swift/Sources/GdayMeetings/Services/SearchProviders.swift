@@ -66,6 +66,12 @@ extension SearchProvider {
     func prepareQuery(_ query: String) async {}
 }
 
+/// A provider that can run several queries as one unit of work, such as one embedding batch,
+/// for agents that search several phrasings in one turn. Results keep the request order.
+protocol BatchedSearchProvider: SearchProvider {
+    func searchBatch(_ requests: [ProviderSearchRequest]) async throws -> [[ProviderSearchResult]]
+}
+
 protocol SearchIndexProvider: SearchProvider {
     func prepare() async throws
     func updateIndex(meetingID: UUID, rebuild: Bool, progress: @escaping @Sendable (SearchIndexProgress) -> Void)

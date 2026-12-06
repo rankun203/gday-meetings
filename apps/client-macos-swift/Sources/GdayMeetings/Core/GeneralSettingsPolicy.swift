@@ -27,46 +27,43 @@ extension AppSettings {
 
     func selectedProvider(for capability: ProviderCapability) -> UUID? {
         switch capability {
-        case .liveTranscription: liveTranscriptionProviderID
-        case .transcription: transcriptionProviderID
-        case .diarization: diarizationProviderID
-        case .summarization: summaryProviderID
-        case .search: searchProviderID
-        default: nil
+        case .liveTranscription: defaultProviders.liveTranscription
+        case .transcription: defaultProviders.transcription
+        case .diarization: defaultProviders.diarization
+        case .summarization: defaultProviders.summarization
+        case .search: defaultProviders.search
+        case .playback: nil
         }
     }
 
     /// Explicit selections, including None, must survive later provider checks.
     mutating func selectProvider(_ id: UUID?, for capability: ProviderCapability) {
-        if id != nil, selectedProvider(for: capability) == nil,
-            !initializedProviderCapabilities.contains(capability)
-        {
+        if id != nil, selectedProvider(for: capability) == nil, !initializedCapabilities.contains(capability) {
             enableInitialFeatures(for: capability)
         }
-        initializedProviderCapabilities.insert(capability)
+        initializedCapabilities.insert(capability)
         switch capability {
-        case .liveTranscription: liveTranscriptionProviderID = id
-        case .transcription: transcriptionProviderID = id
-        case .diarization: diarizationProviderID = id
-        case .summarization: summaryProviderID = id
-        case .search: searchProviderID = id
-        default: break
+        case .liveTranscription: defaultProviders.liveTranscription = id
+        case .transcription: defaultProviders.transcription = id
+        case .diarization: defaultProviders.diarization = id
+        case .summarization: defaultProviders.summarization = id
+        case .search: defaultProviders.search = id
+        case .playback: break
         }
     }
 
+    /// The first-provider rule: a newly ready provider fills a capability that has never had a
+    /// default. Search starts with Quick Search, and Smart Search never fills it automatically,
+    /// because Smart Search sends library text to a connection.
     @discardableResult
     mutating func assignInitiallyHealthyProvider(_ id: UUID, capabilities: Set<ProviderCapability>) -> Bool {
         var changed = false
+        let kind = provider(id)?.kind ?? (id == ThisMacProvider.id ? .appleSpeech : nil)
         for capability in capabilities {
-            guard selectedProvider(for: capability) == nil,
-                !initializedProviderCapabilities.contains(capability)
+            guard selectedProvider(for: capability) == nil, !initializedCapabilities.contains(capability),
+                capability != .playback
             else { continue }
-            guard
-                [
-                    .liveTranscription, .transcription, .diarization,
-                    .summarization,
-                ].contains(capability)
-            else { continue }
+            if capability == .search, kind != .quickSearch { continue }
             selectProvider(id, for: capability)
             changed = true
         }
@@ -82,11 +79,11 @@ extension AppSettings {
         case .summarization:
             enableInitially(\.autoSummarize)
             enableInitially(\.autoExtractTodos)
-        default: break
+        case .search, .playback: break
         }
     }
 
     func shouldLabelDuringTranscription(providerID: UUID) -> Bool {
-        automaticDiarizationEnabled && diarizationProviderID == providerID
+        automaticDiarizationEnabled && defaultProviders.diarization == providerID
     }
 }

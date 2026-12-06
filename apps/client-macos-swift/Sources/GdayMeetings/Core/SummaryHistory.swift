@@ -119,7 +119,7 @@ extension MeetingStore {
                     .init(
                         id: UUID(), generation: history.nextGeneration, taskID: task.id,
                         createdAt: Date(), acceptedAt: task.createdAt, prepared: false,
-                        providerKey: settings.serviceProviders.first { $0.id == task.providerID }?.key,
+                        providerKey: settings.providers.first { $0.id == task.providerID }?.key,
                         providerName: task.providerName ?? "Summary"))
                 history.nextGeneration += 1
                 return await performCanonicalSave(

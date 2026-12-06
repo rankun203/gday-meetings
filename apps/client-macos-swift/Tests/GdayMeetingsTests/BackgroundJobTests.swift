@@ -35,12 +35,12 @@ private final class BackgroundResponseGate: @unchecked Sendable {
             server.stop()
         }
         let store = MeetingStore(dataDirectory: root)
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = server.origin + "/v1"
         provider.model = "fixture-model"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         let id = await store.createMeeting(title: "Provider request")
         var meeting = try #require(store.meetings.first { $0.id == id })
         meeting.notes = "Original notes"
@@ -126,7 +126,9 @@ private final class BackgroundResponseGate: @unchecked Sendable {
         #expect(store.beginJob(.transcription, .meeting(first), progress: "Transcribing…"))
         await store.summarize(id: second)
         #expect(store.errorMessage == nil)
-        #expect(store.managedTasks.last?.errorMessage == "Choose and enable a summary provider in Settings → General.")
+        #expect(
+            store.managedTasks.last?.errorMessage == "Choose and enable a Summarization provider in Settings → General."
+        )
         #expect(!store.isJobRunning(.summary, .meeting(second)))
         #expect(store.isJobRunning(.transcription, .meeting(first)))
         #expect(store.canStartRecording)

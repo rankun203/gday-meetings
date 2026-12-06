@@ -171,7 +171,7 @@ struct PersonMatchReviewAvailability: ViewModifier {
     private var request: Request {
         Request(
             personID: personID, people: Set(store.people.map(\.id)),
-            policy: store.settings.serviceProviders.first { $0.id == store.settings.diarizationProviderID }?
+            policy: store.settings.providers.first { $0.id == store.settings.defaultProviders.diarization }?
                 .voiceMatchingPolicy ?? .default, revision: library.reviewEvidenceRevision,
             metadataRevision: library.reviewMetadataRevision, reviewingVoices: reviewingVoices)
     }

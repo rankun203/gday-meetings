@@ -21,7 +21,7 @@ struct SummaryPromptTests {
                 source: .system, sourcePlaceholder: storedMetadata ? true : nil),
             .init(start: 4, end: 5, speaker: "mic", text: "Thank you.", source: .microphone),
         ]
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.summaryPrompt = "List decisions."
         let messages = SummaryPrompt.messages(provider: provider, meeting: meeting, people: [person])
         let context = messages[1].content
@@ -43,7 +43,7 @@ struct SummaryPromptTests {
             .init(start: 3, end: 5, speaker: "mic_01", text: "Next week."),
         ]
         let context = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting, people: [])[1].content
+            provider: ServiceProvider(kind: .summarization), meeting: meeting, people: [])[1].content
         #expect(context.contains("Participants: mic_01, sys_01\n"))
         #expect(!context.contains("Unidentified-speaker labels"))
     }
@@ -67,7 +67,7 @@ struct SummaryPromptTests {
             .init(start: 3, end: 5, speaker: "sys_01", text: "I will draft notes.", speakerID: tentativeSpeaker.id),
         ]
         let context = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting,
+            provider: ServiceProvider(kind: .summarization), meeting: meeting,
             people: [certain, tentative, unassociated])[1].content
         #expect(context.contains("Participants: Alex, Sam ?\n"))
         #expect(context.contains("Alex: Coordinates scheduling."))
@@ -96,7 +96,7 @@ struct SummaryPromptTests {
             .init(start: 0, end: 2, speaker: "sys_01", text: "Choose a date.", speakerID: speaker.id)
         ]
         let context = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting, people: [person])[1].content
+            provider: ServiceProvider(kind: .summarization), meeting: meeting, people: [person])[1].content
         #expect(context.contains("Participants: Alex\n"))
         #expect(context.contains("Alex: Coordinates scheduling."))
         #expect(context.contains("[00:00] Alex ?: Choose a date."))
@@ -111,7 +111,7 @@ struct SummaryPromptTests {
             MeetingSpeaker(label: "sys_01", track: "system", providerName: "Synthetic", personID: person.id)
         ]
         let context = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting, people: [person])[1].content
+            provider: ServiceProvider(kind: .summarization), meeting: meeting, people: [person])[1].content
         #expect(context.contains("Participants: Alex\n"))
         #expect(context.contains("Alex: Coordinates scheduling."))
         #expect(!context.contains("Alex ?"))
@@ -124,13 +124,13 @@ struct SummaryPromptTests {
         meeting.personIDs = [person.id]
         meeting.transcript = [.init(start: 0, end: 2, speaker: "Sam", text: "Choose a date.")]
         let context = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting, people: [person])[1].content
+            provider: ServiceProvider(kind: .summarization), meeting: meeting, people: [person])[1].content
         #expect(context.contains("Participants: Alex, Sam\n"))
         #expect(!context.contains("low-confidence speaker association"))
     }
 
     @Test func requestInstructionsOverrideLanguageWithoutChangingMeetingOrProvider() throws {
-        let provider = ServiceProvider(kind: .openAICompatible)
+        let provider = ServiceProvider(kind: .summarization)
         var meeting = Meeting()
         meeting.language = "zh"
         meeting.notes = "Discuss the release."
@@ -163,7 +163,7 @@ struct SummaryPromptTests {
     }
 
     @Test func providersUseRustDefaultAndRoundTripCustomPrompt() throws {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         let data = try JSONEncoder().encode(provider)
         let restored = try JSONDecoder().decode(ServiceProvider.self, from: data)
         #expect(restored.summaryPrompt == SummaryPrompt.defaultInstructions)
@@ -173,7 +173,7 @@ struct SummaryPromptTests {
     }
 
     @Test func summaryRequestUsesProviderPromptAndCitableMeetingContext() throws {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.summaryPrompt = "List decisions with citations."
         var meeting = Meeting()
         meeting.title = "Planning"

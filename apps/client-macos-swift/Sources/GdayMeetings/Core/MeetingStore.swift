@@ -73,15 +73,15 @@ final class MeetingStore: ObservableObject {
     }
     private var savedVoiceMatchingPolicy = VoiceMatchingPolicy.default
     @Published var providerLanguageStates: [ProviderLanguageIdentity: ProviderLanguageState] = [:]
-    /// Saved language and model lists. providerLanguageStates holds only loading and failure.
+    /// Saved language lists. providerLanguageStates holds only loading and failure.
     lazy var providerLanguageCache = ProviderMetadataCache<ProviderLanguageCatalog>(
         directory: dataDirectory, file: { .providerLanguages(providerKey: $0) },
         providerKeys: { [unowned self] in self.providerKeys }, canWrite: { [unowned self] in self.canSave })
-    lazy var providerModelCache = ProviderMetadataCache<[ProviderModel]>(
-        directory: dataDirectory, file: { .providerModels(providerKey: $0) },
-        providerKeys: { [unowned self] in self.providerKeys }, canWrite: { [unowned self] in self.canSave })
+    /// Model lists, keyed by connection (or by a provider with its own endpoint). Connections own no
+    /// library folders, so lists stay in memory and are listed again after launch.
+    lazy var providerModelCache = ProviderMetadataCache<[ProviderModel]>(directory: dataDirectory)
     var providerKeys: [UUID: String] {
-        Dictionary(settings.serviceProviders.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+        Dictionary(settings.providers.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
     }
     var providerLanguageTasks: [ProviderLanguageIdentity: Task<ProviderResult<ProviderLanguageCatalog>, Error>] = [:]
     var providerLanguageLoader: @MainActor (ServiceProvider) async throws -> ProviderResult<ProviderLanguageCatalog> = {
@@ -189,7 +189,7 @@ final class MeetingStore: ObservableObject {
             loading: voiceLibraryLoading, directory: dataDirectory,
             canWrite: { [weak self] in self?.libraryWritable == true })
         let policy =
-            settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy ?? .default
+            settings.providers.first { $0.id == settings.defaultProviders.diarization }?.voiceMatchingPolicy ?? .default
         library.invalidateMatchingPolicy(policy)
         library.didChange = { [weak self] ids in
             self?.scheduleVoiceAssignmentRefresh(meetingIDs: ids)
@@ -247,7 +247,7 @@ final class MeetingStore: ObservableObject {
         },
         currentProvider: { [weak self] in
             guard let self else { return nil }
-            return self.settings.serviceProviders.first { $0.id == self.settings.diarizationProviderID }
+            return self.settings.providers.first { $0.id == self.settings.defaultProviders.diarization }
         },
         referenceWriteReady: { [weak self] in
             guard let self else { return false }
@@ -345,9 +345,7 @@ final class MeetingStore: ObservableObject {
                 settings = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsURL))
             }
             savedVoiceMatchingPolicy =
-                settings.serviceProviders.first {
-                    $0.id == settings.diarizationProviderID
-                }?.voiceMatchingPolicy ?? .default
+                settings.provider(settings.defaultProviders.diarization)?.voiceMatchingPolicy ?? .default
             for index in meetings.indices {
                 // Keep existing speaker snapshots unchanged for resumable transcription jobs.
                 for personID in meetings[index].speakers.compactMap(\.attendancePersonID)
@@ -373,20 +371,8 @@ final class MeetingStore: ObservableObject {
                 _ = voicePreparation
                 Task { [weak self] in await self?.recoverUnadoptedLiveTranscripts() }
             }
-            if usesKeychain {
-                for index in settings.serviceProviders.indices {
-                    let account = ProviderCredentialPersistence.account(for: settings.serviceProviders[index])
-                    do {
-                        let key = try KeychainStore.get(account) ?? ""
-                        settings.serviceProviders[index].apiKey = key
-                        savedProviderKeys[account] = key
-                    }
-                    catch {
-                        unreadableProviderKeys.insert(account)
-                        errorMessage = error.localizedDescription
-                    }
-                }
-            }
+            if usesKeychain { loadCredentials() }
+            followDetectedModelAPIs()
             if FileManager.default.fileExists(atPath: LibraryPaths(self.dataDirectory).tasks.path) {
                 managedTasksLoading = true
                 managedTaskPreparation = Task { [weak self] in await self?.prepareManagedTasks() }
@@ -540,6 +526,28 @@ final class MeetingStore: ObservableObject {
         canonicalTail = task
         return await task.value
     }
+    /// Canonical disk writes underway, with the meetings each one may rewrite. `nil` also covers
+    /// stored meetings outside memory, which a person merge rewrites on disk.
+    private var canonicalDiskWrites: [UUID: (meetings: Set<UUID>?, done: Task<Void, Never>)] = [:]
+    /// Counts writes that can rewrite stored meetings, so a cold read can detect one that began under it.
+    private(set) var storedMeetingRewriteSequence = 0
+
+    func hasCanonicalDiskWrite(affecting id: UUID) -> Bool {
+        canonicalDiskWrites.values.contains { $0.meetings?.contains(id) ?? true }
+    }
+
+    /// A cold read waits only for disk writes that can touch its meeting. Other meetings' writes
+    /// cannot: a meeting stays in memory until its write commits.
+    func awaitCanonicalDiskWrites(affecting id: UUID) async {
+        var waited = Set<UUID>()
+        while let (token, write) = canonicalDiskWrites.first(where: {
+            !waited.contains($0.key) && ($0.value.meetings?.contains(id) ?? true)
+        }) {
+            waited.insert(token)
+            await write.done.value
+        }
+    }
+
     func flushCanonicalWrites() async -> Bool {
         var succeeded = true
         while canonicalPending > 0 {
@@ -598,6 +606,21 @@ final class MeetingStore: ObservableObject {
             tags: meetingID == nil ? tags : lastSavedLibrary.tags)
         var baseline = lastSavedLibrary
         if let meetingID { baseline.meetings = baseline.meetings.filter { $0.id == meetingID } }
+        // Registered from the moment the snapshot is taken: a meeting read after this point but
+        // before the write could miss a person merge that rewrites stored meetings.
+        let diskWrite = UUID()
+        let (diskWriteDone, finishDiskWrite) = AsyncStream<Void>.makeStream()
+        let scope: Set<UUID>? =
+            personMerge == nil
+            ? Set(
+                captured.meetings.map(\.id) + baseline.meetings.map(\.id) + artifacts.map(\.meetingID)
+                    + audioReplacements.map(\.meetingID)) : nil
+        if scope == nil { storedMeetingRewriteSequence += 1 }
+        canonicalDiskWrites[diskWrite] = (scope, Task { for await _ in diskWriteDone {} })
+        defer {
+            canonicalDiskWrites.removeValue(forKey: diskWrite)
+            finishDiskWrite.finish()
+        }
         let revisions = externalMeetingRevisions
         let peopleRevision = peopleMutationRevision
         let tagsRevision = tagsMutationRevision
@@ -873,12 +896,44 @@ final class MeetingStore: ObservableObject {
         meetings = []
         lastSavedLibrary.meetings = []
     }
+    /// Reads API keys at launch, after finishing Keychain moves left by the settings migration.
+    /// Items this app created open without a prompt, as on every launch.
+    private func loadCredentials() {
+        if !settings.pendingCredentialMoves.isEmpty {
+            do {
+                try ProviderCredentialPersistence.move(
+                    settings.pendingCredentialMoves, read: { try KeychainStore.get($0) },
+                    write: { try KeychainStore.set($1, for: $0) }, remove: { try KeychainStore.delete($0) })
+                var cleared = settings
+                cleared.pendingCredentialMoves = []
+                try ProviderCredentialPersistence.writeSettings(
+                    JSONEncoder().encode(cleared), to: LibraryPaths(dataDirectory).settings)
+                settings.pendingCredentialMoves = []
+            }
+            catch {
+                errorMessage = "Couldn’t move saved API keys to their connections. \(error.localizedDescription)"
+            }
+        }
+        var keys: [String: String] = [:]
+        for account in ProviderCredentialPersistence.keys(in: settings).keys {
+            do {
+                let key = try KeychainStore.get(account) ?? ""
+                keys[account] = key
+                savedProviderKeys[account] = key
+            }
+            catch {
+                unreadableProviderKeys.insert(account)
+                errorMessage = error.localizedDescription
+            }
+        }
+        ProviderCredentialPersistence.apply(keys, to: &settings)
+    }
+
     @discardableResult func saveSettings() -> Bool {
         guard canSave else {
             errorMessage = "Restore the local library before changing settings."
             return false
         }
-        settings.selectSoleSearchProvider()
         do {
             let settingsData = try JSONEncoder().encode(settings)
             let persist = {
@@ -887,20 +942,14 @@ final class MeetingStore: ObservableObject {
             }
             if usesKeychain {
                 // Read failed credentials before changing any item, including keys
-                // belonging to providers removed from the draft settings.
+                // belonging to connections removed from the draft settings.
                 var previous = savedProviderKeys
                 for account in unreadableProviderKeys {
                     previous[account] = try KeychainStore.get(account) ?? ""
                 }
-                var next: [String: String] = [:]
-                for provider in settings.serviceProviders {
-                    let account = ProviderCredentialPersistence.account(for: provider)
-                    if unreadableProviderKeys.contains(account), provider.apiKey.isEmpty {
-                        next[account] = previous[account]
-                    }
-                    else {
-                        next[account] = provider.apiKey
-                    }
+                var next = ProviderCredentialPersistence.keys(in: settings)
+                for (account, value) in next where unreadableProviderKeys.contains(account) && value.isEmpty {
+                    next[account] = previous[account]
                 }
                 try ProviderCredentialPersistence.save(
                     previous: previous, next: next,
@@ -908,10 +957,7 @@ final class MeetingStore: ObservableObject {
                     remove: { try KeychainStore.delete($0) }, persistSettings: persist)
                 savedProviderKeys = next
                 unreadableProviderKeys.removeAll()
-                for index in settings.serviceProviders.indices {
-                    let account = ProviderCredentialPersistence.account(for: settings.serviceProviders[index])
-                    settings.serviceProviders[index].apiKey = next[account] ?? ""
-                }
+                ProviderCredentialPersistence.apply(next, to: &settings)
             }
             else {
                 try persist()
@@ -922,9 +968,10 @@ final class MeetingStore: ObservableObject {
             return false
         }
         ProviderHealthStore.shared.invalidateChangedConfiguration(settings: settings)
+        AgentAPIMemory.shared.seed(settings.detectedModelAPIs)
         searchConfigurationChanged()
         let policy =
-            settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy ?? .default
+            settings.providers.first { $0.id == settings.defaultProviders.diarization }?.voiceMatchingPolicy ?? .default
         if policy != savedVoiceMatchingPolicy {
             savedVoiceMatchingPolicy = policy
             // Reuse captured embeddings. Reject an old-policy result before the
@@ -1370,7 +1417,7 @@ final class MeetingStore: ObservableObject {
                 sources: liveSources,
                 sink: liveSink, enabled: liveEnabled,
                 people: { [weak self] in self?.people ?? [] },
-                favorAccuracy: { [weak self] in self?.settings.thisMacFavorAccuracy ?? false },
+                favorAccuracy: { [weak self] in self?.settings.thisMac.favorAccuracy ?? false },
                 preparedQueues: liveQueues.isEmpty ? nil : liveQueues)
             transferredLiveQueues = true
             captureHealth = [
@@ -1783,7 +1830,7 @@ extension MeetingStore {
         }
         if recomputeSuggestions {
             let policy =
-                settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy
+                settings.providers.first { $0.id == settings.defaultProviders.diarization }?.voiceMatchingPolicy
                 ?? .default
             await library.suggestReviewedPeople(from: people, policy: policy)
         }
@@ -1854,7 +1901,7 @@ extension MeetingStore {
         let deletedPeople = library.deletedPersonIDs
         let revision = library.reviewEvidenceRevision
         let policy =
-            settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy ?? .default
+            settings.providers.first { $0.id == settings.defaultProviders.diarization }?.voiceMatchingPolicy ?? .default
         let index = libraryIndex
         let root = dataDirectory
         let generation = externalReloadGeneration

@@ -26,7 +26,6 @@ com.gdaymeetings.macos/
   voice-library/
   models/
   providers/<provider-key>/
-    models.json
     languages.json
     search-log.jsonl
   history/task-performance.json

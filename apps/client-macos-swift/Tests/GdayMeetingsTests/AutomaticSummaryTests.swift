@@ -31,12 +31,12 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
     private func configure(_ store: MeetingStore, endpoint: String) {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = endpoint + "/v1"
         provider.model = "fixture-model"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         store.settings.autoSummarize = true
     }
     private func finishLive(_ store: MeetingStore, id: UUID) async {
@@ -62,7 +62,7 @@ private final class AutomaticSummaryGate: @unchecked Sendable {
 
     @Test func settingDefaultsOffAndPersists() async throws {
         #expect(!AppSettings().autoSummarize)
-        #expect(!(try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))).autoSummarize)
+        #expect(!(try AppSettings.decoding("{}")).autoSummarize)
         var settings = AppSettings()
         settings.autoSummarize = true
         #expect(try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings)).autoSummarize)

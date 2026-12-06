@@ -114,7 +114,7 @@ struct PipelineDefinition {
             task.providerName =
                 provider == ThisMacProvider.id
                 ? "This Mac"
-                : settings.serviceProviders.first(where: { $0.id == provider })?.name
+                : settings.providers.first(where: { $0.id == provider })?.name
             task.isAutomatic = true
             task.extractTodosAfterSummary = false
             if step.enabled(admission) {

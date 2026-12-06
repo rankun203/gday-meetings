@@ -25,12 +25,25 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
         provider.enabledCapabilities = [.transcription]
         return provider
     }
+    /// Adds the provider with its own connection and returns it as transcription receives it.
+    private func install(_ provider: ServiceProvider, in store: MeetingStore) -> ServiceProvider {
+        let stored = store.settings.addConnected(provider)
+        return store.settings.resolved(stored)
+    }
+    /// Changes the connection a provider uses and returns the provider as it now resolves.
+    private func changeConnection(
+        of provider: ServiceProvider, in store: MeetingStore, _ change: (inout ServiceConnection) -> Void
+    ) -> ServiceProvider {
+        let id = store.settings.provider(provider.id)!.connectionID
+        let index = store.settings.connections.firstIndex { $0.id == id }!
+        change(&store.settings.connections[index])
+        return store.settings.resolvedProvider(provider.id)!
+    }
 
     @Test func listsAreProviderOwnedAndCacheTracksConfiguration() async throws {
         let store = makeStore()
-        var first = provider("First")
-        let second = provider("Second")
-        store.settings.serviceProviders = [first, second]
+        let first = install(provider("First"), in: store)
+        let second = install(provider("Second"), in: store)
         var calls = 0
         store.providerLanguageLoader = { selected in
             calls += 1
@@ -51,30 +64,20 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
         await store.refreshProviderLanguages(providerID: first.id)
         #expect(calls == 3)
         // A new key reaches the same worker, so the saved list still applies.
-        first.apiKey = "new-key"
-        store.settings.serviceProviders[0] = first
+        _ = changeConnection(of: first, in: store) { $0.apiKey = "new-key" }
         guard case .loaded = store.languageState(for: first.id) else {
             Issue.record("A changed key must keep the saved list")
             return
         }
-        for change in ["endpoint", "model"] {
-            if change == "endpoint" {
-                first.endpoint += "/changed"
-            }
-            else {
-                first.model = "new-model"
-            }
-            store.settings.serviceProviders[0] = first
-            #expect(store.languageState(for: first.id) == .idle)
-        }
+        _ = changeConnection(of: first, in: store) { $0.endpoint += "/changed" }
+        #expect(store.languageState(for: first.id) == .idle)
         #expect(calls == 3)
     }
 
     @Test func readingLanguagesNeverContactsTheProvider() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let selected = provider("Website")
         let first = MeetingStore(dataDirectory: directory)
-        first.settings.serviceProviders = [selected]
+        let selected = install(provider("Website"), in: first)
         let meetingID = await first.createMeeting(title: "Synthetic meeting")
         let eventsBefore = try DataEventJournal.read(directory: first.directory(for: meetingID))
         var jobs = 0
@@ -93,7 +96,8 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
         // A later launch reads the saved list; validation sends no request.
         let second = MeetingStore(dataDirectory: directory)
-        second.settings.serviceProviders = [selected]
+        second.settings.connections = first.settings.connections
+        second.settings.providers = first.settings.providers
         second.providerLanguageLoader = { _ in
             Issue.record("A saved list must not be loaded again")
             throw ServiceError("Unexpected request")
@@ -122,7 +126,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
     @Test func runpodNeverLoadsLanguages() async throws {
         let store = makeStore()
         var selected = provider("RunPod", kind: .runpod)
-        store.settings.serviceProviders = [selected]
+        store.settings.providers = [ThisMacProvider.record(), selected]
         store.providerLanguageLoader = { _ in
             Issue.record("RunPod languages must never be loaded")
             throw ServiceError("Unexpected request")
@@ -139,7 +143,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
         // The list does not depend on the endpoint or model.
         selected.endpoint += "/changed"
         selected.model = "other"
-        store.settings.serviceProviders[0] = selected
+        store.settings.providers[1] = selected
         #expect(store.languageState(for: selected.id) == .builtIn(catalog))
         #expect(store.providerLanguageStates.isEmpty)
         #expect(store.providerLanguageCache.entries.isEmpty)
@@ -148,7 +152,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
     @Test func runpodRejectsUnlistedLanguageBeforeUpload() async throws {
         let store = makeStore()
         let selected = provider("RunPod", kind: .runpod)
-        store.settings.serviceProviders = [selected]
+        store.settings.providers = [ThisMacProvider.record(), selected]
         let id = await store.createMeeting(title: "Welsh meeting", language: "cy")
         do {
             try await store.transcribeWithProvider(id: id, provider: selected)
@@ -164,8 +168,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
     @Test func transcribeLoadsLanguagesOnceWhenNoneAreSaved() async throws {
         let store = makeStore()
-        let selected = provider("Worker")
-        store.settings.serviceProviders = [selected]
+        let selected = install(provider("Worker"), in: store)
         var calls = 0
         store.providerLanguageLoader = { _ in
             calls += 1
@@ -178,8 +181,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
     @Test func unsupportedLanguageStopsBeforeAudioOrJobSubmission() async throws {
         let store = makeStore()
-        let selected = provider("Japanese")
-        store.settings.serviceProviders = [selected]
+        let selected = install(provider("Japanese"), in: store)
         store.providerLanguageLoader = { _ in
             syntheticLanguageResult(languages: [.init(code: "ja", name: "Japanese")], source: "Worker")
         }
@@ -196,8 +198,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
     @Test func unavailableIsNotAnUnsupportedLanguageAndCanRetry() async {
         let store = makeStore()
-        let selected = provider("Unavailable")
-        store.settings.serviceProviders = [selected]
+        let selected = install(provider("Unavailable"), in: store)
         var calls = 0
         store.providerLanguageLoader = { _ in
             calls += 1
@@ -211,8 +212,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
     @Test func savedResultDoesNotRequireLanguageDiscovery() async throws {
         let store = makeStore()
-        let selected = provider("Offline")
-        store.settings.serviceProviders = [selected]
+        let selected = install(provider("Offline"), in: store)
         store.providerLanguageLoader = { _ in
             Issue.record("A saved result must not discover languages")
             throw ServiceError("Offline")
@@ -229,7 +229,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
     @Test func pendingJobPollDoesNotRequireLanguageDiscovery() async throws {
         let store = makeStore()
         let selected = provider("Pending", kind: .runpod)
-        store.settings.serviceProviders = [selected]
+        store.settings.providers = [ThisMacProvider.record(), selected]
         store.providerLanguageLoader = { _ in
             Issue.record("An existing task must not discover languages")
             throw ServiceError("Unavailable")
@@ -250,8 +250,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
 
     @Test func inFlightDiscoveryRejectsChangedProviderForEveryCaller() async throws {
         let store = makeStore()
-        var selected = provider("Changing")
-        store.settings.serviceProviders = [selected]
+        let selected = install(provider("Changing"), in: store)
         var continuation: CheckedContinuation<ProviderResult<ProviderLanguageCatalog>, Error>?
         store.providerLanguageLoader = { _ in
             try await withCheckedThrowingContinuation { continuation = $0 }
@@ -262,8 +261,7 @@ func syntheticLanguageResult(languages: [ProviderLanguage], source: String) -> P
         let pending = try #require(continuation)
         let second = Task { try await store.validateTranscriptionLanguage("en", for: original) }
         await Task.yield()
-        selected.endpoint += "/changed"
-        store.settings.serviceProviders[0] = selected
+        _ = changeConnection(of: selected, in: store) { $0.endpoint += "/changed" }
         pending.resume(
             returning: syntheticLanguageResult(languages: [.init(code: "en", name: "English")], source: "Old"))
         for task in [first, second] {

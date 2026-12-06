@@ -12,8 +12,8 @@ import Testing
         store.isSchedulingManagedTasks = true
         store.settings.recognizeSpeakers = false
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.settings.autoDiarizeOnPowerAdapter = true
         store.settings.autoDiarizeOnBattery = onBattery
         return store
@@ -31,7 +31,7 @@ import Testing
     }
 
     private func startScheduling(_ store: MeetingStore) async {
-        store.settings.serviceProviders = []
+        store.settings.providers = [ThisMacProvider.record()]
         store.isSchedulingManagedTasks = false
         await store.startManagedTasks()
     }

@@ -15,18 +15,19 @@ struct QuickSearchConfigurationTests {
         }
     }
 
-    @Test func providerAndSearchDefaultsRoundTripWithoutAffectingLegacySettings() throws {
-        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        #expect(legacy.serviceProviders.first?.kind == .quickSearch)
-        #expect(legacy.searchProviderID == legacy.serviceProviders.first?.id)
+    @Test func providerAndSearchDefaultsRoundTrip() throws {
+        let fresh = AppSettings()
+        let quick = try #require(fresh.providers.first { $0.kind == .quickSearch })
+        #expect(fresh.defaultProviders.search == quick.id)
+        #expect(fresh.providers.contains { $0.kind == .smartSearch })
         var provider = ServiceProvider(kind: .quickSearch)
         provider.quickSearch = .init(
             semanticModel: .granite311M, speakerMatchBoost: 0.15)
-        var settings = legacy
-        settings.serviceProviders = [provider]
+        var settings = fresh
+        settings.providers = [ThisMacProvider.record(), provider]
         settings.selectProvider(provider.id, for: .search)
         let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(restored.serviceProviders.first == provider)
+        #expect(restored.providers.first { $0.kind == .quickSearch } == provider)
         #expect(restored.selectedProvider(for: .search) == provider.id)
         #expect(restored.selectedSearchProvider == provider)
         #expect(!provider.kind.isLocalSpeaker)
@@ -34,36 +35,24 @@ struct QuickSearchConfigurationTests {
         #expect(provider.kind.capabilities == [.search])
     }
 
-    /// The shape settings_quick_search.py writes; earlier kinds are migrated by that script, not decoded.
-    @Test func migratedSettingsDecodeAndTextSearchSwitchRoundTrips() throws {
-        let json = #"""
-            {"searchDefaultsVersion":1,"isTextSearchEnabled":false,"serviceProviders":[{"id":"00000000-0000-0000-0000-000000000001","key":"quick-search","kind":"quickSearch","name":"Quick Search","endpoint":"","model":"","isEnabled":true,"enabledCapabilities":["search"],"quickSearch":{"semanticModel":"granite97M"}}]}
+    /// Settings saved before connections existed are migrated by settings_connections.py, not decoded.
+    @Test func settingsWithoutConnectionsFailToDecode() throws {
+        let old = #"""
+            {"isTextSearchEnabled":false,"serviceProviders":[{"id":"00000000-0000-0000-0000-000000000001","key":"quick-search","kind":"quickSearch","name":"Quick Search","endpoint":"","model":"","isEnabled":true,"enabledCapabilities":["search"],"quickSearch":{"semanticModel":"granite97M"}}]}
             """#
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
-        #expect(settings.serviceProviders.first?.kind == .quickSearch)
-        #expect(settings.serviceProviders.first?.quickSearch?.semanticModel == .granite97M)
-        #expect(!settings.isTextSearchEnabled)
-        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(!restored.isTextSearchEnabled)
-        #expect(!AppSettings().isTextSearchEnabled)
-        let old = Data(json.replacingOccurrences(of: #""kind":"quickSearch""#, with: #""kind":"localSearch""#).utf8)
-        #expect(throws: DecodingError.self) { try JSONDecoder().decode(AppSettings.self, from: old) }
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(AppSettings.self, from: Data(old.utf8)) }
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)) }
     }
 
-    @Test func quickSearchDefaultsMigrateOnceWithoutRestoringRemovedProviders() throws {
-        let fresh = AppSettings()
-        #expect(fresh.serviceProviders.first?.kind == .quickSearch)
-        #expect(fresh.searchProviderID == fresh.serviceProviders.first?.id)
-        var migrated = try JSONDecoder().decode(
-            AppSettings.self, from: Data(#"{"defaultSearchMode":"text"}"#.utf8))
-        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(migrated))
-        #expect(restored.selectedSearchProvider?.kind == .quickSearch)
-        #expect(restored.serviceProviders.count == 2)
-        #expect(Set(restored.serviceProviders.map(\.kind)) == [.quickSearch, .speakerLabeling])
-        #expect(restored.serviceProviders.first { $0.id == restored.diarizationProviderID }?.kind == .speakerLabeling)
-        migrated.serviceProviders = []
-        let removed = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(migrated))
-        #expect(removed.serviceProviders.isEmpty)
+    @Test func textSearchSwitchRoundTripsAndQuickAndSmartSearchAreRestored() throws {
+        var settings = AppSettings()
+        #expect(!settings.isTextSearchEnabled)
+        settings.isTextSearchEnabled = true
+        settings.providers = [ThisMacProvider.record()]
+        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(restored.isTextSearchEnabled)
+        // Quick Search, Smart Search and Summarization can't be removed, so a file without them gets them back.
+        #expect(Set(restored.providers.map(\.kind)) == [.appleSpeech, .quickSearch, .smartSearch, .summarization])
     }
 
     @Test(arguments: ["text", "fusion", "semantic"])
@@ -71,7 +60,7 @@ struct QuickSearchConfigurationTests {
         let first = ServiceProvider(kind: .quickSearch)
         let selected = ServiceProvider(kind: .quickSearch, among: [first])
         var settings = AppSettings()
-        settings.serviceProviders = [first, selected]
+        settings.providers = [ThisMacProvider.record(), first, selected]
         settings.selectProvider(selected.id, for: .search)
         var saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
         saved["defaultSearchMode"] = mode
@@ -83,16 +72,17 @@ struct QuickSearchConfigurationTests {
         #expect(encoded["defaultSearchMode"] == nil)
     }
 
-    @Test func unavailableSelectedProviderDoesNotFallBackToAnotherProvider() {
-        let first = ServiceProvider(kind: .quickSearch)
-        var selected = ServiceProvider(kind: .quickSearch)
-        selected.isEnabled = false
+    @Test func disabledQuickSearchIsNotUsed() {
+        var quick = ServiceProvider(kind: .quickSearch)
+        quick.isEnabled = false
         var settings = AppSettings()
-        settings.serviceProviders = [first, selected]
-        settings.selectProvider(selected.id, for: .search)
+        settings.providers = [ThisMacProvider.record(), quick]
+        settings.selectProvider(quick.id, for: .search)
         #expect(settings.selectedSearchProvider == nil)
+        settings.providers[1].isEnabled = true
+        // Quick Search also serves Smart Search, so it is used whichever search is the default.
         settings.selectProvider(nil, for: .search)
-        #expect(settings.selectedSearchProvider == nil)
+        #expect(settings.selectedSearchProvider?.id == quick.id)
     }
 
     @MainActor @Test func managedCoreMLFilesDetermineReadinessWithoutLegacyPaths() async throws {
@@ -115,7 +105,7 @@ struct QuickSearchConfigurationTests {
             })
         var provider = ServiceProvider(kind: .quickSearch)
         provider.quickSearch = nil
-        #expect(ProviderConfigurationEligibility.canSelect(provider, for: .search, providers: [provider]))
+        #expect(ProviderConfigurationEligibility.canSelect(provider, for: .search, settings: AppSettings()))
         #expect(!(await provider.health(for: .search, settings: AppSettings(), models: manager)).isReady)
         let directory = manager.modelDirectory(for: .granite97M)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

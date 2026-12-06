@@ -13,7 +13,7 @@ import Testing
         meeting.summary = "Existing text"
         meeting.notes = "Original notes"
         #expect(await store.updateMeeting(meeting))
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.model = "fixture-model"
         provider.apiKey = "fixture-secret"
         let taskID = UUID()
@@ -56,7 +56,7 @@ import Testing
         let store = MeetingStore(dataDirectory: root)
         let id = await store.createMeeting(title: "Review")
         let request = try await store.prepareSummaryGeneration(
-            meetingID: id, taskID: UUID(), provider: ServiceProvider(kind: .openAICompatible),
+            meetingID: id, taskID: UUID(), provider: ServiceProvider(kind: .summarization),
             messages: [], bodies: [], filePaths: [], extractTodos: false)
         try await store.commitSummaryGeneration(request, result: "Generated text", meetingID: id)
         var edited = try #require(store.meeting(id: id))
@@ -78,14 +78,14 @@ import Testing
         let id = await store.createMeeting(title: "Review")
         let task = ManagedTaskRecord(kind: .summary, meetingID: id, meetingTitle: "Review", state: .running)
         let request = try await store.prepareSummaryGeneration(
-            meetingID: id, taskID: task.id, provider: ServiceProvider(kind: .openAICompatible),
+            meetingID: id, taskID: task.id, provider: ServiceProvider(kind: .summarization),
             messages: [], bodies: [], filePaths: [], extractTodos: false)
         try await store.commitSummaryGeneration(request, result: "Saved result", meetingID: id)
         store.managedTasks = [task]
         store.managedTaskOperations[task.id] = Task {}
         defer { store.managedTaskOperations.removeValue(forKey: task.id) }
-        store.settings.serviceProviders = []
-        store.settings.summaryProviderID = nil
+        store.settings.providers = [ThisMacProvider.record()]
+        store.settings.defaultProviders.summarization = nil
         try await store.performSummary(id: id, providerID: nil)
         #expect(store.meeting(id: id)?.summary == "Saved result")
     }
@@ -103,7 +103,7 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         let id = await store.createMeeting(title: "Review")
-        let provider = ServiceProvider(kind: .openAICompatible)
+        let provider = ServiceProvider(kind: .summarization)
         let accepted = Date(timeIntervalSince1970: 100)
         let olderTask = ManagedTaskRecord(kind: .summary, meetingID: id, meetingTitle: "Review", createdAt: accepted)
         let newerTask = ManagedTaskRecord(kind: .summary, meetingID: id, meetingTitle: "Review", createdAt: accepted)
@@ -131,7 +131,7 @@ import Testing
         let id = await store.createMeeting(title: "Review")
         let taskID = UUID()
         let request = try await store.prepareSummaryGeneration(
-            meetingID: id, taskID: taskID, provider: ServiceProvider(kind: .openAICompatible),
+            meetingID: id, taskID: taskID, provider: ServiceProvider(kind: .summarization),
             messages: [.init(role: "user", content: "Saved input")], bodies: [], filePaths: [], extractTodos: false)
         if completed { try await store.commitSummaryGeneration(request, result: "Saved output", meetingID: id) }
         let folder = store.directory(for: id)
@@ -139,7 +139,7 @@ import Testing
         #expect(throws: (any Error).self) { try SummaryHistory.generation(taskID: taskID, at: folder) }
         do {
             _ = try await store.prepareSummaryGeneration(
-                meetingID: id, taskID: taskID, provider: ServiceProvider(kind: .openAICompatible),
+                meetingID: id, taskID: taskID, provider: ServiceProvider(kind: .summarization),
                 messages: [.init(role: "user", content: "Replacement input")], bodies: [], filePaths: [],
                 extractTodos: false)
             Issue.record("Missing immutable requests must not be replaced")
@@ -154,7 +154,7 @@ import Testing
         let store = MeetingStore(dataDirectory: root)
         let id = await store.createMeeting(title: "Review")
         let request = try await store.prepareSummaryGeneration(
-            meetingID: id, taskID: UUID(), provider: ServiceProvider(kind: .openAICompatible),
+            meetingID: id, taskID: UUID(), provider: ServiceProvider(kind: .summarization),
             messages: [], bodies: [], filePaths: [], extractTodos: false)
         store.canonicalWriteHook = { throw ServiceError("Fixture write failure") }
         do {

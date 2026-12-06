@@ -496,7 +496,7 @@ extension MeetingStore {
         await voiceLibrary.awaitLoaded()
         guard libraryWritable, recordingID != id, let meeting = meeting(id: id),
             meeting.transcriptionAttempt == nil, !isJobRunning(.transcription, .meeting(id)),
-            let provider = settings.serviceProviders.first(where: {
+            let provider = settings.providers.first(where: {
                 $0.id == providerID
             }),
             provider.kind == .speakerLabeling, provider.supports(.diarization)
@@ -640,7 +640,7 @@ extension MeetingStore {
         }
         if recognize {
             let policy =
-                settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.voiceMatchingPolicy
+                settings.providers.first { $0.id == settings.defaultProviders.diarization }?.voiceMatchingPolicy
                 ?? .default
             await self.voiceLibrary.suggestReviewedPeople(from: self.people, policy: policy)
         }

@@ -30,7 +30,7 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
         case .peopleAndTags: "Names, email addresses, notes, and speaker assignments"
         case .voiceSamples:
             "Voice patterns from transcription results and speaker assignments. Recognition runs on this Mac."
-        case .credentials: "Provider API keys and website sign-in, stored in Keychain"
+        case .credentials: "Connection API keys and website sign-in, stored in Keychain"
         default: nil
         }
     }
@@ -53,11 +53,11 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
 
 /// What sends data. Cases are in sentence order: automatic first, then actions.
 enum PrivacyTrigger: Int, Comparable {
-    case afterRecording, afterTranscription, transcribe, summarize, archive
-    /// Opening an enabled provider's panel checks it and lists its models; saving and
-    /// Check Connection happen in that panel.
+    case afterRecording, afterTranscription, transcribe, summarize, smartSearch, archive
+    /// Opening an enabled connection or provider checks it and lists its models; saving and
+    /// Check Connection happen in that pane.
     case openProvider
-    /// A disabled provider is contacted only to list models while its endpoint or key is edited.
+    /// A disabled connection is contacted only to list models while its endpoint or key is edited.
     case editProvider
     /// Load Languages, which only website providers offer. RunPod's list is built in.
     case loadLanguages
@@ -67,9 +67,10 @@ enum PrivacyTrigger: Int, Comparable {
         switch self {
         case .transcribe: "transcribe a meeting"
         case .summarize: "generate a summary"
+        case .smartSearch: "search with Smart Search"
         case .archive: "choose Archive to Server"
-        case .openProvider: "open the provider in Settings"
-        case .editProvider: "edit the provider in Settings"
+        case .openProvider: "open it in Service Providers"
+        case .editProvider: "edit it in Service Providers"
         case .loadLanguages: "choose Load Languages"
         case .afterRecording, .afterTranscription: nil
         }
@@ -82,7 +83,41 @@ enum PrivacyTrigger: Int, Comparable {
 struct PrivacyRoute {
     let data: Set<PrivacyDataType>
     let trigger: PrivacyTrigger
-    let receivers: [ServiceProvider]
+    let receivers: [PrivacyReceiver]
+}
+
+/// Where a route sends data: a provider through its connection, or a connection itself.
+struct PrivacyReceiver: Equatable {
+    enum Role { case filedrop, runpod, other }
+    let id: UUID
+    let name: String
+    let endpoint: String
+    var role = Role.other
+
+    /// Names the provider and, when different, the connection it sends through.
+    init(provider: ServiceProvider, settings: AppSettings) {
+        let resolved = settings.resolved(provider)
+        id = provider.id
+        endpoint = resolved.endpoint
+        role = provider.kind == .runpod ? .runpod : .other
+        // An LLM provider names the connection it chose; a RunPod or website provider is defined by its
+        // connection, so its own name says where data goes.
+        if provider.kind.allowsOverrides, !provider.usesCustomEndpoint,
+            let connection = settings.connection(for: provider), connection.name != provider.name
+        {
+            name = "\(provider.name) (\(connection.name))"
+        }
+        else {
+            name = provider.name
+        }
+    }
+
+    init(connection: ServiceConnection) {
+        id = connection.id
+        name = connection.name
+        endpoint = connection.endpoint
+        role = connection.kind == .filedrop ? .filedrop : .other
+    }
 }
 
 struct PrivacyDestination: Identifiable, Equatable {
@@ -158,103 +193,126 @@ struct PrivacyContext {
     }
 }
 
-/// Derives Settings → Data Privacy from provider settings. Each rule mirrors the
+/// Derives Settings → Data Privacy from connections and providers. Each rule mirrors the
 /// guard that allows the matching request: MeetingIntelligence (summaries),
-/// ProviderTranscription (transcription), ServerArchive (archive),
-/// ServiceProvidersView and ProviderModelListPolicy (checks and model
-/// lists), and ProviderLanguageSelection (explicit language discovery).
+/// ProviderTranscription (transcription), SearchProviderChoice (Smart Search),
+/// ServerArchive (archive), ServiceProvidersView and ProviderModelListPolicy
+/// (checks and model lists), and ProviderLanguageSelection (language discovery).
 enum DataPrivacy {
     static func routes(_ context: PrivacyContext) -> [PrivacyRoute] {
         let settings = context.settings
-        let providers = settings.serviceProviders
-        func provider(_ id: UUID?) -> ServiceProvider? { providers.first { $0.id == id } }
-        func signedIn(_ website: ServiceProvider) -> Bool {
+        func signedIn(_ endpoint: String) -> Bool {
             guard let origin = context.signedInWebsiteOrigin else { return false }
-            return (try? ServiceHTTP.origin(website.endpoint).absoluteString) == origin
+            return (try? ServiceHTTP.origin(endpoint).absoluteString) == origin
         }
+        func receiver(_ provider: ServiceProvider) -> PrivacyReceiver { .init(provider: provider, settings: settings) }
         var routes: [PrivacyRoute] = []
 
         // Manual transcription can choose any configured provider. Only the
         // default provider can run automatically; pending attempts retain theirs.
-        var transcriptions: [(UUID?, UUID?, Bool)] = providers.map {
-            ($0.id, nil, settings.autoTranscribe && $0.id == settings.transcriptionProviderID)
+        var transcriptions: [(UUID?, UUID?, Bool)] = settings.providers.map {
+            ($0.id, nil, settings.autoTranscribe && $0.id == settings.defaultProviders.transcription)
         }
         transcriptions += context.pendingTranscriptions.map { ($0.providerID, $0.uploadProviderID, false) }
         for (id, uploadID, automatic) in transcriptions {
-            guard let transcriber = provider(id), transcriber.supports(.transcription) else { continue }
+            guard let stored = settings.provider(id), stored.supports(.transcription) else { continue }
+            let transcriber = settings.resolved(stored)
+            guard transcriber.isEnabled else { continue }
             let triggers: [PrivacyTrigger] = automatic ? [.afterRecording, .transcribe] : [.transcribe]
             switch transcriber.kind {
             case .runpod:
                 // RunPod downloads the audio from Filedrop through a temporary link.
                 guard (try? ProviderEndpoint.runpod(transcriber.endpoint)) != nil, hasText(transcriber.apiKey),
-                    let upload = provider(uploadID ?? transcriber.uploadProviderID), upload.kind == .filedrop,
-                    upload.supports(.fileTransfer), hasText(upload.apiKey),
+                    let upload = settings.connection(uploadID ?? transcriber.uploadProviderID),
+                    upload.kind == .filedrop, upload.isEnabled, hasText(upload.apiKey),
                     (try? ProviderEndpoint.base(upload.endpoint)) != nil
                 else { continue }
                 for trigger in triggers {
-                    routes.append(.init(data: [.audio], trigger: trigger, receivers: [upload, transcriber]))
+                    routes.append(
+                        .init(
+                            data: [.audio], trigger: trigger, receivers: [.init(connection: upload), receiver(stored)]))
                     // RunPod receives the meeting language, not its title.
-                    routes.append(.init(data: [.meetingDetails], trigger: trigger, receivers: [transcriber]))
+                    routes.append(.init(data: [.meetingDetails], trigger: trigger, receivers: [receiver(stored)]))
                 }
             case .gdayWebsite:
-                guard signedIn(transcriber) else { continue }
+                guard signedIn(transcriber.endpoint) else { continue }
                 for trigger in triggers {
-                    routes.append(.init(data: [.audio, .meetingDetails], trigger: trigger, receivers: [transcriber]))
+                    routes.append(
+                        .init(data: [.audio, .meetingDetails], trigger: trigger, receivers: [receiver(stored)]))
                 }
-            case .openAICompatible, .filedrop, .speakerLabeling, .quickSearch, .appleSpeech:
+            case .appleSpeech, .speakerLabeling, .quickSearch, .smartSearch, .summarization:
                 continue
             }
         }
 
         // Summaries send meeting context and Summary Prompt; existing summaries and to-dos are not included.
-        if let summarizer = provider(settings.summaryProviderID), summarizer.kind == .openAICompatible,
-            summarizer.supports(.summarization), hasText(summarizer.model),
-            (try? ProviderEndpoint.base(summarizer.endpoint)) != nil
+        if let stored = settings.provider(settings.defaultProviders.summarization), stored.kind == .summarization,
+            stored.supports(.summarization), settings.connectionIssue(for: stored) == nil
+        {
+            let summarizer = settings.resolved(stored)
+            if summarizer.isEnabled, hasText(summarizer.model), (try? ProviderEndpoint.base(summarizer.endpoint)) != nil
+            {
+                let data: Set<PrivacyDataType> = [.meetingDetails, .notes, .transcripts, .peopleAndTags, .settings]
+                routes.append(.init(data: data, trigger: .summarize, receivers: [receiver(stored)]))
+                if settings.autoSummarize {
+                    routes.append(.init(data: data, trigger: .afterTranscription, receivers: [receiver(stored)]))
+                }
+            }
+        }
+
+        // Smart Search sends the query, People names, and the passages it reads.
+        if let configuration = settings.smartSearchConfiguration(),
+            let stored = settings.provider(configuration.providerID)
         {
             routes.append(
                 .init(
-                    data: [.meetingDetails, .notes, .transcripts, .peopleAndTags, .settings],
-                    trigger: .summarize, receivers: [summarizer]))
-            if settings.autoSummarize {
-                routes.append(
-                    .init(
-                        data: [.meetingDetails, .notes, .transcripts, .peopleAndTags, .settings],
-                        trigger: .afterTranscription, receivers: [summarizer]))
-            }
+                    data: [.meetingDetails, .notes, .transcripts, .summaries, .peopleAndTags], trigger: .smartSearch,
+                    receivers: [receiver(stored)]))
         }
 
-        for website in providers where website.kind == .gdayWebsite && signedIn(website) {
+        for website in settings.providers where website.kind == .gdayWebsite {
+            let resolved = settings.resolved(website)
             // Archive to Server needs only an enabled, signed-in website; no capability gates it.
-            if website.isEnabled {
-                routes.append(
-                    .init(
-                        data: [
-                            .audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .peopleAndTags,
-                        ],
-                        trigger: .archive, receivers: [website]))
-            }
+            guard resolved.isEnabled, signedIn(resolved.endpoint) else { continue }
+            routes.append(
+                .init(
+                    data: [.audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .peopleAndTags],
+                    trigger: .archive, receivers: [receiver(website)]))
         }
 
         // Credentials go with every request above, and with free checks and model lists
-        // when an enabled provider's panel opens. Disabled providers are contacted only
+        // when an enabled connection's pane opens. Disabled connections are contacted only
         // to list models while their endpoint or key is edited.
         var credentialRoutes: [PrivacyRoute] = []
-        for provider in providers {
-            guard !provider.kind.isLocal, (try? ProviderEndpoint.base(provider.endpoint)) != nil,
-                provider.kind == .gdayWebsite ? signedIn(provider) : hasText(provider.apiKey)
+        for connection in settings.connections {
+            guard (try? ProviderEndpoint.base(connection.endpoint)) != nil,
+                connection.kind == .gdayWebsite ? signedIn(connection.endpoint) : hasText(connection.apiKey)
             else { continue }
-            var triggers = Set(routes.filter { $0.receivers.contains { $0.id == provider.id } }.map(\.trigger))
-            if provider.isEnabled {
+            let users = Set(settings.providers(using: connection.id).map(\.id))
+            var triggers = Set(
+                routes.filter { route in
+                    route.receivers.contains { users.contains($0.id) || $0.id == connection.id }
+                }.map(\.trigger))
+            if connection.isEnabled {
                 triggers.insert(.openProvider)
-                if provider.supports(.transcription), ProviderLanguageService.builtInCatalog(for: provider) == nil {
-                    triggers.insert(.loadLanguages)
+                let websiteLanguages = settings.providers.contains {
+                    users.contains($0.id) && $0.kind == .gdayWebsite && $0.supports(.transcription)
                 }
+                if websiteLanguages { triggers.insert(.loadLanguages) }
             }
-            else if provider.kind == .openAICompatible {
+            else if connection.kind == .openAICompatible {
                 triggers.insert(.editProvider)
             }
             credentialRoutes += triggers.sorted().map {
-                .init(data: [.credentials], trigger: $0, receivers: [provider])
+                .init(data: [.credentials], trigger: $0, receivers: [.init(connection: connection)])
+            }
+        }
+        for provider in settings.providers where provider.usesCustomEndpoint && hasText(provider.apiKey) {
+            guard (try? ProviderEndpoint.base(provider.endpoint)) != nil else { continue }
+            var triggers = Set(routes.filter { $0.receivers.contains { $0.id == provider.id } }.map(\.trigger))
+            if provider.isEnabled { triggers.insert(.openProvider) }
+            credentialRoutes += triggers.sorted().map {
+                .init(data: [.credentials], trigger: $0, receivers: [receiver(provider)])
             }
         }
         return routes + credentialRoutes
@@ -264,7 +322,7 @@ enum DataPrivacy {
         let routes = routes(context)
         return PrivacyDataType.allCases.map { type in
             var order: [UUID] = []
-            var receivers: [UUID: (provider: ServiceProvider, triggers: Set<PrivacyTrigger>)] = [:]
+            var receivers: [UUID: (provider: PrivacyReceiver, triggers: Set<PrivacyTrigger>)] = [:]
             for route in routes where route.data.contains(type) {
                 for receiver in route.receivers {
                     if receivers[receiver.id] == nil {
@@ -287,14 +345,13 @@ enum DataPrivacy {
     private static func note(_ type: PrivacyDataType, _ destinations: [PrivacyDestination], _ context: PrivacyContext)
         -> String?
     {
-        let kinds = Set(
-            destinations.compactMap { destination in
-                context.settings.serviceProviders.first { $0.id == destination.id }?.kind
-            })
+        let ids = Set(destinations.map(\.id))
+        let filedrop = context.settings.connections.contains { ids.contains($0.id) && $0.kind == .filedrop }
+        let runpod = context.settings.providers.contains { ids.contains($0.id) && $0.kind == .runpod }
         switch type {
-        case .audio where kinds.contains(.filedrop):
+        case .audio where filedrop:
             return "Anyone with the Filedrop link can download the audio until the link expires."
-        case .meetingDetails where kinds.contains(.runpod):
+        case .meetingDetails where runpod:
             return "RunPod receives only the meeting language."
         case .settings where !destinations.isEmpty:
             return "Only the Summary Prompt is sent."

@@ -17,6 +17,9 @@ struct AgentEntry: Sendable, Equatable {
 /// (dot-prefixed names) is hidden, and credential files are refused.
 struct AgentLibrary: Sendable {
     let root: URL
+    /// Paths hidden by the library's excluded tags. Every tool resolves paths here, so a hidden
+    /// meeting is absent from list, find, grep, read and search alike.
+    var hidden: AgentHiddenPaths? = nil
     var paths: LibraryPaths { LibraryPaths(root) }
 
     /// Top-level folder names, from the central path type.
@@ -24,10 +27,23 @@ struct AgentLibrary: Sendable {
     static let meetingsFolder = layout.meetings.lastPathComponent
     static let peopleFolder = layout.people.lastPathComponent
     static let tagsFolder = layout.tags.lastPathComponent
+    /// The top-level library content agents may see. Everything else at the top level is app
+    /// state agents don't need and that can quote any meeting, including ones excluded tags hide:
+    /// the task journal, settings, search logs, history, voice examples and models.
+    static let contentNames: Set<String> = [
+        LibraryPaths.agentsGuideName, meetingsFolder, peopleFolder, tagsFolder,
+    ]
 
-    init(root: URL) {
+    init(root: URL, hidden: AgentHiddenPaths? = nil) {
         // Resolve the library folder itself once; links below it are refused.
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
+        self.hidden = hidden
+    }
+
+    /// True when excluded tags hide this library-relative path.
+    func isHidden(_ path: String) -> Bool {
+        guard let hidden else { return false }
+        return hidden.contains(path.split(separator: "/", omittingEmptySubsequences: true).map(String.init))
     }
 
     /// Plain relative components. Accepts `""`, `.`, `/` and the absolute library path for the root.
@@ -42,6 +58,10 @@ struct AgentLibrary: Sendable {
             guard part != ".." else { throw AgentToolError("Paths must stay inside the library.") }
             guard !part.hasPrefix(".") else { throw AgentToolError("App state folders aren't available.") }
             guard !AgentSecrets.isSecretFile(part) else { throw AgentToolError("Credential files aren't available.") }
+        }
+        // Hidden paths read as missing, so the model can't tell they exist.
+        if parts.first.map({ !Self.contentNames.contains($0) }) == true || hidden?.contains(parts) == true {
+            throw AgentToolError("No such file or folder: \(path).")
         }
         return parts
     }
@@ -75,13 +95,16 @@ struct AgentLibrary: Sendable {
         var entries: [AgentEntry] = []
         for url in urls {
             let name = url.lastPathComponent
+            let path = directory.path.isEmpty ? name : directory.path + "/" + name
             guard !name.hasPrefix("."), !AgentSecrets.isSecretFile(name),
+                !directory.path.isEmpty || Self.contentNames.contains(name),
+                hidden?.contains(path.split(separator: "/").map(String.init)) != true,
                 let values = try? url.resourceValues(forKeys: Set(keys)), values.isSymbolicLink != true,
                 values.isDirectory == true || values.isRegularFile == true
             else { continue }
             entries.append(
                 AgentEntry(
-                    path: directory.path.isEmpty ? name : directory.path + "/" + name, url: url,
+                    path: path, url: url,
                     isDirectory: values.isDirectory == true, size: Int64(values.fileSize ?? 0)))
         }
         return entries.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
@@ -107,22 +130,86 @@ struct AgentLibrary: Sendable {
     /// The file's text with secrets redacted, or nil for binary files. `settings.json`
     /// is re-rendered with structural redaction; other files keep their lines.
     func text(_ entry: AgentEntry) throws -> String? {
+        guard let text = try unredactedText(entry) else { return nil }
+        if isStructurallyRedacted(entry), let json = AgentJSON.parse(text) {
+            return AgentSecrets.redact(json).prettyText
+        }
+        return AgentSecrets.redactText(text)
+    }
+
+    /// The file's text before redaction, for callers that redact only what they show, such as
+    /// grep over large transcripts. Every line taken from it must pass `AgentSecrets.redactText`.
+    func unredactedText(_ entry: AgentEntry) throws -> String? {
         guard !entry.isDirectory else { throw AgentToolError("\(entry.path) is a folder. Use list.") }
         guard entry.size <= Self.textLimit else {
             throw AgentToolError("\(entry.path) is too large to read whole. Use a bytes selector.")
         }
         let data = try Data(contentsOf: entry.url, options: .mappedIfSafe)
         guard !data.prefix(8192).contains(0), let text = String(data: data, encoding: .utf8) else { return nil }
-        if entry.url.path == paths.settings.path, let json = AgentJSON.parse(text) {
-            return AgentSecrets.redact(json).prettyText
-        }
-        return AgentSecrets.redactText(text)
+        return text
     }
+
+    /// Files re-rendered by structural redaction, whose lines differ from the file's.
+    func isStructurallyRedacted(_ entry: AgentEntry) -> Bool { entry.url.path == paths.settings.path }
 
     func relativePath(_ url: URL) -> String? {
         let path = url.standardizedFileURL.path
         guard path.hasPrefix(root.path + "/") else { return nil }
         return String(path.dropFirst(root.path.count + 1))
+    }
+}
+
+/// What a library's excluded tags hide from agents: tagged meetings and people, and anything named
+/// by their IDs. Records that can quote any meeting stay outside `AgentLibrary.contentNames`.
+struct AgentHiddenPaths: Sendable, Equatable {
+    var meetingFolders: Set<String> = []
+    var personFiles: Set<String> = []
+    /// Lowercased IDs of hidden meetings and people; a path component that contains one is hidden.
+    var ids: Set<String> = []
+
+    func contains(_ parts: [String]) -> Bool {
+        guard let first = parts.first else { return false }
+        if parts.count > 1 {
+            if first == AgentLibrary.meetingsFolder, meetingFolders.contains(parts[1]) { return true }
+            if first == AgentLibrary.peopleFolder, personFiles.contains(parts[1]) { return true }
+        }
+        guard !ids.isEmpty else { return false }
+        return parts.contains { part in
+            let lower = part.lowercased()
+            return ids.contains { lower.contains($0) }
+        }
+    }
+
+    /// Reads meeting and person records for their tags. Nil when no tags are excluded.
+    static func scan(root: URL, excludedTags: Set<UUID>) -> AgentHiddenPaths? {
+        guard !excludedTags.isEmpty else { return nil }
+        let library = AgentLibrary(root: root)
+        var hidden = AgentHiddenPaths()
+        func tags(_ entry: AgentEntry) -> (id: String?, tags: Set<UUID>) {
+            let json = (try? library.text(entry)).flatMap { $0 }.flatMap(AgentJSON.parse)
+            let tags = Set((json?["tagIDs"]?.arrayValue ?? []).compactMap { $0.stringValue.flatMap(UUID.init) })
+            return (json?["id"]?.stringValue, tags)
+        }
+        if let meetings = try? library.children(library.entry(AgentLibrary.meetingsFolder)) {
+            for meeting in meetings where meeting.isDirectory {
+                guard let metadata = try? library.entry(meeting.path + "/" + MeetingFile.metadata.relativePath) else {
+                    continue
+                }
+                let record = tags(metadata)
+                guard !record.tags.isDisjoint(with: excludedTags) else { continue }
+                hidden.meetingFolders.insert(meeting.name)
+                if let id = record.id { hidden.ids.insert(id.lowercased()) }
+            }
+        }
+        if let people = try? library.children(library.entry(AgentLibrary.peopleFolder)) {
+            for person in people where !person.isDirectory {
+                let record = tags(person)
+                guard !record.tags.isDisjoint(with: excludedTags) else { continue }
+                hidden.personFiles.insert(person.name)
+                if let id = record.id { hidden.ids.insert(id.lowercased()) }
+            }
+        }
+        return hidden
     }
 }
 

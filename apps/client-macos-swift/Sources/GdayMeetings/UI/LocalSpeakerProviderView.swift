@@ -10,7 +10,7 @@ struct LocalSpeakerProviderView: View {
     @Binding var draft: ServiceProvider
     @ViewState private var failure: String?
 
-    private var changed: Bool { store.settings.serviceProviders.first { $0.id == draft.id } != draft }
+    private var changed: Bool { store.settings.providers.first { $0.id == draft.id } != draft }
     private var modelHealthIdentity: [LocalModelID: LocalModelState.HealthIdentity] {
         return localModels.states.filter { $0.key == .community1 }
             .mapValues(\.healthIdentity)
@@ -18,14 +18,10 @@ struct LocalSpeakerProviderView: View {
 
     var body: some View {
         Form {
-            Section {
-                Label(draft.kind.title, systemImage: draft.kind.systemImage)
-                    .font(.title2.weight(.semibold))
-                TextField("Name", text: $draft.name)
-                Toggle("Enabled", isOn: $draft.isEnabled)
-                Text("Audio is processed on this Mac. Model downloads connect to Hugging Face.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+            ProviderPaneHeader(
+                title: draft.kind.title, systemImage: draft.kind.systemImage, name: $draft.name,
+                isEnabled: $draft.isEnabled,
+                description: "Audio is processed on this Mac. Model downloads connect to Hugging Face.")
             Section("Capabilities") {
                 ForEach(ProviderCapability.allCases.filter { draft.kind.capabilities.contains($0) }) { capability in
                     Toggle(
@@ -44,23 +40,6 @@ struct LocalSpeakerProviderView: View {
                 Text("Speaker diarization runs after recording using Community-1.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                DisclosureGroup("Advanced") {
-                    VoiceMatchingPolicyControls(
-                        policy: Binding(
-                            get: { draft.voiceMatchingPolicy },
-                            set: { draft.voiceMatchingPolicy = $0 }))
-                }
-                .disclosureGroupStyle(AppDisclosureStyle())
-            }
-            Section("Readiness") {
-                ForEach(ProviderCapability.allCases.filter { draft.kind.capabilities.contains($0) }) { capability in
-                    let result = health.validationState(providerID: draft.id, capability: capability)
-                    ProviderHealthSummary(
-                        title: capability == .diarization ? "Speaker Diarization" : capability.title,
-                        health: result)
-                }
-            }
             Section("Community-1") {
                 LocalModelDownloadView(modelID: .community1)
                 Text(
@@ -68,13 +47,17 @@ struct LocalSpeakerProviderView: View {
                 )
                 .font(.caption).foregroundStyle(.secondary)
             }
-            Section {
-                if let failure {
-                    AppInlineMessage(text: failure, systemImage: "exclamationmark.circle", tint: .orange)
-                }
-                Button("Save") { save() }.disabled(
-                    !changed || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Section("Speaker Association") {
+                VoiceMatchingPolicyControls(
+                    policy: Binding(
+                        get: { draft.voiceMatchingPolicy },
+                        set: { draft.voiceMatchingPolicy = $0 }))
             }
+            ProviderReadinessSection(provider: draft)
+            ProviderUsedInGeneralSection(providerID: draft.id, capabilities: draft.kind.capabilities)
+            ProviderSaveSection(
+                failure: failure,
+                canSave: changed && !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, save: save)
         }
         .formStyle(.grouped)
         .task(id: modelHealthIdentity) {
@@ -82,13 +65,8 @@ struct LocalSpeakerProviderView: View {
         }
     }
     private func save() {
-        guard let index = store.settings.serviceProviders.firstIndex(where: { $0.id == draft.id }) else { return }
-        let previous = store.settings
-        draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.settings.serviceProviders[index] = draft
-        if !store.saveSettings() {
-            store.settings = previous
-            failure = store.errorMessage ?? "Couldn’t save provider settings."
+        if let error = store.saveProvider(draft) {
+            failure = error
         }
         else {
             drafts.clear(draft.id)

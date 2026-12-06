@@ -122,8 +122,8 @@ struct RecordingAudioRouteTests {
 
     @Test(arguments: [true, false])
     func legacyPreferenceIsIgnoredAndNoLongerSaved(enabled: Bool) throws {
-        let data = Data("{\"microphoneVoiceProcessing\":\(enabled),\"captureMicrophone\":false}".utf8)
-        let settings = try JSONDecoder().decode(AppSettings.self, from: data)
+        let settings = try AppSettings.decoding(
+            "{\"microphoneVoiceProcessing\":\(enabled),\"captureMicrophone\":false}")
         #expect(!settings.captureMicrophone)
         let saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
         #expect(saved["microphoneVoiceProcessing"] == nil)
@@ -139,8 +139,7 @@ struct RecordingAudioRouteTests {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         #expect(decoded == settings)
         // A malformed saved microphone falls back to System Default instead of losing all settings.
-        let damaged = Data("{\"microphoneDevice\":{\"uid\":3},\"captureMicrophone\":false}".utf8)
-        let recovered = try JSONDecoder().decode(AppSettings.self, from: damaged)
+        let recovered = try AppSettings.decoding("{\"microphoneDevice\":{\"uid\":3},\"captureMicrophone\":false}")
         #expect(recovered.microphoneDevice == nil)
         #expect(!recovered.captureMicrophone)
     }

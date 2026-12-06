@@ -79,6 +79,8 @@ protocol SemanticEmbedding: Sendable {
     func passageBatches(_ texts: [String]) async throws -> [SemanticPassageBatch]
     /// Vectors in the batch's position order.
     func embedPassageBatch(_ batch: SemanticPassageBatch) async throws -> SemanticPassageBatchResult
+    /// Vectors for several queries, in order, embedded together where the encoder can batch.
+    func embedQueries(_ queries: [String]) async throws -> [[Double]]
     func unload() async
 }
 
@@ -100,6 +102,19 @@ extension SemanticEmbedding {
             seconds = seconds.flatMap { total in measurement.processingSeconds.map { total + $0 } }
         }
         return .init(vectors: vectors, processingSeconds: seconds)
+    }
+
+    /// Queries and passages share tokenization and the 128- and 512-token shapes, so while
+    /// their formats match, the passage batcher embeds several queries in one prediction and
+    /// returns the vectors one-by-one query embedding would.
+    func embedQueries(_ queries: [String]) async throws -> [[Double]] {
+        let batchable = queries.count > 1 && queries.allSatisfy { modelID.formatQuery($0) == modelID.formatPassage($0) }
+        guard batchable else {
+            var vectors: [[Double]] = []
+            for query in queries { vectors.append(try await embed(query, isQuery: true)) }
+            return vectors
+        }
+        return try await embedPassagesInOrder(queries) { _, _ in }
     }
 
     /// Embeds passages batch by batch and returns vectors in the given order. Cancellation

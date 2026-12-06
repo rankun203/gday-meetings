@@ -31,14 +31,14 @@ struct ServiceProviderTests {
     @Test func liveTranscriptionRequiresSelectedEnabledCapability() throws {
         var settings = AppSettings()
         #expect(settings.liveTranscriptionEnabled)
-        settings.thisMacCapabilities = []
+        settings.thisMac.enabledCapabilities = []
         #expect(!settings.liveTranscriptionEnabled)
-        settings.thisMacCapabilities = ThisMacProvider.capabilities
-        settings.liveTranscriptionProviderID = nil
+        settings.thisMac.enabledCapabilities = ThisMacProvider.capabilities
+        settings.defaultProviders.liveTranscription = nil
         #expect(!settings.liveTranscriptionEnabled)
         let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(restored.liveTranscriptionProviderID == nil)
-        settings.liveTranscriptionProviderID = ThisMacProvider.id
+        #expect(restored.defaultProviders.liveTranscription == nil)
+        settings.defaultProviders.liveTranscription = ThisMacProvider.id
         settings.showLiveTranscript = false
         #expect(!settings.liveTranscriptionEnabled)
     }
@@ -184,7 +184,7 @@ struct ServiceProviderTests {
         }
     }
     @MainActor @Test func disabledSummariesDoNotSendContent() async {
-        let llm = ServiceProvider(kind: .openAICompatible)
+        let llm = ServiceProvider(kind: .summarization)
         await #expect(throws: (any Error).self) {
             try await OpenAISummaryProvider(provider: llm).summarize(
                 transcript: "private transcript", instructions: "Summarize")

@@ -4,12 +4,12 @@ import Testing
 @testable import GdayMeetings
 
 @MainActor struct ProviderModelTests {
-    private func llm(endpoint: String = "https://openrouter.ai/api/v1", key: String = "synthetic") -> ServiceProvider {
-        var provider = ServiceProvider(kind: .openAICompatible)
-        provider.endpoint = endpoint
-        provider.apiKey = key
-        provider.enabledCapabilities = [.summarization]
-        return provider
+    private func llm(endpoint: String = "https://openrouter.ai/api/v1", key: String = "synthetic") -> ServiceConnection
+    {
+        var connection = ServiceConnection(kind: .openAICompatible)
+        connection.endpoint = endpoint
+        connection.apiKey = key
+        return connection
     }
 
     @Test func parsesIDsAndOptionalNamesAndSkipsMalformedEntries() throws {
@@ -30,7 +30,8 @@ import Testing
     }
 
     @Test func requestSendsOnlyTheKeyToTheModelsPath() throws {
-        let request = try ProviderModelList.request(llm())
+        let connection = llm()
+        let request = try ProviderModelList.request(endpoint: connection.endpoint, apiKey: connection.apiKey)
         #expect(request.url?.absoluteString == "https://openrouter.ai/api/v1/models")
         #expect(request.httpMethod == "GET")
         #expect(request.httpBody == nil)
@@ -49,103 +50,82 @@ import Testing
         #expect(ProviderModelList.filter(models, query: "missing").isEmpty)
     }
 
-    @Test func listingPolicyNeverContactsDisabledProvidersOnOpen() {
-        let saved = llm()
-        #expect(ProviderModelListPolicy.plan(draft: saved, saved: saved) == .immediate)
-        var disabled = saved
-        disabled.isEnabled = false
-        #expect(ProviderModelListPolicy.plan(draft: disabled, saved: disabled) == .none)
-        // Editing the endpoint or key of any provider lists models after typing pauses.
-        var edited = disabled
-        edited.apiKey = "typed"
-        #expect(ProviderModelListPolicy.plan(draft: edited, saved: disabled) == .debounced)
-        #expect(ProviderModelListPolicy.plan(draft: saved, saved: nil) == .debounced)
-        // Incomplete or invalid fields, and other kinds, send nothing.
-        #expect(ProviderModelListPolicy.plan(draft: llm(key: " "), saved: nil) == .none)
-        #expect(ProviderModelListPolicy.plan(draft: llm(endpoint: "http://example.com/v1"), saved: nil) == .none)
-        var runpod = ServiceProvider(kind: .runpod)
-        runpod.endpoint = "https://api.runpod.ai/v2/abc"
-        runpod.apiKey = "synthetic"
-        #expect(ProviderModelListPolicy.plan(draft: runpod, saved: runpod) == .none)
+    @Test func listingPolicyNeverContactsDisabledConnectionsOnOpen() {
+        let saved = (endpoint: "https://openrouter.ai/api/v1", apiKey: "synthetic")
+        #expect(ProviderModelListPolicy.plan(draft: saved, saved: saved, enabled: true) == .immediate)
+        #expect(ProviderModelListPolicy.plan(draft: saved, saved: saved, enabled: false) == .none)
+        // Editing the endpoint or key lists models after typing pauses.
+        let edited = (endpoint: saved.endpoint, apiKey: "typed")
+        #expect(ProviderModelListPolicy.plan(draft: edited, saved: saved, enabled: false) == .debounced)
+        #expect(ProviderModelListPolicy.plan(draft: saved, saved: nil, enabled: false) == .debounced)
+        // Incomplete or invalid fields send nothing.
+        #expect(ProviderModelListPolicy.plan(draft: (saved.endpoint, " "), saved: nil, enabled: true) == .none)
+        #expect(
+            ProviderModelListPolicy.plan(draft: ("http://example.com/v1", "synthetic"), saved: nil, enabled: true)
+                == .none)
     }
 
-    @Test func cachePersistsPerProviderAndEndpoint() throws {
+    @Test func modelListsStayInMemoryPerConnectionAndEndpoint() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let provider = llm()
-        let removed = llm()
+        let connection = llm()
         let models = [ProviderModel(id: "openai/gpt-4o", name: nil)]
-        let keys = [provider.id: provider.key, removed.id: "openai-2"]
-        let cache = ProviderMetadataCache<[ProviderModel]>(
-            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
+        let cache = ProviderMetadataCache<[ProviderModel]>(directory: directory)
+        let fingerprint = ProviderModelList.fingerprint(endpoint: connection.endpoint)
         cache.store(
-            .init(providerID: removed.id, fingerprint: "old", value: models, fetchedAt: Date()),
-            keeping: [provider.id, removed.id])
-        let fingerprint = ProviderModelList.fingerprint(provider)
-        cache.store(
-            .init(providerID: provider.id, fingerprint: fingerprint, value: models, fetchedAt: Date()),
-            keeping: [provider.id])
-
-        let reloaded = ProviderMetadataCache<[ProviderModel]>(
-            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
-        #expect(reloaded.entry(providerID: provider.id, fingerprint: fingerprint)?.value == models)
-        #expect(reloaded.entry(providerID: removed.id, fingerprint: "old") == nil)
-        var moved = provider
-        moved.endpoint = "https://other.example/v1"
-        #expect(reloaded.entry(providerID: provider.id, fingerprint: ProviderModelList.fingerprint(moved)) == nil)
-        var rekeyed = provider
-        rekeyed.apiKey = "other"
-        #expect(ProviderModelList.fingerprint(rekeyed) == fingerprint)
-        // The file holds neither the key nor the endpoint.
-        let file = try String(
-            contentsOf: directory.appendingPathComponent("providers/\(provider.key)/models.json"),
-            encoding: .utf8)
-        #expect(!file.contains("synthetic") && !file.contains("openrouter"))
-        #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("models.json").path))
+            .init(providerID: connection.id, fingerprint: fingerprint, value: models, fetchedAt: Date()),
+            keeping: [connection.id])
+        #expect(cache.entry(providerID: connection.id, fingerprint: fingerprint)?.value == models)
+        #expect(
+            cache.entry(
+                providerID: connection.id,
+                fingerprint: ProviderModelList.fingerprint(endpoint: "https://other.example/v1"))
+                == nil)
+        // Connections own no folders, so nothing is written to the library.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
     }
 
-    @Test func disabledProvidersAreNeverChecked() async {
+    @Test func disabledConnectionsAreNeverChecked() async {
         // `.invalid` never resolves; the guard must reject before any request.
-        for kind in ServiceProviderKind.allCases {
-            var provider = ServiceProvider(kind: kind)
-            provider.endpoint = "https://provider.invalid/v1"
-            provider.apiKey = "synthetic"
-            provider.isEnabled = false
+        for kind in ConnectionKind.allCases {
+            var connection = ServiceConnection(kind: kind)
+            connection.endpoint = "https://provider.invalid/v1"
+            connection.apiKey = "synthetic"
+            connection.isEnabled = false
             do {
-                _ = try await ProviderConnectionChecker.check(provider)
-                Issue.record("A disabled provider must not be checked")
+                _ = try await ProviderConnectionChecker.check(connection)
+                Issue.record("A disabled connection must not be checked")
             }
             catch {
-                #expect(error.localizedDescription.contains("Enable this provider"))
+                #expect(error.localizedDescription.contains("Enable this connection"))
             }
         }
     }
 
-    @Test func providerCachesKeepOtherDataAndDoNotLoadRootCache() throws {
+    @Test func languageCachesPersistPerProviderKeyAndIgnoreRootCache() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let id = UUID()
-        let keys = [id: "openai"]
-        let models = ProviderMetadataCache<[ProviderModel]>(
-            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
+        let removed = UUID()
+        let keys = [id: "runpod", removed: "runpod-2"]
         let languages = ProviderMetadataCache<[String]>(
             directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { keys })
+        let entry = ProviderMetadataCache<[String]>.Entry(
+            providerID: id, fingerprint: "languages", value: ["en"], fetchedAt: Date())
+        try JSONEncoder().encode(entry).write(to: directory.appendingPathComponent("languages.json"))
+        #expect(languages.entry(providerID: id, fingerprint: "languages") == nil)
         languages.store(
-            .init(providerID: id, fingerprint: "languages", value: ["en"], fetchedAt: Date()), keeping: [id])
-        let entry = ProviderMetadataCache<[ProviderModel]>.Entry(
-            providerID: id, fingerprint: "models", value: [.init(id: "model", name: nil)], fetchedAt: Date())
-        try JSONEncoder().encode(entry).write(to: directory.appendingPathComponent("provider-models.json"))
-        #expect(models.entry(providerID: id, fingerprint: "models") == nil)
-        models.store(entry, keeping: [id])
-        models.store(entry, keeping: [])
-        let reopenedModels = ProviderMetadataCache<[ProviderModel]>(
-            directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { keys })
-        let reopenedLanguages = ProviderMetadataCache<[String]>(
+            .init(providerID: removed, fingerprint: "old", value: ["fr"], fetchedAt: Date()), keeping: [id, removed])
+        languages.store(entry, keeping: [id])
+        let reopened = ProviderMetadataCache<[String]>(
             directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { keys })
-        #expect(reopenedModels.entry(providerID: id, fingerprint: "models") == nil)
-        #expect(reopenedLanguages.entry(providerID: id, fingerprint: "languages")?.value == ["en"])
+        #expect(reopened.entry(providerID: id, fingerprint: "languages")?.value == ["en"])
+        #expect(reopened.entry(providerID: removed, fingerprint: "old") == nil)
+        #expect(
+            FileManager.default.fileExists(
+                atPath: directory.appendingPathComponent("providers/runpod/languages.json").path))
     }
 }
 
@@ -154,8 +134,8 @@ import Testing
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
     let id = UUID()
-    let cache = ProviderMetadataCache<[ProviderModel]>(
-        directory: directory, file: { .providerModels(providerKey: $0) }, providerKeys: { [id: "openai"] },
+    let cache = ProviderMetadataCache<[String]>(
+        directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { [id: "runpod"] },
         canWrite: { false })
     cache.store(.init(providerID: id, fingerprint: "f", value: [], fetchedAt: Date()), keeping: [id])
     #expect(cache.entry(providerID: id, fingerprint: "f") != nil)

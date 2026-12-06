@@ -44,19 +44,21 @@ extension ServiceProvider {
             }
             return .ready
         }
+        if let issue = settings.connectionIssue(for: self) { return .notReady(issue) }
+        let resolved = settings.resolved(self)
+        guard resolved.isEnabled else { return .notReady("Provider is turned off.") }
         do {
             // Check the requested capability independently of other enabled capabilities.
-            var scoped = self
+            var scoped = resolved
             scoped.enabledCapabilities = [capability]
             _ = try await ProviderConnectionChecker.check(scoped)
             if kind == .runpod {
-                guard let upload = settings.serviceProviders.first(where: { $0.id == uploadProviderID }),
-                    upload.kind == .filedrop, upload.supports(.fileTransfer)
-                else { return .notReady("Choose an audio upload provider.") }
-                let result = await ProviderHealthStore.shared.checkDependency(
-                    providerID: upload.id, capability: .fileTransfer, settings: settings)
+                guard let upload = settings.connection(resolved.uploadProviderID), upload.kind == .filedrop else {
+                    return .notReady("Choose a Filedrop connection for audio uploads in the RunPod connection.")
+                }
+                let result = await ProviderHealthStore.shared.checkConnectionDependency(upload.id, settings: settings)
                 guard result.isReady else {
-                    return .notReady("Audio upload provider: \(result.reason ?? result.title)")
+                    return .notReady("Audio uploads (\(upload.name)): \(result.reason ?? result.title)")
                 }
             }
             return .ready
@@ -77,7 +79,10 @@ extension ThisMacProvider {
         }
     ) async -> ProviderHealth {
         guard ThisMacProvider.capabilities.contains(capability) else { return .notReady("Capability unavailable.") }
-        guard settings.thisMacCapabilities.contains(capability) else { return .notReady("Capability is turned off.") }
+        guard settings.thisMac.isEnabled else { return .notReady("Provider is turned off.") }
+        guard settings.thisMac.enabledCapabilities.contains(capability) else {
+            return .notReady("Capability is turned off.")
+        }
         guard speechAvailable() else { return .notReady("Transcription is unavailable on this Mac.") }
         let locales = await supportedLocales()
         guard let locale = AppleSpeechLanguageMapping.locale(for: settings.effectiveDefaultLanguage, supported: locales)
@@ -116,14 +121,63 @@ extension ThisMacProvider {
         results[key] = health
     }
     struct Configuration: Equatable {
+        let connections: [ServiceConnection]
         let providers: [ServiceProvider]
         let language: String
-        let localCapabilities: Set<ProviderCapability>
         init(_ settings: AppSettings) {
-            providers = settings.serviceProviders
+            // A detected API is a learned fact; recording it must not discard readiness results.
+            connections = settings.connections.map { connection in
+                var connection = connection
+                connection.modelFacts = connection.modelFacts.map { fact in
+                    var fact = fact
+                    fact.api = nil
+                    fact.apiCheckedAt = nil
+                    return fact
+                }
+                .filter { !$0.isEmpty }
+                return connection
+            }
+            providers = settings.providers
             language = settings.effectiveDefaultLanguage
-            localCapabilities = settings.thisMacCapabilities
         }
+    }
+    /// Connection checks, keyed by connection ID, for connection panes and worker dependencies.
+    @Published private(set) var connectionResults: [UUID: ProviderHealth] = [:]
+    private var connectionChecks: [UUID: (Configuration, Task<ProviderHealth, Never>)] = [:]
+    func connectionState(_ id: UUID) -> ProviderHealth { connectionResults[id] ?? .checking }
+
+    @discardableResult func checkConnection(_ id: UUID, settings: AppSettings) async -> ProviderHealth {
+        invalidateChangedConfiguration(settings: settings)
+        let fingerprint = Configuration(settings)
+        if let (configuration, task) = connectionChecks[id], configuration == fingerprint { return await task.value }
+        guard let connection = settings.connection(id) else { return .notReady("Connection is unavailable.") }
+        connectionResults[id] = .checking
+        let task = Task { @MainActor () -> ProviderHealth in
+            guard connection.isEnabled else { return .notReady("Connection is turned off.") }
+            if let missing = connection.missingRequirement { return .notReady(missing) }
+            do {
+                _ = try await ProviderConnectionChecker.check(connection)
+                return .ready
+            }
+            catch is CancellationError { return .unknown("Check cancelled.") }
+            catch let error as URLError { return .unknown(error.localizedDescription) }
+            catch { return .notReady(error.localizedDescription) }
+        }
+        connectionChecks[id] = (fingerprint, task)
+        let result = await task.value
+        guard connectionChecks[id]?.0 == fingerprint else { return result }
+        connectionChecks[id] = nil
+        connectionResults[id] = result
+        return result
+    }
+
+    /// A suspended provider check cannot restore an earlier configuration when it proceeds
+    /// to check its upload connection after settings have changed.
+    func checkConnectionDependency(_ id: UUID, settings: AppSettings) async -> ProviderHealth {
+        guard configuration == Configuration(settings) else {
+            return .unknown("Provider settings changed. Check again.")
+        }
+        return await checkConnection(id, settings: settings)
     }
     typealias Checker = @MainActor (UUID, ProviderCapability, AppSettings) async -> ProviderHealth
     private let checker: Checker?
@@ -137,6 +191,9 @@ extension ThisMacProvider {
         requests.removeAll()
         for task in inFlight.values { task.cancel() }
         for task in providerValidations.values { task.cancel() }
+        for (_, task) in connectionChecks.values { task.cancel() }
+        connectionChecks.removeAll()
+        connectionResults.removeAll()
         providerValidations.removeAll()
         validationRequests.removeAll()
         validationResults.removeAll()
@@ -156,7 +213,7 @@ extension ThisMacProvider {
     ) async -> ProviderHealth {
         let key = Key(providerID: providerID, capability: capability)
         if seeded.contains(key), let result = results[key] { return result }
-        let provider = settings.serviceProviders.first { $0.id == providerID }
+        let provider = settings.providers.first { $0.id == providerID }
         invalidateChangedConfiguration(settings: settings)
         let fingerprint = Configuration(settings)
         if !force, fingerprints[key] == fingerprint, let result = results[key], result != .checking { return result }
@@ -170,6 +227,9 @@ extension ThisMacProvider {
             if providerID == ThisMacProvider.id {
                 return await ThisMacProvider.health(for: capability, settings: settings)
             }
+            if providerID == TextSearchProvider.id {
+                return settings.isTextSearchEnabled ? .ready : .notReady("Text Search is turned off.")
+            }
             if let provider { return await provider.health(for: capability, settings: settings) }
             return ProviderHealth.notReady("Provider is unavailable.")
         }
@@ -181,20 +241,9 @@ extension ThisMacProvider {
         return result
     }
 
-    /// A suspended provider check cannot restore an earlier configuration when
-    /// it proceeds to check an upload dependency after settings have changed.
-    func checkDependency(
-        providerID: UUID, capability: ProviderCapability, settings: AppSettings
-    ) async -> ProviderHealth {
-        guard configuration == Configuration(settings) else {
-            return .unknown("Provider settings changed. Check again.")
-        }
-        return await check(providerID: providerID, capability: capability, settings: settings, force: true)
-    }
-
     func checkEligible(capability: ProviderCapability, settings: AppSettings) async {
-        var ids = settings.serviceProviders.filter { $0.kind.capabilities.contains(capability) }.map(\.id)
-        if ThisMacProvider.capabilities.contains(capability) { ids.insert(ThisMacProvider.id, at: 0) }
+        var ids = settings.providers.filter { $0.kind.capabilities.contains(capability) }.map(\.id)
+        if capability == .search, settings.isTextSearchEnabled { ids.append(TextSearchProvider.id) }
         await withTaskGroup(of: Void.self) { group in
             for id in ids {
                 group.addTask {
@@ -206,10 +255,11 @@ extension ThisMacProvider {
 
     func checkSelected(settings: AppSettings) async {
         let pairs: [(ProviderCapability, UUID?)] = [
-            (.liveTranscription, settings.liveTranscriptionProviderID),
-            (.transcription, settings.transcriptionProviderID),
-            (.diarization, settings.diarizationProviderID),
-            (.summarization, settings.summaryProviderID),
+            (.liveTranscription, settings.defaultProviders.liveTranscription),
+            (.transcription, settings.defaultProviders.transcription),
+            (.diarization, settings.defaultProviders.diarization),
+            (.summarization, settings.defaultProviders.summarization),
+            (.search, settings.defaultProviders.search),
         ]
         await withTaskGroup(of: Void.self) { group in
             for (capability, id) in pairs {
@@ -224,16 +274,13 @@ extension ThisMacProvider {
     func checkProvider(providerID: UUID, settings: AppSettings) async -> [ProviderCapability: ProviderHealth] {
         invalidateChangedConfiguration(settings: settings)
         if let task = providerValidations[providerID] { return await task.value }
-        let capabilities =
-            providerID == ThisMacProvider.id
-            ? ThisMacProvider.capabilities
-            : settings.serviceProviders.first(where: { $0.id == providerID })?.kind.capabilities ?? []
+        let capabilities = settings.providers.first(where: { $0.id == providerID })?.kind.capabilities ?? []
         let request = UUID()
         validationRequests[providerID] = request
         var checking = validationResults
         for capability in capabilities { checking[.init(providerID: providerID, capability: capability)] = .checking }
         validationResults = checking
-        let provider = settings.serviceProviders.first { $0.id == providerID }
+        let provider = settings.providers.first { $0.id == providerID }
         let task = Task { @MainActor in
             var completed: [ProviderCapability: ProviderHealth] = [:]
             for capability in capabilities {
@@ -296,10 +343,10 @@ extension MeetingStore {
             let selected = settings.selectedProvider(for: capability)
             let candidates: [ServiceProvider]
             if let selected {
-                candidates = snapshot.serviceProviders.filter { $0.id == selected && $0.kind.isLocal }
+                candidates = snapshot.providers.filter { $0.id == selected && $0.kind.isLocal }
             }
-            else if !settings.initializedProviderCapabilities.contains(capability) {
-                candidates = snapshot.serviceProviders.filter { $0.kind.isLocal && $0.supports(capability) }
+            else if !settings.initializedCapabilities.contains(capability) {
+                candidates = snapshot.providers.filter { $0.kind.isLocal && $0.supports(capability) }
             }
             else {
                 continue
@@ -321,12 +368,24 @@ extension MeetingStore {
     @MainActor func refreshProviderHealth(providerID: UUID) async {
         let snapshot = settings
         let results = await ProviderHealthStore.shared.checkProvider(providerID: providerID, settings: snapshot)
-        guard settings.serviceProviders == snapshot.serviceProviders,
-            settings.thisMacCapabilities == snapshot.thisMacCapabilities,
+        guard settings.providers == snapshot.providers, settings.connections == snapshot.connections,
             settings.effectiveDefaultLanguage == snapshot.effectiveDefaultLanguage
         else { return }
         let ready = Set(results.filter { $0.value.isReady }.map(\.key))
         if settings.assignInitiallyHealthyProvider(providerID, capabilities: ready) { saveSettings() }
+        await detectModelAPIs(providerID: providerID)
+    }
+}
+
+extension MeetingStore {
+    /// After a connection changes, check the connection and the providers that use it, so a newly
+    /// ready provider can fill a capability that has never had a default.
+    @MainActor func refreshConnection(_ id: UUID) async {
+        await ProviderHealthStore.shared.checkConnection(id, settings: settings)
+        await detectModelAPIs(connectionID: id)
+        for provider in settings.providers(using: id) {
+            await refreshProviderHealth(providerID: provider.id)
+        }
     }
 }
 

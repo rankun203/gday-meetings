@@ -205,7 +205,7 @@ struct TaskQueueView: View {
     private var observedContent: some View {
         lifecycleContent
             .onChange(of: store.managedTaskDisplayRevisions[query, default: 0]) { _, _ in scheduleRevisionRefresh() }
-            .onChange(of: store.settings.serviceProviders) { _, _ in refreshSelectedActions() }
+            .onChange(of: store.settings.providers) { _, _ in refreshSelectedActions() }
             .onChange(of: store.meetingIndexRevision) { _, _ in refreshTaskVisibility() }
             .onChange(of: store.excludedTagIDs) { _, _ in refreshTaskVisibility() }
             .onChange(of: store.recordingID) { _, _ in refreshSelectedActions() }
@@ -729,7 +729,7 @@ struct TaskQueueView: View {
 
     private func voiceTaskResumeReason(_ job: VoicePreparationJob) -> String? {
         PeopleScanPresentation.resumeUnavailableReason(
-            for: job, provider: store.settings.serviceProviders.first { $0.id == store.settings.diarizationProviderID })
+            for: job, provider: store.settings.providers.first { $0.id == store.settings.defaultProviders.diarization })
     }
 
     @ViewBuilder private func voiceTaskActions(_ job: VoicePreparationJob) -> some View {
@@ -872,7 +872,7 @@ struct TaskQueueView: View {
     private func providerSuffix(_ record: ManagedTaskRecord) -> String {
         if let name = record.providerName, !name.isEmpty { return " · " + name }
         guard let id = record.providerID,
-            let provider = store.settings.serviceProviders.first(where: { $0.id == id })
+            let provider = store.settings.providers.first(where: { $0.id == id })
         else { return "" }
         return " · " + provider.name
     }

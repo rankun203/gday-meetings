@@ -20,7 +20,7 @@ struct AutomaticTranscriptionTests {
     }
 
     @Test func olderSettingsKeepAutomaticChoiceWithoutLiveOverride() throws {
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"autoTranscribe":true}"#.utf8))
+        let settings = try AppSettings.decoding(#"{"autoTranscribe":true}"#)
         #expect(settings.autoTranscribe)
         #expect(!settings.autoTranscribeEvenWithLiveTranscript)
         #expect(settings.shouldAutomaticallyTranscribe(hasUsableFinalizedLiveTranscript: false))

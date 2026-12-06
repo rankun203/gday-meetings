@@ -348,8 +348,8 @@ import Testing
 
     @Test func voiceDataHasNoOutboundPrivacyRoute() {
         var settings = AppSettings()
-        settings.serviceProviders = [provider()]
-        settings.transcriptionProviderID = settings.serviceProviders[0].id
+        settings.providers = [ThisMacProvider.record(), provider()]
+        settings.defaultProviders.transcription = settings.providers[1].id
         let row = DataPrivacy.rows(.init(settings: settings)).first { $0.type == .voiceSamples }
         #expect(row?.sendsToProvider == false)
         #expect(row?.type.contents?.contains("Recognition runs on this Mac") == true)

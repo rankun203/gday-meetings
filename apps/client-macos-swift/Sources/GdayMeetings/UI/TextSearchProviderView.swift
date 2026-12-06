@@ -9,20 +9,20 @@ struct TextSearchProviderView: View {
 
     var body: some View {
         Form {
-            Section {
-                Label("Text Search", systemImage: "text.magnifyingglass").font(.title2.weight(.semibold))
-                Toggle("Enabled", isOn: enabledBinding)
-                Text(
+            ProviderPaneHeader(
+                title: "Text Search", systemImage: "text.magnifyingglass", isEnabled: enabledBinding,
+                description:
                     "Finds the words you enter in meeting titles, notes, summaries, and transcripts on this Mac. No model or service account is required."
-                )
-                .font(.callout).foregroundStyle(.secondary)
-                if let failure { AppInlineMessage(text: failure, systemImage: "exclamationmark.circle", tint: .orange) }
+            )
+            if let failure {
+                Section { AppInlineMessage(text: failure, systemImage: "exclamationmark.circle", tint: .orange) }
             }
             Section("Index") {
                 Text("Text search updates as saved meeting content changes. Rebuilding reads the library files again.")
                 Button("Rebuild Text Index") { store.libraryMonitor?.rebuild() }
                     .disabled(status.isBuilding || store.isChangingLibrary || !store.libraryWritable)
             }
+            ProviderUsedInGeneralSection(providerID: TextSearchProvider.id, capabilities: [.search])
         }.formStyle(.grouped)
     }
 

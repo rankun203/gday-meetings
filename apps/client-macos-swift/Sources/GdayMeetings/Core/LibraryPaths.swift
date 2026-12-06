@@ -51,14 +51,12 @@ struct LibraryPaths: Sendable {
 
 /// Library-wide files whose path depends on a value, such as a provider key.
 enum LibraryFile: Hashable, Sendable {
-    case providerModels(providerKey: String)
     case providerLanguages(providerKey: String)
     case searchLog(providerKey: String)
     case taskPerformance
 
     var relativePath: String {
         switch self {
-        case .providerModels(let key): "providers/\(key)/models.json"
         case .providerLanguages(let key): "providers/\(key)/languages.json"
         case .searchLog(let key): "providers/\(key)/search-log.jsonl"
         case .taskPerformance: "history/task-performance.json"
@@ -67,7 +65,6 @@ enum LibraryFile: Hashable, Sendable {
 
     /// The documented layout, with placeholders, in the order AGENTS.md lists it.
     static let layout: [String] = [
-        "providers/<provider-key>/models.json",
         "providers/<provider-key>/languages.json",
         "providers/<provider-key>/search-log.jsonl",
         "history/task-performance.json",

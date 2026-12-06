@@ -34,7 +34,7 @@ struct DataFlowIdentityTests {
         let flow = receipt(targetID: ThisMacProvider.id, targetName: "Saved Local Name")
         #expect(flow.resolvedTargetName(providers: [:]) == "This Mac")
         // A provider named This Mac still has its own identity.
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         let remote = receipt(targetID: provider.id, targetName: "This Mac")
         provider.name = "Renamed Service"
         #expect(remote.resolvedTargetName(providers: [provider.id: provider]) == "Renamed Service")

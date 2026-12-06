@@ -51,8 +51,8 @@ struct PeopleScanPresentationTests {
     @MainActor @Test func activationReusesHealthCacheAndUnsupportedProviderReplacesPreviousReason() async {
         let provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
-        settings.diarizationProviderID = provider.id
+        settings.providers = [ThisMacProvider.record(), provider]
+        settings.defaultProviders.diarization = provider.id
         var calls = 0
         let health = ProviderHealthStore { _, _, _ in
             calls += 1
@@ -81,8 +81,8 @@ struct PeopleScanPresentationTests {
     @MainActor @Test func downloadedModelRecoversOnActivationThenReadyChecksStayCached() async {
         let provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
-        settings.diarizationProviderID = provider.id
+        settings.providers = [ThisMacProvider.record(), provider]
+        settings.defaultProviders.diarization = provider.id
         var modelAvailable = false
         var calls = 0
         let health = ProviderHealthStore { _, _, _ in
@@ -106,10 +106,10 @@ struct PeopleScanPresentationTests {
         var pending: CheckedContinuation<ProviderHealth, Never>?
         let provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         let original = settings
         let health = ProviderHealthStore { _, _, captured in
-            if captured.serviceProviders.first?.isEnabled == false { return .notReady("Provider is turned off.") }
+            if captured.providers.last?.isEnabled == false { return .notReady("Provider is turned off.") }
             return await withCheckedContinuation { pending = $0 }
         }
         let readiness = DiarizationReadiness()
@@ -117,7 +117,7 @@ struct PeopleScanPresentationTests {
         while pending == nil { await Task.yield() }
         var disabled = provider
         disabled.isEnabled = false
-        settings.serviceProviders = [disabled]
+        settings.providers = [ThisMacProvider.record(), disabled]
         await readiness.refresh(provider: disabled, settings: settings, health: health)
         pending?.resume(returning: .ready)
         await old.value
@@ -129,7 +129,7 @@ struct PeopleScanPresentationTests {
         var pending: CheckedContinuation<ProviderHealth, Never>?
         let provider = ServiceProvider(kind: .speakerLabeling)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         let health = ProviderHealthStore { _, _, _ in
             await withCheckedContinuation { pending = $0 }
         }

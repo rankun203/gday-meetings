@@ -6,7 +6,7 @@ import Testing
 struct RecordedSpeakerSettingsTests {
     @Test func freshSettingsEnableOnlyLocalRecordedDiarization() throws {
         let settings = AppSettings()
-        let provider = try #require(settings.serviceProviders.first { $0.id == settings.diarizationProviderID })
+        let provider = try #require(settings.providers.first { $0.id == settings.defaultProviders.diarization })
         #expect(settings.autoDiarizeOnPowerAdapter)
         #expect(!settings.autoDiarizeOnBattery)
         #expect(!settings.recognizeSpeakers)
@@ -17,27 +17,18 @@ struct RecordedSpeakerSettingsTests {
         #expect(ProviderCapability.allCases.allSatisfy { $0.rawValue != "liveDiarization" })
     }
 
-    @Test func newAutomaticDiarizationPreferenceDefaultsOnAndPersistsOff() throws {
-        var settings = try JSONDecoder().decode(
-            AppSettings.self, from: Data("{\"labelRecordedSpeakers\":false}".utf8))
+    @Test func automaticDiarizationDefaultsOnAndPersistsOff() throws {
+        var settings = AppSettings()
         #expect(settings.automaticDiarizationEnabled)
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = false
         let data = try JSONEncoder().encode(settings)
         let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        #expect(object["autoDiarize"] as? Bool == false)
+        #expect(object["autoDiarizeOnPowerAdapter"] as? Bool == false)
         #expect(object["autoDiarizeOnBattery"] as? Bool == false)
-        #expect(object["labelRecordedSpeakers"] == nil)
+        #expect(object["autoDiarize"] == nil)
         let reopened = try JSONDecoder().decode(AppSettings.self, from: data)
         #expect(!reopened.automaticDiarizationEnabled)
-    }
-
-    /// Settings saved with the single switch keep its behavior on battery.
-    @Test(arguments: [true, false]) func singleDiarizationSwitchCarriesOverToBattery(saved: Bool) throws {
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{\"autoDiarize\":\(saved)}".utf8))
-        #expect(settings.autoDiarizeOnPowerAdapter == saved)
-        #expect(settings.autoDiarizeOnBattery == saved)
-        #expect(settings.automaticDiarizationEnabled == saved)
     }
 
     @Test func powerSourceDiarizationSwitchesRoundTripIndependently() throws {
@@ -58,36 +49,15 @@ struct RecordedSpeakerSettingsTests {
         #expect(!fresh.autoDiarizeOnBattery)
     }
 
-    @Test func missingDefaultsSelectLocalInsteadOfConfiguredRemote() throws {
-        var object: [String: Any] = [:]
-        let remote = ServiceProvider(kind: .runpod)
-        object["serviceProviders"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode([remote]))
-        let settings = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: object))
-        let provider = try #require(settings.serviceProviders.first { $0.id == settings.diarizationProviderID })
-        #expect(settings.automaticDiarizationEnabled)
+    @Test func defaultsSelectLocalInsteadOfConfiguredRemote() throws {
+        var settings = AppSettings()
+        let remote = settings.newProvider(kind: .runpod)
+        settings.providers.append(remote)
+        let reopened = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        let provider = try #require(reopened.providers.first { $0.id == reopened.defaultProviders.diarization })
+        #expect(reopened.automaticDiarizationEnabled)
         #expect(provider.kind == .speakerLabeling)
-        #expect(provider.id != remote.id)
-    }
-
-    @Test(arguments: [true, false])
-    func oldSpeakerPreferencesDoNotActivateRemoteUploads(selectedRemote: Bool) throws {
-        let remote = ServiceProvider(kind: .runpod)
-        let providers = try JSONSerialization.jsonObject(with: JSONEncoder().encode([remote]))
-        let object: [String: Any] = [
-            "serviceProviders": providers,
-            "labelRecordedSpeakers": false,
-            "diarizationProviderID": selectedRemote ? remote.id.uuidString as Any : NSNull(),
-            "initializedProviderCapabilities": ["diarization"],
-        ]
-        let settings = try JSONDecoder().decode(AppSettings.self, from: JSONSerialization.data(withJSONObject: object))
-        let selected = try #require(settings.serviceProviders.first { $0.id == settings.diarizationProviderID })
-        #expect(settings.automaticDiarizationEnabled)
-        #expect(selected.kind == .speakerLabeling)
-        #expect(selected.id != remote.id)
-        #expect(!settings.shouldLabelDuringTranscription(providerID: remote.id))
-        let encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
-        #expect(encoded["diarizationProviderID"] == nil)
-        #expect(encoded["speakerDiarizationProviderID"] as? String == selected.id.uuidString)
+        #expect(!reopened.shouldLabelDuringTranscription(providerID: remote.id))
     }
 
     @Test func explicitNoneAndDisabledLabelingSurviveRepeatedOpenAndReadiness() throws {
@@ -100,7 +70,7 @@ struct RecordedSpeakerSettingsTests {
             settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
             let changed = settings.assignInitiallyHealthyProvider(UUID(), capabilities: [.diarization])
             #expect(!changed)
-            #expect(settings.diarizationProviderID == nil)
+            #expect(settings.defaultProviders.diarization == nil)
             #expect(!settings.automaticDiarizationEnabled)
         }
     }
@@ -108,13 +78,13 @@ struct RecordedSpeakerSettingsTests {
     @Test func explicitRecordedAssociationAndProviderRemainIndependent() throws {
         var settings = AppSettings()
         let remote = ServiceProvider(kind: .runpod)
-        settings.serviceProviders = [remote]
+        settings.providers = [ThisMacProvider.record(), remote]
         settings.selectProvider(remote.id, for: .diarization)
         settings.recognizeSpeakers = true
         settings.autoDiarizeOnPowerAdapter = false
         settings.autoDiarizeOnBattery = false
         let reopened = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(reopened.diarizationProviderID == remote.id)
+        #expect(reopened.defaultProviders.diarization == remote.id)
         #expect(reopened.recognizeSpeakers)
         #expect(!reopened.automaticDiarizationEnabled)
         let data = try JSONEncoder().encode(reopened)

@@ -93,6 +93,12 @@ struct AgentCoreTests {
             recorder: recorder)
     }
 
+    /// The message text without the budget line the loop appends to the newest message.
+    static func withoutBudget(_ content: String) -> String {
+        guard let range = content.range(of: "\n\n[Budget: ", options: .backwards) else { return content }
+        return String(content[..<range.lowerBound])
+    }
+
     static func collect(_ run: AgentRun) async -> [AgentEvent] {
         var events: [AgentEvent] = []
         for await event in run.events { events.append(event) }
@@ -117,6 +123,8 @@ struct AgentCoreTests {
             case .started: "started"
             case .turnStarted(let turn): "turn\(turn)"
             case .modelReplied(_, let calls, _): "reply\(calls)"
+            case .modelCalling(_, let tool): "calling:" + tool
+            case .modelWriting(_, let tool, _): "writing:" + tool
             case .toolStarted(let activity): "start:" + activity.summary
             case .toolFinished(let activity, let result): "end:\(activity.name):\(result.summary)"
             case .finished: "finished"
@@ -133,7 +141,7 @@ struct AgentCoreTests {
         let second = model.requests[1].messages
         #expect(second.last?.role == .tool)
         #expect(second.last?.toolCallID == "c0")
-        #expect(second.last?.content == "probe ok")
+        #expect(second.last.map { Self.withoutBudget($0.content) } == "probe ok")
     }
 
     @Test func requestPrefixIsStableAndOrdered() async throws {
@@ -151,15 +159,41 @@ struct AgentCoreTests {
         let task = try #require(system.range(of: "# Task: Test task"))
         #expect(rules.lowerBound < guide.lowerBound && guide.lowerBound < task.lowerBound)
         #expect(requests[0].maxOutputTokens == AgentLimits().maxOutputTokens)
-        #expect(requests[0].messages[1] == AgentMessage(role: .user, content: "Where is the sample?"))
+        #expect(requests[0].messages[1].role == .user)
+        #expect(Self.withoutBudget(requests[0].messages[1].content) == "Where is the sample?")
+        // Earlier messages keep their bytes, budget line included, so the cached prefix holds.
+        #expect(requests[1].messages[1] == requests[0].messages[1])
     }
 
-    @Test func textReplyWithoutToolCallsEndsAsAnswer() async throws {
-        let model = ScriptedAgentModel([ScriptedAgentModel.text("The sample is in the notes.")])
+    @Test func textReplyIsAskedOnceForFinishThenKeptAsTheAnswer() async throws {
+        let model = ScriptedAgentModel([
+            ScriptedAgentModel.text("The sample is in the notes."), ScriptedAgentModel.text("It's in the notes."),
+        ])
         let run = try await Self.runner(model).start(Self.task())
         let outcome = await run.outcome.value
         #expect(outcome.ending == .answered)
-        #expect(outcome.answer == "The sample is in the notes.")
+        #expect(outcome.answer == "It's in the notes.")
+        #expect(model.requests.count == 2)
+        #expect(
+            model.requests[1].messages.last.map { Self.withoutBudget($0.content) } == "Call finish with your answer.")
+
+        // Asked once, the model calls finish.
+        let corrected = ScriptedAgentModel([
+            ScriptedAgentModel.text("The sample is in the notes."),
+            ScriptedAgentModel.calls([("finish", ["answer": "Notes"])]),
+        ])
+        let correctedRun = try await Self.runner(corrected).start(Self.task())
+        let finished = await correctedRun.outcome.value
+        #expect(finished.ending == .finished)
+        #expect(finished.result?["answer"] == "Notes")
+
+        // Without a finish tool, text is the answer at once.
+        let plain = ScriptedAgentModel([ScriptedAgentModel.text("The sample is in the notes.")])
+        let tools = try AgentToolRegistry([AgentProbeTool(state: AgentProbeState())])
+        let plainRun = await AgentRunner(model: plain, tools: tools).start(Self.task())
+        let answered = await plainRun.outcome.value
+        #expect(answered.ending == .answered)
+        #expect(plain.requests.count == 1)
     }
 
     @Test func lastTurnOffersOnlyFinishAndStopsAtTheTurnLimit() async throws {
@@ -334,7 +368,7 @@ struct AgentCoreTests {
         let run = await AgentRunner(model: model, tools: try AgentToolRegistry([finish])).start(Self.task())
         let outcome = await run.outcome.value
         #expect(outcome.result == ["answer": "valid"])
-        #expect(model.requests[1].messages.last?.content == "Error: Unknown answer.")
+        #expect(model.requests[1].messages.last.map { Self.withoutBudget($0.content) } == "Error: Unknown answer.")
     }
 
     @Test func finishSentWithOtherCallsWaitsForTheirResults() async throws {
@@ -389,7 +423,9 @@ struct AgentCoreTests {
         let run = try await Self.runner(model).start(Self.task(mode: .json))
         let outcome = await run.outcome.value
         #expect(outcome.ending == .finished)
-        #expect(model.requests[1].messages.last?.content == "Reply with tool calls as instructed.")
+        #expect(
+            model.requests[1].messages.last.map { Self.withoutBudget($0.content) }
+                == "Reply with tool calls as instructed.")
     }
 
     @Test func nativeModeKeepsAnOrdinaryJSONAnswer() {
@@ -425,6 +461,124 @@ struct AgentCoreTests {
         #expect(recorder.records.map(\.1) == [["AGENTS.md"], ["meetings/a/transcript.jsonl"], []])
         #expect(model.requests[0].bodies.contains("AGENTS.md"))
         #expect(model.requests[1].bodies.contains("Library file excerpts from tool results"))
+    }
+
+    @Test func eachTurnEndsWithTheRemainingBudget() async throws {
+        let model = ScriptedAgentModel([
+            ScriptedAgentModel.calls([("probe", [:])]), ScriptedAgentModel.calls([("finish", ["answer": "x"])]),
+        ])
+        var limits = AgentLimits()
+        limits.maxTurns = 6
+        limits.maxToolCalls = 10
+        limits.maxTotalTokens = 5_000
+        let run = try await Self.runner(model).start(Self.task(limits: limits))
+        _ = await run.outcome.value
+        let first = try #require(model.requests[0].messages.last?.content)
+        #expect(first.hasSuffix("tokens left.]"))
+        #expect(first.contains("[Budget: turn 1 of 6; 10 tool calls, "))
+        #expect(first.contains(" seconds and 5000 tokens left.]"))
+        // The second turn counts the first reply's 110 tokens and its one call.
+        let second = try #require(model.requests[1].messages.last?.content)
+        #expect(second.contains("[Budget: turn 2 of 6; 9 tool calls, "))
+        #expect(second.contains(" seconds and 4890 tokens left.]"))
+        // The budget never enters the system prompt, which stays cacheable.
+        #expect(!model.requests[1].messages[0].content.contains("[Budget:"))
+    }
+
+    @Test func tokenBudgetReservesAFinishTurnAndNeverOverspends() async throws {
+        // Each turn reports 1,000 input tokens, as a growing conversation would.
+        let step: ScriptedAgentModel.Step = { _ in
+            AgentModelReply(
+                content: "", toolCalls: [AgentToolCall(id: "c0", name: "probe", arguments: "{}")],
+                finishReason: "tool_calls", usage: AgentUsage(inputTokens: 1000, outputTokens: 10), dataFlow: nil)
+        }
+        var limits = AgentLimits()
+        limits.maxTurns = 12
+        limits.maxToolCalls = 50
+        limits.maxTotalTokens = 6000
+        limits.maxOutputTokens = 200
+        let model = ScriptedAgentModel([], fallback: step)
+        let run = try await Self.runner(model).start(Self.task(limits: limits))
+        let outcome = await run.outcome.value
+        #expect(outcome.ending == .limit(.tokens))
+        // A turn costs about 1,250 (1,000 input, a little appended text, 200 output). After 4 turns
+        // 1,960 remain: enough for one more turn but not that plus a finish turn, so turn 5 may only finish.
+        #expect(outcome.turns == 5)
+        #expect(model.requests[4].tools.map(\.name) == ["finish"])
+        #expect(outcome.usage.inputTokens + outcome.usage.outputTokens <= limits.maxTotalTokens)
+
+        // Without a finish tool, the run stops before the turn it couldn't follow with an answer.
+        let plain = ScriptedAgentModel([], fallback: step)
+        let tools = try AgentToolRegistry([AgentProbeTool(state: AgentProbeState())])
+        // Holding the run keeps its event stream alive; dropping it cancels the run.
+        let plainRun = await AgentRunner(model: plain, tools: tools).start(Self.task(limits: limits))
+        let ended = await plainRun.outcome.value
+        #expect(ended.ending == .limit(.tokens))
+        #expect(plain.requests.count == 4)
+    }
+
+    @Test func repliesWithoutUsageCountTowardTheBudget() async throws {
+        // A server that reports no usage still can't run past the budget: sizes stand in.
+        let long = String(repeating: "synthetic words ", count: 200)
+        let model = ScriptedAgentModel(
+            [],
+            fallback: { _ in
+                AgentModelReply(
+                    content: long, toolCalls: [AgentToolCall(id: "c0", name: "probe", arguments: "{}")],
+                    finishReason: "tool_calls", usage: nil, dataFlow: nil)
+            })
+        var limits = AgentLimits()
+        limits.maxTurns = 30
+        limits.maxToolCalls = 100
+        limits.maxTotalTokens = 8000
+        limits.maxOutputTokens = 200
+        let run = try await Self.runner(model).start(Self.task(limits: limits))
+        let outcome = await run.outcome.value
+        #expect(outcome.ending == .limit(.tokens))
+        #expect(outcome.turns < 15)
+    }
+
+    @Test func failedAndCancelledRequestsStillRecordTheirData() async throws {
+        final class Recorder: AgentDataRecorder, @unchecked Sendable {
+            let lock = NSLock()
+            var records: [(DataFlow, [String])] = []
+            func record(_ flow: DataFlow, newPaths: [String]) { lock.withLock { records.append((flow, newPaths)) } }
+        }
+        let flow = DataFlow(
+            location: .remote, targetID: UUID(), targetName: "Synthetic AI", startedAt: Date(), bodies: [],
+            purpose: "Test task")
+        // The client reports the receipt, then fails, as a real client does after sending.
+        let failing: ScriptedAgentModel.Step = { request in
+            request.onUnfinishedTransfer?(flow)
+            throw URLError(.networkConnectionLost)
+        }
+        let model = ScriptedAgentModel([ScriptedAgentModel.calls([("probe", [:])]), failing])
+        let recorder = Recorder()
+        let run = try await Self.runner(model, recorder: recorder, paths: ["meetings/a/transcript.jsonl"]).start(
+            Self.task())
+        let outcome = await run.outcome.value
+        guard case .failed = outcome.ending else {
+            Issue.record("Expected a failure, got \(outcome.ending)")
+            return
+        }
+        // The first request had no receipt (a test double); the failed one carried the transcript.
+        #expect(recorder.records.map(\.1) == [["meetings/a/transcript.jsonl"]])
+
+        let stopped = Recorder()
+        let hanging: ScriptedAgentModel.Step = { request in
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch {
+                request.onUnfinishedTransfer?(flow)
+                throw error
+            }
+            throw CancellationError()
+        }
+        let slow = ScriptedAgentModel([hanging])
+        let second = try await Self.runner(slow, recorder: stopped).start(Self.task())
+        try await Task.sleep(for: .milliseconds(50))
+        second.cancel()
+        #expect(await second.outcome.value.ending == .cancelled)
+        #expect(stopped.records.map(\.1) == [["AGENTS.md"]])
     }
 
     @Test func writeToolsNeedAnApprovalHook() {

@@ -99,7 +99,8 @@ extension MeetingStore {
         else { return nil }
         return await enqueueManagedTask(
             kind: .transcription, subject: .init(meeting),
-            providerID: providerID ?? meeting.transcriptionAttempt?.providerID ?? settings.transcriptionProviderID)
+            providerID: providerID ?? meeting.transcriptionAttempt?.providerID
+                ?? settings.defaultProviders.transcription)
     }
 
     @discardableResult func queueSummaryCommand(
@@ -111,7 +112,7 @@ extension MeetingStore {
             return nil
         }
         return await enqueueManagedTask(
-            kind: .summary, subject: .init(meeting), providerID: providerID ?? settings.summaryProviderID,
+            kind: .summary, subject: .init(meeting), providerID: providerID ?? settings.defaultProviders.summarization,
             automatically: automatically, summaryInstructions: instructions,
             sourceRevision: Self.automaticTaskSource(meeting, kind: .summary))
     }
@@ -119,11 +120,11 @@ extension MeetingStore {
     @discardableResult func queueSpeakerLabelingCommand(
         id: UUID, providerID: UUID? = nil, automatically: Bool = false
     ) async -> UUID? {
-        let selectedID = (providerID ?? settings.diarizationProviderID)
+        let selectedID = (providerID ?? settings.defaultProviders.diarization)
         guard libraryWritable, await ensureMeetingLoaded(id: id), recordingID != id,
             !isJobRunning(.transcription, .meeting(id)), !isJobRunning(.importAudio, .meeting(id)),
             let meeting = self.meeting(id: id), meeting.transcriptionAttempt == nil,
-            settings.serviceProviders.contains(where: {
+            settings.providers.contains(where: {
                 $0.id == selectedID && $0.kind == .speakerLabeling && $0.supports(.diarization)
             })
         else {
@@ -330,9 +331,7 @@ extension MeetingStore {
             let instructions = summaryInstructions?.trimmingCharacters(in: .whitespacesAndNewlines)
             task.summaryInstructions = instructions?.isEmpty == false ? instructions : nil
         }
-        task.providerName =
-            providerID == ThisMacProvider.id
-            ? "This Mac" : settings.serviceProviders.first { $0.id == providerID }?.name
+        task.providerName = settings.provider(providerID)?.name
         task.meetingTitle = meeting.title
         task.state = .queued
         task.progress =
@@ -1023,7 +1022,7 @@ extension MeetingStore {
         if task.kind == .diarization {
             return recordingID != task.meetingID && !isJobRunning(.transcription, .meeting(task.meetingID))
                 && !isJobRunning(.importAudio, .meeting(task.meetingID))
-                && settings.serviceProviders.contains {
+                && settings.providers.contains {
                     $0.id == task.providerID && $0.kind == .speakerLabeling && $0.supports(.diarization)
                 }
         }

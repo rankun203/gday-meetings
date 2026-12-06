@@ -128,8 +128,8 @@ private final class WrittenStates: @unchecked Sendable {
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let first = await store.createMeeting(title: "Synthetic first meeting")
         let second = await store.createMeeting(title: "Synthetic second meeting")
         var request = SearchIndexRebuild()
@@ -185,8 +185,8 @@ private final class WrittenStates: @unchecked Sendable {
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let id = await store.createMeeting(title: "Synthetic unindexed meeting")
         try store.libraryIndex?.remove(id: id)
         store.meetings = []
@@ -236,8 +236,8 @@ private final class WrittenStates: @unchecked Sendable {
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         var ids: [UUID] = []
         for index in 0..<10 { ids.append(await store.createMeeting(title: "Synthetic meeting \(index)")) }
         store.meetings = []

@@ -19,7 +19,7 @@ The library uses one readable structure at two levels: library-wide data lives i
 
 Rules:
 
-- **Provider keys.** Each provider has a stable, readable key, such as `this-mac`, `quick-search` or `openai`. The key is assigned once when the provider is created, is unique in the library, and doesn't change when the provider is renamed. A second provider of the same kind gets a suffix: `openai-2`. When a provider is deleted, its key moves to `retiredProviderKeys` in `settings.json`, because its records keep the folder name; new providers never take a retired key. Paths use the key, never the provider's UUID. Adding a provider adds a folder; nothing else changes.
+- **Provider keys.** Each provider has a stable, readable key that names its kind in lowercase words joined by hyphens. A provider kind a library holds once uses the kind key: `this-mac`, `speaker-diarization`, `quick-search`, `smart-search`, `summarization`, `text-search` or `gday-meetings-website`. RunPod Transcription, which a library can hold more than once, adds 6 hex digits of the provider's ID to every instance, such as `runpod-transcription-07b1e4`; when those digits are taken, the suffix grows by 2 digits. The key is assigned once when the provider is created, is unique in the library, and doesn't change when the provider is renamed. Connections own no folders and have no keys. When a provider is deleted, its key moves to `retiredProviderKeys` in `settings.json`, because its records keep the folder name; new providers never take a retired key. Paths use the key, never the provider's UUID. Adding a provider adds a folder; nothing else changes.
 - **Records name themselves.** A provider record is stored as `providers/<provider-key>/<kind>/<record-id>.json`. A reference to it, in `content.json` or a history index, stores both the provider key and the record ID, so readers open the file directly.
 - **No provider, no provider folder.** Data people write themselves, such as an edited summary, belongs to content or history.
 - **One resolver.** Code builds every library and meeting path through one central path type. No other code joins file names.
@@ -41,8 +41,7 @@ com.gdaymeetings.macos/
   tags/<id>.json
   voice-library/
   models/                    # Downloaded local models
-  providers/<provider-key>/
-    models.json
+  providers/<provider-key>/   # Providers own folders; connections own none
     languages.json
     search-log.jsonl
   history/

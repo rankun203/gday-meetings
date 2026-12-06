@@ -2,13 +2,61 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Bind a secret to its destination as well as its provider. A failed disk write
+/// Bind a secret to its destination as well as its owner. A failed disk write
 /// must never pair a new destination's API key with the previously saved URL.
+/// Connections and providers with a custom endpoint own API keys; their IDs never collide.
 enum ProviderCredentialPersistence {
-    static func account(for provider: ServiceProvider) -> String {
-        let destination = provider.kind.rawValue + "\n" + provider.endpoint
+    static func account(id: UUID, kind: String, endpoint: String) -> String {
+        let destination = kind + "\n" + endpoint
         let digest = SHA256.hash(data: Data(destination.utf8)).map { String(format: "%02x", $0) }.joined()
-        return "provider-\(provider.id.uuidString)-\(digest)"
+        return "provider-\(id.uuidString)-\(digest)"
+    }
+    static func account(for connection: ServiceConnection) -> String {
+        account(id: connection.id, kind: connection.kind.rawValue, endpoint: connection.endpoint)
+    }
+    /// Nil when the provider uses its connection's key.
+    static func account(for provider: ServiceProvider) -> String? {
+        provider.usesCustomEndpoint
+            ? account(id: provider.id, kind: provider.kind.rawValue, endpoint: provider.endpoint) : nil
+    }
+
+    /// Every stored API key in settings, by Keychain account.
+    static func keys(in settings: AppSettings) -> [String: String] {
+        var keys: [String: String] = [:]
+        for connection in settings.connections { keys[account(for: connection)] = connection.apiKey }
+        for provider in settings.providers {
+            if let account = account(for: provider) { keys[account] = provider.apiKey }
+        }
+        return keys
+    }
+
+    /// Fills each API key from `keys`, by Keychain account.
+    static func apply(_ keys: [String: String], to settings: inout AppSettings) {
+        for index in settings.connections.indices {
+            settings.connections[index].apiKey = keys[account(for: settings.connections[index])] ?? ""
+        }
+        for index in settings.providers.indices {
+            guard let account = account(for: settings.providers[index]) else {
+                settings.providers[index].apiKey = ""
+                continue
+            }
+            settings.providers[index].apiKey = keys[account] ?? ""
+        }
+    }
+
+    /// Moves Keychain items the settings migration renamed. Each move is idempotent: an item already
+    /// moved is skipped, so an interrupted launch finishes the remaining moves on the next one.
+    /// A destination that already holds a key wins: it is either this move's earlier copy or a key
+    /// saved in Settings since, so the source is only removed.
+    static func move(
+        _ moves: [CredentialMove], read: (String) throws -> String?, write: (String, String) throws -> Void,
+        remove: (String) throws -> Void
+    ) throws {
+        for move in moves {
+            guard let value = try read(move.from) else { continue }
+            if try read(move.to) == nil { try write(move.to, value) }
+            try remove(move.from)
+        }
     }
 
     static func writeSettings(_ data: Data, to destination: URL) throws {

@@ -91,8 +91,8 @@ private final class SpeakerBindingGate: @unchecked Sendable {
         let meeting = Meeting(title: "Synthetic speaker task")
         try await store.insertImportedMeeting(meeting)
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         await store.diarizeLocally(id: meeting.id)
         let task = try #require(store.managedTasks.first)
         #expect(task.kind == .diarization && task.state == .failed)
@@ -110,8 +110,8 @@ private final class SpeakerBindingGate: @unchecked Sendable {
         let meeting = Meeting(title: "Synthetic queued labels")
         try await store.insertImportedMeeting(meeting)
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.isSchedulingManagedTasks = true
         let taskID = try #require(await store.queueSpeakerLabeling(id: meeting.id))
         #expect(store.managedTasks.first?.state == .queued)

@@ -10,8 +10,8 @@ import Testing
         let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
         store.settings.recognizeSpeakers = false
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.isSchedulingManagedTasks = true
         var meeting = Meeting(title: "Synthetic scheduling")
         meeting.audioFiles = ["microphone.wav"]
@@ -32,7 +32,7 @@ import Testing
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let task = try #require(store.managedTasks.first { $0.kind == .diarization })
         #expect(task.isAutomatic)
-        #expect(task.providerID == store.settings.diarizationProviderID)
+        #expect(task.providerID == store.settings.defaultProviders.diarization)
         await store.cancelLocalDiarization(id: meeting.id)
     }
 
@@ -40,7 +40,7 @@ import Testing
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
-        store.settings.serviceProviders = []
+        store.settings.providers = [ThisMacProvider.record()]
         store.settings.autoDiarizeOnPowerAdapter = true
         let id = await store.createMeeting(title: "Remote transcript only")
         await store.scheduleAutomaticSpeakerLabeling(id: id)
@@ -70,8 +70,8 @@ import Testing
         let store = MeetingStore(voiceLibraryLoading: .immediate, dataDirectory: root)
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.settings.autoDiarizeOnPowerAdapter = true
         store.settings.recognizeSpeakers = false
         let id = await store.createMeeting(title: "Stop and label saved audio")
@@ -140,8 +140,8 @@ import Testing
         defer { try? FileManager.default.removeItem(at: root) }
         let (store, meeting, _) = try await fixture(root: root)
         let provider = ServiceProvider(kind: .speakerLabeling)
-        store.settings.serviceProviders = [provider]
-        store.settings.diarizationProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.diarization = provider.id
         store.settings.autoDiarizeOnPowerAdapter = true
         await store.scheduleAutomaticSpeakerLabeling(id: meeting.id)
         let task = try #require(store.managedTasks.first { $0.kind == .diarization })

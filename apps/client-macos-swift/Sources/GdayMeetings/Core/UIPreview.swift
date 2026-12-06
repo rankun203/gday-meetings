@@ -227,18 +227,22 @@ enum UIPreview {
             }
             if UIPreviewPerformanceFixtures.flag("--synthetic-local-speakers", infoKey: "GdaySyntheticLocalSpeakers") {
                 let provider = store.settings.newProvider(kind: .speakerLabeling)
-                store.settings.serviceProviders.append(provider)
-                store.settings.diarizationProviderID = provider.id
+                store.settings.providers.append(provider)
+                store.settings.defaultProviders.diarization = provider.id
             }
             if ProcessInfo.processInfo.arguments.contains("--synthetic-multiple-transcription-providers") {
                 store.settings = syntheticProviderSettings(store.settings)
+                var connection = ServiceConnection(kind: .runpod)
+                connection.name = "Second Preview Connection"
+                connection.endpoint = "https://second.example.invalid/v2/preview"
+                connection.apiKey = "synthetic-preview-key"
+                connection.uploadConnectionID = store.settings.connections.first { $0.kind == .filedrop }?.id
+                store.settings.connections.append(connection)
                 var second = store.settings.newProvider(kind: .runpod)
                 second.name = "Second Preview Provider"
-                second.endpoint = "https://second.example.invalid/v2/preview"
-                second.apiKey = "synthetic-preview-key"
+                second.connectionID = connection.id
                 second.enabledCapabilities = [.transcription]
-                second.uploadProviderID = store.settings.serviceProviders.first { $0.kind == .filedrop }?.id
-                store.settings.serviceProviders.append(second)
+                store.settings.providers.append(second)
             }
             if UIPreviewPerformanceFixtures.flag("--synthetic-long-transcript", infoKey: "GdaySyntheticLongTranscript"),
                 var meeting = store.meetings.first(where: { $0.title == "Synthetic conversation" })
@@ -298,9 +302,13 @@ enum UIPreview {
                 let contents: String
                 do { contents = try String(contentsOfFile: arguments[flag + 1], encoding: .utf8) }
                 catch { throw ServiceError("Couldn’t read the provider test configuration file.") }
-                let providers = try testProviders(configuration: contents)
-                store.settings.serviceProviders = providers
-                store.settings.transcriptionProviderID = providers.first { $0.kind == .runpod }?.id
+                let test = try testProviders(configuration: contents)
+                store.settings.connections = test.connections
+                store.settings.providers.removeAll { $0.kind == .runpod }
+                var runpod = test.runpod
+                runpod.key = store.settings.newProvider(kind: .runpod).key
+                store.settings.providers.append(runpod)
+                store.settings.defaultProviders.transcription = runpod.id
             }
             if let meeting = store.meetings.first(where: { $0.title == "Synthetic conversation" }) {
                 try await configureSummaryHistoryScenario(store: store, meetingID: meeting.id)
@@ -538,7 +546,10 @@ enum UIPreview {
 
     /// Parses only the explicitly supplied test file. Values are never logged or
     /// passed through a shell, and provider API keys stay in memory in Preview.
-    static func testProviders(configuration: String) throws -> [ServiceProvider] {
+    /// Returns the connections and the RunPod provider that uses them.
+    static func testProviders(configuration: String) throws -> (
+        connections: [ServiceConnection], runpod: ServiceProvider
+    ) {
         var values: [String: String] = [:]
         for line in configuration.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -558,16 +569,16 @@ enum UIPreview {
             }
             return value
         }
-        var filedrop = ServiceProvider(kind: .filedrop)
+        var filedrop = ServiceConnection(kind: .filedrop)
         filedrop.endpoint = try required("FILE_DROP_URL")
         filedrop.apiKey = try required("FILE_DROP_API_KEY")
-        filedrop.enabledCapabilities = [.fileTransfer]
+        var connection = ServiceConnection(kind: .runpod)
+        connection.endpoint = try required("RUNPOD_ENDPOINT_URL")
+        connection.apiKey = try required("RUNPOD_API_KEY")
+        connection.uploadConnectionID = filedrop.id
         var runpod = ServiceProvider(kind: .runpod)
-        runpod.endpoint = try required("RUNPOD_ENDPOINT_URL")
-        runpod.apiKey = try required("RUNPOD_API_KEY")
-        runpod.enabledCapabilities = [.transcription, .diarization]
-        runpod.uploadProviderID = filedrop.id
-        return [runpod, filedrop]
+        runpod.connectionID = connection.id
+        return ([connection, filedrop], runpod)
     }
 
     /// Fills Settings → Data Privacy and provider panels without real services.
@@ -575,23 +586,24 @@ enum UIPreview {
     /// opening a provider panel fails locally and no content can be uploaded.
     static func syntheticProviderSettings(_ base: AppSettings) -> AppSettings {
         var settings = base
-        var filedrop = ServiceProvider(kind: .filedrop)
+        var filedrop = ServiceConnection(kind: .filedrop)
         filedrop.endpoint = "https://files.example.invalid"
         filedrop.apiKey = "synthetic-preview-key"
-        filedrop.enabledCapabilities = [.fileTransfer]
-        var runpod = ServiceProvider(kind: .runpod)
-        runpod.endpoint = "https://api.runpod.example.invalid/v2/preview"
-        runpod.apiKey = "synthetic-preview-key"
-        runpod.enabledCapabilities = [.transcription, .diarization]
-        runpod.uploadProviderID = filedrop.id
-        var llm = ServiceProvider(kind: .openAICompatible)
+        var runpodConnection = ServiceConnection(kind: .runpod)
+        runpodConnection.endpoint = "https://api.runpod.example.invalid/v2/preview"
+        runpodConnection.apiKey = "synthetic-preview-key"
+        runpodConnection.uploadConnectionID = filedrop.id
+        var llm = ServiceConnection(kind: .openAICompatible)
         llm.name = "Preview LLM"
         llm.endpoint = "https://llm.example.invalid/v1"
         llm.model = "preview-model"
-        llm.enabledCapabilities = [.summarization]
-        settings.serviceProviders = [runpod, filedrop, llm]
-        settings.transcriptionProviderID = runpod.id
-        settings.summaryProviderID = llm.id
+        llm.apiKey = "synthetic-preview-key"
+        settings.connections = [llm, runpodConnection, filedrop]
+        var runpod = settings.newProvider(kind: .runpod)
+        runpod.connectionID = runpodConnection.id
+        settings.providers.append(runpod)
+        settings.defaultProviders.transcription = runpod.id
+        settings.defaultProviders.summarization = settings.providers.first { $0.kind == .summarization }?.id
         settings.autoTranscribe = true
         return settings
     }

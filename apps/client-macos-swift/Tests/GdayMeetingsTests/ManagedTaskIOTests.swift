@@ -17,12 +17,12 @@ private final class TaskStorageLatch: @unchecked Sendable {
 
 @MainActor struct ManagedTaskIOTests {
     private func prepareSummaryInput(_ store: MeetingStore, id: UUID) async throws {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = "http://127.0.0.1:1/v1"
         provider.model = "fixture-model"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         var meeting = try #require(store.meeting(id: id))
         meeting.notes = "Review the synthetic draft."
         #expect(await store.updateMeeting(meeting))
@@ -68,12 +68,12 @@ private final class TaskStorageLatch: @unchecked Sendable {
         try await server.start()
         defer { server.stop() }
         let store = MeetingStore(dataDirectory: root)
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = server.origin + "/v1"
         provider.model = "fixture"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         let id = await store.createMeeting(title: "Cancel before submission")
         var meeting = try #require(store.meeting(id: id))
         meeting.transcript = [.init(text: "Synthetic transcript")]

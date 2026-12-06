@@ -386,7 +386,6 @@ extension MeetingStore {
     func searchConfigurationChanged() {
         guard libraryWritable, !isPreparingToQuit, !isChangingLibrary else { return }
         quickSearch.observeModels { [weak self] in self?.searchConfigurationChanged() }
-        settings.selectSoleSearchProvider()
         guard let provider = selectedSearchProvider else {
             quickSearch.configurationChanged(nil)
             quickSearch.observedSearchConfiguration = nil
@@ -648,15 +647,13 @@ extension MeetingStore {
 }
 
 extension AppSettings {
+    /// The Quick Search provider: it owns the semantic index and serves Quick Search and Smart Search's
+    /// meaning search, whichever search default General names.
+    /// The Quick Search provider that indexes the library: the Search default when it is Quick Search,
+    /// otherwise the first enabled one. Smart Search reads the same index, so it never depends on the default.
     var selectedSearchProvider: ServiceProvider? {
-        serviceProviders.first {
-            $0.id == searchProviderID && $0.kind == .quickSearch && $0.supports(.search)
-        }
-    }
-
-    mutating func selectSoleSearchProvider() {
-        let eligible = serviceProviders.filter { $0.supports(.search) }
-        if eligible.count == 1 { searchProviderID = eligible[0].id }
+        let usable = providers.filter { $0.kind == .quickSearch && $0.supports(.search) }
+        return usable.first { $0.id == defaultProviders.search } ?? usable.first
     }
 }
 
@@ -803,6 +800,36 @@ struct QueryEmbeddingCache: SemanticEmbedding {
             }
         }
         func open() { closed = false }
+        func stored(_ text: String) -> [Double]? { vectors[text] }
+        func store(_ text: String, _ vector: [Double]) {
+            guard !closed, vectors[text] == nil else { return }
+            vectors[text] = vector
+            order.append(text)
+            if order.count > QueryEmbeddingCache.storedVectors { vectors.removeValue(forKey: order.removeFirst()) }
+        }
+        /// Runs a batch embedding tracked like a draining flight, so `close()` waits for it.
+        func batch(_ make: @escaping @Sendable () async throws -> [[Double]]) async throws -> [[Double]] {
+            guard !closed else { throw CancellationError() }
+            let id = UUID()
+            let task = Task { try await make() }
+            draining.append(
+                (
+                    id,
+                    Task {
+                        _ = try await task.value
+                        return []
+                    }
+                ))
+            defer {
+                draining.removeAll { $0.id == id }
+                wakeWaiters()
+            }
+            return try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+        }
         /// Embeddings still running, including cancelled ones that have not finished.
         var outstanding: Int { flights.count + draining.count }
     }
@@ -823,6 +850,25 @@ struct QueryEmbeddingCache: SemanticEmbedding {
         try await base.embedMeasured(text, isQuery: isQuery)
     }
     func passageParts(_ text: String) async throws -> [String] { try await base.passageParts(text) }
+    /// Reuses stored vectors and embeds the rest in one batch, storing them for later searches.
+    func embedQueries(_ queries: [String]) async throws -> [[Double]] {
+        var found: [String: [Double]] = [:]
+        for query in Set(queries) { if let vector = await vectors.stored(query) { found[query] = vector } }
+        let missing = Array(Set(queries.filter { found[$0] == nil })).sorted()
+        if !missing.isEmpty {
+            let base = base
+            let embedded = try await vectors.batch { try await base.embedQueries(missing) }
+            guard embedded.count == missing.count else { throw SearchProviderError.invalidResponse }
+            for (query, vector) in zip(missing, embedded) {
+                found[query] = vector
+                await vectors.store(query, vector)
+            }
+        }
+        return try queries.map {
+            guard let vector = found[$0] else { throw SearchProviderError.invalidResponse }
+            return vector
+        }
+    }
     func unload() async {
         await vectors.close()
         await base.unload()

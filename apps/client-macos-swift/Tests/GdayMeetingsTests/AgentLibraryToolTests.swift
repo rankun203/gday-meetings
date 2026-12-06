@@ -86,7 +86,8 @@ struct AgentLibraryToolTests {
         let root = try await fixture.run("list", [:])
         #expect(root.text.contains("AGENTS.md  markdown"))
         #expect(root.text.contains("meetings/"))
-        #expect(root.text.contains("settings.json  json"))
+        // App files outside library content, such as settings and the task journal, are hidden.
+        #expect(!root.text.contains("settings.json"))
         #expect(!root.text.contains(".index"))
         #expect(!root.text.contains("credentials"))
         let meetings = try await fixture.run("list", ["path": "meetings", "depth": 2])
@@ -144,13 +145,19 @@ struct AgentLibraryToolTests {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
         let settings = try await fixture.run("read", ["path": "settings.json"])
-        #expect(!settings.text.contains("sk-abcdefghijklmnopqrstuvwx"))
+        #expect(settings.isError)
         #expect(!settings.text.contains("plain-secret"))
-        #expect(settings.text.contains("[redacted]"))
+        let config = fixture.meeting + "/config.json"
+        try fixture.write(
+            config, #"{"providers":[{"key":"openai","apiKey":"sk-abcdefghijklmnopqrstuvwx"}],"token":"plain-secret"}"#)
+        let read = try await fixture.run("read", ["path": .string(config)])
+        #expect(!read.text.contains("sk-abcdefghijklmnopqrstuvwx"))
+        #expect(!read.text.contains("plain-secret"))
+        #expect(read.text.contains("[redacted]"))
         // A provider key is an identifier, not a secret.
-        #expect(settings.text.contains("\"openai\""))
+        #expect(read.text.contains("\"openai\""))
         let path = try await fixture.run(
-            "read", ["path": "settings.json", "selector": ["json": "providers[0].apiKey"]])
+            "read", ["path": .string(config), "selector": ["json": "providers[0].apiKey"]])
         #expect(path.text.contains("[redacted]"))
         let grep = try await fixture.run("grep", ["pattern": "sk-abc"])
         #expect(grep.count == 0)
@@ -225,20 +232,190 @@ struct AgentLibraryToolTests {
         #expect(lines.text.contains("Welcome"))
     }
 
-    @Test func longTranscriptReadsPointToTheNextTimeRange() throws {
+    /// A transcript whose rows vary in length, so piece edges fall at different places.
+    static func longTranscript(_ fixture: AgentLibraryFixture, rows: Int = 400) throws -> String {
+        let lines = (0..<rows).map {
+            #"{"start":\#($0 * 10),"end":\#($0 * 10 + 10),"text":"Row \#($0) \#(String(repeating: "x", count: 20 + ($0 * 37) % 160)) end","speaker":"S"}"#
+        }
+        let path = fixture.meeting + "/transcript.jsonl"
+        try fixture.write(path, lines.joined(separator: "\n"))
+        return path
+    }
+
+    /// Row numbers in a transcript piece, checking every row is whole.
+    static func rowNumbers(_ text: String) -> [Int] {
+        text.split(separator: "\n").dropFirst().map { line in
+            #expect(line.hasSuffix(" end"))
+            let number = line.split(separator: " ").first { Int($0) != nil }
+            return Int(number ?? "-1") ?? -1
+        }
+    }
+
+    /// The selector after `Earlier:` or `Later:` in a read header.
+    static func continuation(_ text: String, _ direction: String) -> AgentJSON? {
+        let header = String(text.prefix { $0 != "\n" })
+        guard let range = header.range(of: direction + ": ") else { return nil }
+        let rest = header[range.upperBound...]
+        guard let end = rest.range(of: "}}") else { return nil }
+        return AgentJSON.parse(String(rest[..<end.upperBound]))
+    }
+
+    @Test func transcriptReadsArePiecesOfWholeRowsThatSeekWithoutGaps() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
-        let rows = (0..<400).map {
-            #"{"start":\#($0 * 10),"end":\#($0 * 10 + 10),"text":"Row \#($0) \#(String(repeating: "x", count: 80))","speaker":"S"}"#
+        let path = try Self.longTranscript(fixture)
+        let first = try await fixture.run("read", ["path": .string(path)])
+        let body = first.text.drop { $0 != "\n" }
+        #expect(body.count <= AgentPiece.defaultSize)
+        #expect(first.text.hasPrefix("\(path) rows 1-"))
+        #expect(first.text.contains(" of 400, 00:00-"))
+        #expect(first.text.contains("of 1:06:40; 0 rows before"))
+        #expect(!first.text.contains("Earlier:"))
+
+        // Following Later reaches the end with every row exactly once.
+        var seen = Self.rowNumbers(first.text)
+        var next = Self.continuation(first.text, "Later")
+        var reads = 1
+        while let selector = next, reads < 200 {
+            let piece = try await fixture.run("read", ["path": .string(path), "selector": selector])
+            seen += Self.rowNumbers(piece.text)
+            next = Self.continuation(piece.text, "Later")
+            reads += 1
         }
-        try fixture.write(fixture.meeting + "/transcript.jsonl", rows.joined(separator: "\n"))
-        let entry = try fixture.library.entry(fixture.meeting + "/transcript.jsonl")
-        let output = try AgentTranscriptReader().read(
-            entry, selector: nil,
-            context: AgentReadContext(library: fixture.library, formats: .standard, limit: 5_000))
-        let shown = try #require(output.count)
-        #expect(shown < 400)
-        #expect(output.text.contains("More: {\"time\":{\"start\":\(shown * 10),"))
+        #expect(seen == Array(0..<400))
+        #expect(reads > 5)
+
+        // Earlier from the middle walks back to the start the same way.
+        let middle = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["time": 2000, "before": 800, "after": 800]]])
+        var back = Self.rowNumbers(middle.text)
+        #expect(back.contains(200))
+        var previous = Self.continuation(middle.text, "Earlier")
+        while let selector = previous {
+            let piece = try await fixture.run("read", ["path": .string(path), "selector": selector])
+            back = Self.rowNumbers(piece.text) + back
+            previous = Self.continuation(piece.text, "Earlier")
+        }
+        #expect(back.first == 0)
+        #expect(back == Array(0..<(back.last! + 1)))
+    }
+
+    @Test func oversizedTranscriptRowsAreReadInParts() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let words = (0..<70_000).map { "w\($0 % 10)" }.joined(separator: " ")
+        // A phrase that crosses the first part boundary, at character 3,000.
+        let huge = (String(words.prefix(2_993)) + "Boundary phrase" + words.dropFirst(2_993)).prefix(200_000)
+        let rows = [
+            #"{"start":0,"end":5,"text":"Opening row end","speaker":"S"}"#,
+            #"{"start":5,"end":900,"text":"\#(huge)","speaker":"S"}"#,
+            #"{"start":900,"end":905,"text":"Closing row end","speaker":"S"}"#,
+        ]
+        let path = fixture.meeting + "/transcript.jsonl"
+        try fixture.write(path, rows.joined(separator: "\n"))
+        var text = ""
+        var reads = 0
+        var selector: AgentJSON? = ["around": ["line": 1, "after": 1_000_000]]
+        var closing = false
+        while let current = selector, reads < 100 {
+            let piece = try await fixture.run("read", ["path": .string(path), "selector": current])
+            #expect(piece.text.count <= AgentPiece.maximumSize + 400)
+            for line in piece.text.split(separator: "\n").dropFirst() {
+                if let range = line.range(of: ") "), line.contains("(characters ") {
+                    text += line[range.upperBound...]
+                }
+                if line.hasSuffix("Closing row end") { closing = true }
+            }
+            selector = Self.continuation(piece.text, "Later")
+            reads += 1
+        }
+        #expect(text == String(huge))
+        #expect(closing)
+        // A phrase across a part boundary is found in the whole row; the piece starts at its first part.
+        let boundary = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["text": "boundary PHRASE", "after": 100]]])
+        #expect(!boundary.isError)
+        #expect(boundary.text.contains("(characters 0-3000 of 200000)"))
+        #expect(boundary.text.contains("Boundar\n"))
+        // Earlier from a part continues backward inside the row.
+        let middle = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["line": 2, "offset": 99_000, "before": 3_000]]])
+        #expect(middle.text.contains("(characters 96000-99000 of 200000)"))
+        #expect(middle.text.count <= AgentPiece.maximumSize + 400)
+    }
+
+    @Test func readSizesAreBoundedAndAnchorsResolve() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let path = try Self.longTranscript(fixture)
+        let large = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["line": 1, "after": 1_000_000]]])
+        #expect(large.text.count <= AgentPiece.maximumSize + 400)
+        let ranged = try await fixture.run("read", ["path": .string(path), "selector": ["lines": [1, 400]]])
+        #expect(ranged.text.count <= AgentPiece.maximumSize + 400)
+        #expect(Self.continuation(ranged.text, "Later") != nil)
+        let found = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["text": "Row 123 ", "after": 300]]])
+        #expect(Self.rowNumbers(found.text).first == 123)
+        let invalid = try await fixture.run(
+            "read", ["path": .string(path), "selector": ["around": ["line": 5, "time": 9]]])
+        #expect(invalid.isError)
+
+        // A label from this run resolves to its file and position; the path may be left out.
+        let evidence = AgentEvidence()
+        try await AgentRunContext.$evidence.withValue(evidence) {
+            _ = try await fixture.run(
+                "read", ["path": .string(path), "selector": ["time": ["start": 3000, "end": 3010]]])
+            let label = try #require(evidence.all.first?.label)
+            let around = try await fixture.run("read", ["selector": ["around": ["label": .string(label)]]])
+            #expect(around.text.contains("Row 300 "))
+            #expect(Self.continuation(around.text, "Earlier") != nil)
+        }
+    }
+
+    @Test func markdownPiecesEndAtParagraphsAndSeekByLine() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let paragraphs = (0..<60).map { index in
+            "## Section \(index)\n\n"
+                + (0..<4).map { "Sentence \(index).\($0) " + String(repeating: "word ", count: 12) }
+                .joined(separator: "\n")
+        }
+        let text = paragraphs.joined(separator: "\n\n")
+        let path = fixture.meeting + "/summary.md"
+        try fixture.write(path, text)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let first = try await fixture.run("read", ["path": .string(path)])
+        #expect(first.text.count <= AgentPiece.defaultSize + 300)
+        #expect(first.text.contains(" of \(lines.count); 0 before, "))
+        // The piece ends where a paragraph ends.
+        let shown = first.text.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().dropLast()
+        #expect(lines[shown.count - 1].isEmpty || lines[shown.count].hasPrefix("#"))
+
+        var collected = Array(shown)
+        var next = Self.continuation(first.text, "Later")
+        while let selector = next {
+            let piece = try await fixture.run("read", ["path": .string(path), "selector": selector])
+            collected += piece.text.split(separator: "\n", omittingEmptySubsequences: false).dropFirst().dropLast()
+            next = Self.continuation(piece.text, "Later")
+        }
+        #expect(collected == lines)
+    }
+
+    @Test func largeMeetingReadBeforeAndAfter() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let path = try Self.longTranscript(fixture, rows: 2_000)
+        let entry = try fixture.library.entry(path)
+        // The earlier default: the whole transcript up to 60,000 characters.
+        let before = try AgentTranscriptReader().read(
+            entry, selector: .lines(1, Int.max),
+            context: AgentReadContext(library: fixture.library, formats: .standard, limit: 60_000))
+        let after = try await fixture.run("read", ["path": .string(path)])
+        print(
+            "read of a 2,000-row synthetic transcript: before \(before.text.count) characters, after \(after.text.count)"
+        )
+        #expect(after.text.count * 10 < before.text.count)
     }
 
     @Test func audioTimeRangesReturnTranscriptAndAnAudioReference() async throws {

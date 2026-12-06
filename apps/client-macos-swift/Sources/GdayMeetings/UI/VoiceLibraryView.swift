@@ -217,8 +217,8 @@ private struct PeopleScanHost: View, Equatable {
     {
         let meetings = try await store.voicePreparationMeetings()
         guard !Task.isCancelled, store.voiceLibrary === library, store.dataDirectory == directory,
-            store.settings.diarizationProviderID == provider.id,
-            store.settings.serviceProviders.first(where: { $0.id == provider.id }) == provider,
+            store.settings.defaultProviders.diarization == provider.id,
+            store.settings.providers.first(where: { $0.id == provider.id }) == provider,
             !library.jobs.contains(where: { $0.state == .running || $0.state == .queued }),
             store.libraryWritable, store.recordingID == nil, !store.isStartingRecording,
             !store.isFinalizingRecording

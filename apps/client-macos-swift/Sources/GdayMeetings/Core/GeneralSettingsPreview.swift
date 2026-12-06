@@ -14,9 +14,9 @@ extension UIPreview {
         guard enabled, let scenario, (1...10).contains(scenario) else { return }
         var settings = syntheticProviderSettings(AppSettings())
         let speakers = settings.newProvider(kind: .speakerLabeling)
-        settings.serviceProviders.append(speakers)
-        settings.liveTranscriptionProviderID = ThisMacProvider.id
-        settings.diarizationProviderID = speakers.id
+        settings.providers.append(speakers)
+        settings.defaultProviders.liveTranscription = ThisMacProvider.id
+        settings.defaultProviders.diarization = speakers.id
         settings.showLiveTranscript = true
         settings.autoDiarizeOnPowerAdapter = true
         settings.autoDiarizeOnBattery = true
@@ -25,7 +25,7 @@ extension UIPreview {
         settings.autoExtractTodos = true
         let health = ProviderHealthStore.shared
         health.seed(providerID: ThisMacProvider.id, capability: .liveTranscription, health: .ready)
-        for provider in settings.serviceProviders {
+        for provider in settings.providers {
             for capability in provider.kind.capabilities {
                 health.seed(providerID: provider.id, capability: capability, health: .ready)
             }
@@ -41,7 +41,7 @@ extension UIPreview {
             settings.autoSummarize = false
             settings.autoExtractTodos = false
         case 3:
-            settings.liveTranscriptionProviderID = nil
+            settings.defaultProviders.liveTranscription = nil
         case 4:
             health.seed(
                 providerID: speakers.id, capability: .diarization,
@@ -59,7 +59,7 @@ extension UIPreview {
                 health: .notReady("Required files are missing."))
         case 8:
             health.seed(
-                providerID: settings.transcriptionProviderID!, capability: .transcription,
+                providerID: settings.defaultProviders.transcription!, capability: .transcription,
                 health: .unknown("The server did not respond."))
         case 9:
             settings.autoTranscribe = false

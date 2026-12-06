@@ -12,7 +12,7 @@ import Testing
         let store = store()
         #expect(store.eligibleTranscriptionProviders.map(\.id) == [ThisMacProvider.id])
         #expect(try store.transcriptionProvider(for: Meeting(), providerID: ThisMacProvider.id).kind == .appleSpeech)
-        store.settings.thisMacCapabilities.remove(.transcription)
+        store.settings.thisMac.enabledCapabilities.remove(.transcription)
         #expect(store.eligibleTranscriptionProviders.isEmpty)
         #expect(throws: (any Error).self) {
             try store.transcriptionProvider(for: Meeting(), providerID: ThisMacProvider.id)
@@ -21,12 +21,12 @@ import Testing
 
     @Test func localAttemptRemainsLocalWhenDefaultChanges() throws {
         let store = store()
-        let local = ThisMacProvider.transcriptionProvider(settings: store.settings)
+        let local = store.settings.thisMac
         var meeting = Meeting()
         meeting.transcriptionAttempt = ProviderTranscriptionAttempt(provider: local, meeting: meeting)
         let remote = ServiceProvider(kind: .gdayWebsite)
-        store.settings.serviceProviders = [remote]
-        store.settings.transcriptionProviderID = remote.id
+        store.settings.providers = [ThisMacProvider.record(), remote]
+        store.settings.defaultProviders.transcription = remote.id
         #expect(try store.transcriptionProvider(for: meeting).id == ThisMacProvider.id)
         #expect(throws: (any Error).self) { try store.transcriptionProvider(for: meeting, providerID: remote.id) }
         let decoded = try JSONDecoder().decode(
@@ -35,13 +35,11 @@ import Testing
         #expect(decoded.kind == .appleSpeech)
     }
 
-    @Test func migrationAddsRecordedCapabilityOnce() throws {
-        let old = Data(#"{"thisMacCapabilities":[]}"#.utf8)
-        var settings = try JSONDecoder().decode(AppSettings.self, from: old)
-        #expect(settings.thisMacCapabilities == [.transcription])
-        settings.thisMacCapabilities.remove(.transcription)
+    @Test func thisMacCapabilitiesSurviveReload() throws {
+        var settings = AppSettings()
+        settings.thisMac.enabledCapabilities = []
         let saved = try JSONEncoder().encode(settings)
-        #expect(try JSONDecoder().decode(AppSettings.self, from: saved).thisMacCapabilities.isEmpty)
+        #expect(try JSONDecoder().decode(AppSettings.self, from: saved).thisMac.enabledCapabilities.isEmpty)
     }
 
     @Test func savedLocalResultPreservesEditsAndHistory() async throws {
@@ -50,7 +48,7 @@ import Testing
         var meeting = try #require(store.meeting(id: id))
         meeting.transcript = [.init(start: 0, end: 1, text: "Original text")]
         #expect(await store.updateMeeting(meeting))
-        let local = ThisMacProvider.transcriptionProvider(settings: store.settings)
+        let local = store.settings.thisMac
         var attempt = ProviderTranscriptionAttempt(provider: local, meeting: meeting)
         let generated = [TranscriptSegment(start: 0, end: 1, text: "Generated text")]
         attempt.result = generated

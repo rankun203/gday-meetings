@@ -32,8 +32,8 @@ private actor NotesBoundaryEncoder: SemanticEmbedding {
             makeEncoder: { _, _ in encoder }, modelReady: { _ in true })
         var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let loaded = try await waitForMainActorTestCondition(timeout: .seconds(5)) {
             !store.managedTasksLoading && !store.libraryDataStatus.isBuilding
         }
@@ -84,8 +84,8 @@ private actor NotesBoundaryEncoder: SemanticEmbedding {
             makeEncoder: { _, _ in encoder }, modelReady: { _ in true })
         var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
-        restored.settings.serviceProviders = [provider]
-        restored.settings.searchProviderID = provider.id
+        restored.settings.providers = [ThisMacProvider.record(), provider]
+        restored.settings.defaultProviders.search = provider.id
         let loaded = try await waitForMainActorTestCondition(timeout: .seconds(5)) {
             !restored.managedTasksLoading && !restored.libraryDataStatus.isBuilding
         }

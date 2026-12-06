@@ -211,12 +211,12 @@ private final class HeldResponse: @unchecked Sendable {
             server.stop()
         }
         let (store, clock) = try await prepared(root)
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = server.origin + "/v1"
         provider.model = "fixture-model"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         store.settings.autoTranscribe = false
         store.settings.autoDiarizeOnPowerAdapter = false
         store.settings.recognizeSpeakers = false

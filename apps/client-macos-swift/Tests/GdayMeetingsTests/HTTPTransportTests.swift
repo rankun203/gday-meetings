@@ -234,11 +234,10 @@ struct HTTPTransportTests {
         }
         try await server.start()
         defer { server.stop() }
-        var provider = ServiceProvider(kind: .filedrop)
-        provider.endpoint = server.origin
-        provider.apiKey = "synthetic-filedrop-key"
-        provider.enabledCapabilities = [.fileTransfer]
-        let adapter = FiledropProvider(provider: provider)
+        var connection = ServiceConnection(kind: .filedrop)
+        connection.endpoint = server.origin
+        connection.apiKey = "synthetic-filedrop-key"
+        let adapter = FiledropProvider(connection: connection)
         _ = try await adapter.checkConnection()
         #expect(server.requests.count == 3)
         #expect(server.requests.allSatisfy { $0.body.isEmpty })
@@ -272,14 +271,15 @@ struct HTTPTransportTests {
         }
         try await server.start()
         defer { server.stop() }
-        var provider = ServiceProvider(kind: .filedrop)
-        provider.endpoint = server.origin
-        provider.apiKey = "synthetic-filedrop-key"
-        provider.enabledCapabilities = [.fileTransfer]
+        var connection = ServiceConnection(kind: .filedrop)
+        connection.endpoint = server.origin
+        connection.apiKey = "synthetic-filedrop-key"
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".opus")
         try Data("fixture audio".utf8).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        await #expect(throws: (any Error).self) { try await FiledropProvider(provider: provider).upload(file: file) }
+        await #expect(throws: (any Error).self) {
+            try await FiledropProvider(connection: connection).upload(file: file)
+        }
     }
 
     @Test(arguments: [401, 307]) func failuresAndRedirectsAreSurfaced(status: Int) async throws {

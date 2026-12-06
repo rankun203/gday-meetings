@@ -72,7 +72,7 @@ extension MeetingStore {
         do {
             let server = GdayServerService.shared
             guard let origin = server.origin,
-                let provider = settings.serviceProviders.first(where: {
+                let provider = settings.providers.lazy.map(settings.resolved).first(where: {
                     $0.kind == .gdayWebsite && $0.isEnabled
                         && (try? ServiceHTTP.origin($0.endpoint).absoluteString) == origin
                 })

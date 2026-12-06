@@ -2,6 +2,12 @@ import Foundation
 
 enum MeetingLoadResult { case loaded, superseded, failed }
 
+/// A read either publishes a meeting that still needs its follow-up work, or finishes the load.
+private enum MeetingSnapshotRead {
+    case published(Meeting)
+    case finished(MeetingLoadResult)
+}
+
 /// Cancellation is recorded synchronously, before a completed read can publish on the main actor.
 final class MeetingLoadConsumer: @unchecked Sendable {
     private let lock = NSLock()
@@ -206,10 +212,26 @@ extension MeetingStore {
                         if meetingLoadOperations[id]?.id == request { meetingLoadOperations.removeValue(forKey: id) }
                         if meetingLoadRequests[id] == request { meetingLoadRequests.removeValue(forKey: id) }
                     }
-                    guard await meetingLoadQueue.acquire() else { return .superseded }
-                    defer { meetingLoadQueue.release() }
-                    guard operation.isNeeded, !Task.isCancelled else { return .superseded }
-                    return await loadMeetingSnapshot(id: id, operation: operation, root: root, generation: generation)
+                    // The slot covers only the file read. Follow-up work for one meeting
+                    // must not hold back the next selection.
+                    let read: MeetingSnapshotRead
+                    do {
+                        guard
+                            await MeetingLoadSignposts.measure(
+                                "Meeting load queue", { await self.meetingLoadQueue.acquire() })
+                        else { return .superseded }
+                        defer { meetingLoadQueue.release() }
+                        guard operation.isNeeded, !Task.isCancelled else { return .superseded }
+                        read = await self.readMeetingSnapshot(
+                            id: id, operation: operation, root: root, generation: generation)
+                    }
+                    switch read {
+                    case .finished(let result): return result
+                    case .published(let value):
+                        return await MeetingLoadSignposts.measure("Meeting load follow-up") {
+                            await self.prepareLoadedMeeting(value, operation: operation, generation: generation)
+                        }
+                    }
                 }
                 operation.task = task
                 meetingLoadOperations[id] = operation
@@ -223,48 +245,42 @@ extension MeetingStore {
         return false
     }
 
-    private func loadMeetingSnapshot(id: UUID, operation: MeetingLoadOperation, root: URL, generation: UUID) async
-        -> MeetingLoadResult
+    private func readMeetingSnapshot(id: UUID, operation: MeetingLoadOperation, root: URL, generation: UUID) async
+        -> MeetingSnapshotRead
     {
         let request = operation.id
         let reader = meetingLoadReader
         do {
             // A selected cold meeting must not observe a partially committed local transaction.
-            _ = await flushCanonicalWrites()
+            // Only disk writes that can touch this meeting matter; the rest of the queue may continue.
+            await MeetingLoadSignposts.measure("Meeting load write wait") {
+                await self.awaitCanonicalDiskWrites(affecting: id)
+            }
             guard operation.isNeeded, meetingLoadRequests[id] == request, generation == externalReloadGeneration,
                 !deletingMeetingIDs.contains(id), !isChangingLibrary
-            else { return .superseded }
-            let value = try await Task.detached(priority: .utility) {
-                try reader(id, root)
-            }.value
+            else { return .finished(.superseded) }
+            let storedRewrites = storedMeetingRewriteSequence
+            let value = try await MeetingLoadSignposts.measure("Meeting load read") {
+                try await Task.detached(priority: .userInitiated) {
+                    try reader(id, root)
+                }.value
+            }
+            // A write that began during the read may have changed the files under it; read again.
             guard operation.isNeeded, !Task.isCancelled, generation == externalReloadGeneration,
                 meetingLoadRequests[id] == request,
-                !deletingMeetingIDs.contains(id), !isChangingLibrary
-            else { return .superseded }
-            if meetings.contains(where: { $0.id == id }) { return .loaded }
+                !deletingMeetingIDs.contains(id), !isChangingLibrary,
+                storedRewrites == storedMeetingRewriteSequence, !hasCanonicalDiskWrite(affecting: id)
+            else { return .finished(.superseded) }
+            if meetings.contains(where: { $0.id == id }) { return .finished(.loaded) }
             meetings.append(value)
             rememberLoadedMeeting(value)
             evictLoadedMeetings(keeping: id)
-            if voiceLibrary.isLoaded { await recoverUnadoptedLiveTranscript(value) }
-            guard generation == externalReloadGeneration, !deletingMeetingIDs.contains(id),
-                meeting(id: id) != nil
-            else { return .failed }
-            let library = voiceLibrary
-            if library.canProjectDecisions, libraryWritable, recordingID != id {
-                let result = await refreshLoadedVoiceAssignment(id: id, library: library)
-                guard operation.isNeeded, !Task.isCancelled, generation == externalReloadGeneration,
-                    meetingLoadRequests[id] == request, !isChangingLibrary, !deletingMeetingIDs.contains(id),
-                    meeting(id: id) != nil
-                else { return .superseded }
-                if result == .failed { return .failed }
-                if result == .stopped { return .superseded }
-            }
-            return .loaded
+            return .published(value)
         }
         catch {
             guard operation.isNeeded, generation == externalReloadGeneration, meetingLoadRequests[id] == request,
                 !deletingMeetingIDs.contains(id), !isChangingLibrary
-            else { return .superseded }
+            else { return .finished(.superseded) }
             let failure = error as NSError
             CaptureLog.library.error(
                 "Meeting load failed: domain=\(failure.domain, privacy: .public) code=\(failure.code) meeting=\(id.uuidString, privacy: .private)"
@@ -302,8 +318,39 @@ extension MeetingStore {
             else {
                 meetingPageError = "Couldn’t load this meeting. \(error.localizedDescription)"
             }
-            return .failed
+            return .finished(.failed)
         }
+    }
+
+    /// Runs after the meeting is shown. Recovery and voice projection commit through the
+    /// canonical queue and recheck the meeting there, so a stale result cannot overwrite newer state.
+    private func prepareLoadedMeeting(_ value: Meeting, operation: MeetingLoadOperation, generation: UUID) async
+        -> MeetingLoadResult
+    {
+        let id = value.id
+        let request = operation.id
+        func isCurrent() -> Bool {
+            operation.isNeeded && !Task.isCancelled && generation == externalReloadGeneration
+                && meetingLoadRequests[id] == request && !isChangingLibrary && !deletingMeetingIDs.contains(id)
+                && meeting(id: id) != nil
+        }
+        if voiceLibrary.isLoaded {
+            await MeetingLoadSignposts.measure("Meeting load recovery") {
+                await self.recoverUnadoptedLiveTranscript(value)
+            }
+        }
+        guard generation == externalReloadGeneration, !deletingMeetingIDs.contains(id), meeting(id: id) != nil
+        else { return .failed }
+        let library = voiceLibrary
+        if library.canProjectDecisions, libraryWritable, recordingID != id {
+            let result = await MeetingLoadSignposts.measure("Meeting load voice projection") {
+                await self.refreshLoadedVoiceAssignment(id: id, library: library)
+            }
+            guard isCurrent() else { return .superseded }
+            if result == .failed { return .failed }
+            if result == .stopped { return .superseded }
+        }
+        return .loaded
     }
     func meeting(id: UUID) -> Meeting? { meetings.first { $0.id == id }.map { notesStorage.applyingDraft(to: $0) } }
     func resetMeetingPages(evictLoaded: Bool = false) {

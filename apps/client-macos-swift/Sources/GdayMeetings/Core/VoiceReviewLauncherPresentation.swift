@@ -164,7 +164,7 @@ final class VoiceReviewLauncherObservation: ObservableObject {
     private static func capture(store: MeetingStore, library: VoiceLibraryStore) -> Snapshot {
         Snapshot(
             people: store.people,
-            policy: store.settings.serviceProviders.first { $0.id == store.settings.diarizationProviderID }?
+            policy: store.settings.providers.first { $0.id == store.settings.defaultProviders.diarization }?
                 .voiceMatchingPolicy ?? .default, evidenceRevision: library.reviewEvidenceRevision,
             metadataRevision: library.reviewMetadataRevision, directoryRevision: store.directoryRevision,
             meetingIndexRevision: store.meetingIndexRevision)

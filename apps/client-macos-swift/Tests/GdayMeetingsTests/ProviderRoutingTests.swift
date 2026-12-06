@@ -23,24 +23,29 @@ import Testing
         #expect {
             _ = try store.summaryProvider()
         } throws: { error in
-            error.localizedDescription == "Choose and enable a summary provider in Settings → General."
+            error.localizedDescription == "Choose and enable a Summarization provider in Settings → General."
         }
     }
 
-    @Test func runpodRequiresExplicitEnabledUploadProvider() async throws {
+    @Test func runpodRequiresExplicitEnabledUploadConnection() async throws {
         let store = try store()
-        var runpod = ServiceProvider(kind: .runpod)
+        let upload = ServiceConnection.filedrop(endpoint: "https://files.example.invalid")
+        var connection = ServiceConnection(kind: .runpod)
+        connection.endpoint = "https://api.runpod.example.invalid/v2/fixture"
+        connection.apiKey = "fixture-key"
+        var runpod = store.settings.newProvider(kind: .runpod)
         runpod.enabledCapabilities = [.transcription]
-        var upload = ServiceProvider(kind: .filedrop)
-        upload.enabledCapabilities = [.fileTransfer]
-        store.settings.serviceProviders = [runpod, upload]
-        store.settings.transcriptionProviderID = runpod.id
+        runpod.connectionID = connection.id
+        store.settings.connections = [connection, upload]
+        store.settings.providers.append(runpod)
+        store.settings.defaultProviders.transcription = runpod.id
         #expect(throws: (any Error).self) { try store.transcriptionProvider(for: Meeting()) }
-        runpod.uploadProviderID = upload.id
-        store.settings.serviceProviders = [runpod, upload]
+        store.settings.connections[0].uploadConnectionID = upload.id
         #expect(try store.transcriptionProvider(for: Meeting()).id == runpod.id)
-        upload.isEnabled = false
-        store.settings.serviceProviders = [runpod, upload]
+        store.settings.connections[1].isEnabled = false
+        #expect(throws: (any Error).self) { try store.transcriptionProvider(for: Meeting()) }
+        store.settings.connections[1].isEnabled = true
+        store.settings.connections[0].isEnabled = false
         #expect(throws: (any Error).self) { try store.transcriptionProvider(for: Meeting()) }
     }
 
@@ -48,18 +53,21 @@ import Testing
         let store = try store()
         var old = ServiceProvider(kind: .runpod)
         old.endpoint = "https://old.example/v2/endpoint"
+        old.apiKey = "fixture-key"
         old.enabledCapabilities = [.transcription]
-        var newer = ServiceProvider(kind: .runpod)
+        var newer = ServiceProvider(kind: .runpod, among: [old])
         newer.enabledCapabilities = [.transcription]
-        store.settings.serviceProviders = [old, newer]
-        store.settings.transcriptionProviderID = newer.id
+        store.settings.addConnected(old)
+        store.settings.addConnected(newer)
+        store.settings.defaultProviders.transcription = newer.id
         var meeting = Meeting()
         meeting.transcriptionAttempt = ProviderTranscriptionAttempt(
             providerID: old.id, providerKey: "runpod", endpoint: old.endpoint, kind: old.kind, title: meeting.title,
             taskID: "saved-job")
         #expect(try store.transcriptionProvider(for: meeting).id == old.id)
-        old.endpoint = "https://changed.example/v2/endpoint"
-        store.settings.serviceProviders = [old, newer]
+        // Changing the connection's endpoint strands the saved job.
+        let index = store.settings.connections.firstIndex { $0.endpoint == old.endpoint }!
+        store.settings.connections[index].endpoint = "https://changed.example/v2/endpoint"
         #expect(throws: (any Error).self) { try store.transcriptionProvider(for: meeting) }
     }
 
@@ -117,7 +125,7 @@ import Testing
         let applied = try #require(store.meeting(id: id))
         #expect(applied.transcript.map(\.text) == ["Provider words"])
         #expect(applied.transcriptSource?.id != liveSource.id)
-        #expect(applied.transcriptSource?.providerName == "RunPod")
+        #expect(applied.transcriptSource?.providerName == "RunPod Transcription")
         let history = try TranscriptRevisions.read(at: store.directory(for: id)).revisions
         #expect(history.contains { $0.id == liveSource.id && $0.segments == meeting.transcript })
         #expect(store.meeting(id: otherID)?.transcript == other.transcript)

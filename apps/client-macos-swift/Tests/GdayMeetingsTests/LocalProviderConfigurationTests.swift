@@ -11,7 +11,7 @@ struct LocalProviderConfigurationTests {
         #expect(provider.kind.capabilities == [.diarization])
         #expect(provider.localModelIDs(for: .diarization) == [.community1])
         #expect(provider.endpoint.isEmpty && provider.apiKey.isEmpty)
-        #expect(ProviderConfigurationEligibility.canSelect(provider, for: .diarization, providers: []))
+        #expect(ProviderConfigurationEligibility.canSelect(provider, for: .diarization, settings: AppSettings()))
     }
 
     @MainActor @Test func savedLabelingRequiresSelectedEnabledCapability() async throws {
@@ -25,9 +25,9 @@ struct LocalProviderConfigurationTests {
         disabled.isEnabled = false
         var labelsOff = ServiceProvider(kind: .speakerLabeling)
         labelsOff.enabledCapabilities = []
-        for provider in [nil, disabled, labelsOff, ServiceProvider(kind: .openAICompatible)] {
-            store.settings.serviceProviders = provider.map { [$0] } ?? []
-            store.settings.diarizationProviderID = provider?.id
+        for provider in [nil, disabled, labelsOff, ServiceProvider(kind: .summarization)] {
+            store.settings.providers = provider.map { [$0] } ?? []
+            store.settings.defaultProviders.diarization = provider?.id
             await store.diarizeLocally(id: meeting.id)
             #expect(!store.isJobRunning(.diarization, .meeting(meeting.id)))
             #expect(!store.managedTasks.contains { $0.meetingID == meeting.id && $0.kind == .diarization })

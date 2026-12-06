@@ -2,20 +2,11 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-struct SummaryImageOverride: Codable, Equatable {
-    let endpoint: String
-    let model: String
-    let supported: Bool
-    func matches(_ provider: ServiceProvider) -> Bool {
-        endpoint == provider.endpoint && model == provider.model
-    }
-}
-
 enum SummaryImageSupport {
-    static func resolve(_ provider: ServiceProvider, models: [ProviderModel]) -> Bool? {
-        if let override = provider.summaryImageOverride, override.matches(provider) { return override.supported }
-        guard let modalities = models.first(where: { $0.id == provider.model })?.inputModalities,
-            !modalities.isEmpty
+    /// The person's saved choice for this endpoint and model wins; otherwise the model list decides.
+    static func resolve(saved: Bool?, model: String, models: [ProviderModel]) -> Bool? {
+        if let saved { return saved }
+        guard let modalities = models.first(where: { $0.id == model })?.inputModalities, !modalities.isEmpty
         else { return nil }
         return modalities.contains("image")
     }
@@ -70,26 +61,39 @@ enum SummaryImages {
 }
 
 @MainActor extension MeetingStore {
+    /// Model lists belong to the endpoint: a connection's list, or a provider's own for a custom endpoint.
+    func modelListID(for resolved: ServiceProvider) -> UUID {
+        resolved.usesCustomEndpoint ? resolved.id : settings.connection(for: resolved)?.id ?? resolved.id
+    }
+
+    func storeModelList(_ models: [ProviderModel], id: UUID, fingerprint: String) {
+        providerModelCache.store(
+            .init(providerID: id, fingerprint: fingerprint, value: models, fetchedAt: Date()),
+            keeping: Set(settings.providers.map(\.id) + settings.connections.map(\.id)))
+    }
+
     func summaryMessages(provider: ServiceProvider, meeting: Meeting, instructions: String? = nil) async throws
         -> [LLMMessage]
     {
         var messages = SummaryPrompt.messages(
             provider: provider, meeting: meeting, people: people, instructions: instructions)
         guard !NotesImageReference.parse(in: NotesDocument(meeting.notes).text).isEmpty else { return messages }
-        let fingerprint = ProviderModelList.fingerprint(provider)
-        var models = providerModelCache.entry(providerID: provider.id, fingerprint: fingerprint)?.value ?? []
-        if SummaryImageSupport.resolve(provider, models: models) == nil {
-            if let fetched = try? await ProviderModelList.fetch(provider) {
+        let saved = settings.imageSupport(for: provider)
+        let listID = modelListID(for: provider)
+        let fingerprint = ProviderModelList.fingerprint(endpoint: provider.endpoint)
+        var models = providerModelCache.entry(providerID: listID, fingerprint: fingerprint)?.value ?? []
+        if SummaryImageSupport.resolve(saved: saved, model: provider.model, models: models) == nil {
+            if let fetched = try? await ProviderModelList.fetch(
+                targetID: provider.id, name: provider.name, endpoint: provider.endpoint, apiKey: provider.apiKey)
+            {
                 models = fetched.value
-                providerModelCache.store(
-                    .init(providerID: provider.id, fingerprint: fingerprint, value: fetched.value, fetchedAt: Date()),
-                    keeping: Set(settings.serviceProviders.map(\.id)))
+                storeModelList(fetched.value, id: listID, fingerprint: fingerprint)
             }
         }
         try Task.checkCancellation()
-        guard let supported = SummaryImageSupport.resolve(provider, models: models) else {
+        guard let supported = SummaryImageSupport.resolve(saved: saved, model: provider.model, models: models) else {
             throw ServiceError(
-                "This model’s image support is unknown. Choose Supports Images or Text Only in Service Providers → Image Input, then generate the summary again."
+                "This model’s image support is unknown. Choose Supports Images or Text Only under Image Input in the Summarization provider, then generate the summary again."
             )
         }
         if supported {

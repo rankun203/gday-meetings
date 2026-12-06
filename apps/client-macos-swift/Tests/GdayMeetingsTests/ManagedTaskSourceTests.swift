@@ -95,15 +95,15 @@ import Testing
         var meeting = Meeting(title: "Synthetic summary meeting")
         meeting.transcript = [.init(text: "Committed transcript")]
         try await store.insertImportedMeeting(meeting)
-        var firstProvider = ServiceProvider(kind: .openAICompatible)
+        var firstProvider = ServiceProvider(kind: .summarization)
         firstProvider.endpoint = "http://127.0.0.1:1/v1"
         firstProvider.model = "first-fixture-model"
         firstProvider.enabledCapabilities = [.summarization]
         var secondProvider = firstProvider
         secondProvider.id = UUID()
         secondProvider.model = "second-fixture-model"
-        store.settings.serviceProviders = [firstProvider, secondProvider]
-        store.settings.summaryProviderID = firstProvider.id
+        store.settings.providers = [ThisMacProvider.record(), firstProvider, secondProvider]
+        store.settings.defaultProviders.summarization = firstProvider.id
         let provider = firstProvider.id
         let first = try #require(
             await store.queueSummary(id: meeting.id, providerID: provider, instructions: "First request"))
@@ -141,8 +141,8 @@ import Testing
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let meetingID = await store.createMeeting(title: "Synthetic search meeting")
         var request = SearchIndexRebuild()
         request.meetings = [meetingID]
@@ -170,8 +170,8 @@ import Testing
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let id = await store.createMeeting(title: "Synthetic recovery meeting")
         var request = SearchIndexRebuild()
         request.meetings = [id]
@@ -196,8 +196,8 @@ import Testing
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
         let provider = ServiceProvider(kind: .quickSearch)
-        store.settings.serviceProviders = [provider]
-        store.settings.searchProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.search = provider.id
         let meetingID = await store.createMeeting(title: "Synthetic stopping task")
         let oldBatch = UUID()
         var child = ManagedTaskRecord(kind: .searchIndex, meetingID: meetingID, meetingTitle: "Synthetic stopping task")

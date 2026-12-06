@@ -50,7 +50,7 @@ struct AppLanguageTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(dataDirectory: directory)
         let provider = ServiceProvider(kind: .runpod)
-        store.settings.serviceProviders = [provider]
+        store.settings.providers = [ThisMacProvider.record(), provider]
         let id = await store.createMeeting(title: "Italian", language: "it")
         await #expect(throws: (any Error).self) { try await store.transcribeWithProvider(id: id, provider: provider) }
         #expect(store.meetings.first?.transcriptionAttempt == nil)
@@ -60,9 +60,10 @@ struct AppLanguageTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = MeetingStore(dataDirectory: directory)
-        var provider = ServiceProvider(kind: .gdayWebsite)
-        provider.enabledCapabilities = [.transcription]
-        store.settings.serviceProviders = [provider]
+        var website = ServiceProvider(kind: .gdayWebsite)
+        website.enabledCapabilities = [.transcription]
+        let stored = store.settings.addConnected(website)
+        let provider = store.settings.resolved(stored)
         var requests = 0
         store.providerLanguageLoader = { _ in
             requests += 1

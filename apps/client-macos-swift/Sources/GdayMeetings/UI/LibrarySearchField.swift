@@ -1,11 +1,46 @@
 import AppKit
 import SwiftUI
 
+/// A row of the field's **Search With** menu.
+struct SearchProviderMenuItem: Equatable {
+    let choice: SearchProviderChoice
+    /// Why the provider can't run now, shown on hover over an info symbol; nil when it can.
+    var unavailableReason: String? = nil
+}
+
+extension SearchProviderChoice {
+    var title: String {
+        switch self {
+        case .quick: "Quick Search"
+        case .smart: "Smart Search"
+        case .text: "Text Search"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .quick: "bolt"
+        case .smart: "sparkles"
+        case .text: "text.magnifyingglass"
+        }
+    }
+}
+
 /// Owns the native field so loading stays inside its bounds without inspecting SwiftUI's views.
+/// A provider symbol at the trailing edge switches the provider for this app session.
 struct LibrarySearchField: View {
     @ObservedObject var controller: QuickSearchController
     @Binding var text: String
     @Binding var focused: Bool
+    var provider: SearchProviderChoice = .quick
+    /// Providers listed in the menu, for the field's accessibility actions.
+    var listed: [SearchProviderChoice] = [.quick]
+    /// Built when the menu opens, so availability is current without observing settings.
+    var menuItems: () -> [SearchProviderMenuItem] = { [SearchProviderMenuItem(choice: .quick)] }
+    var selectProvider: (SearchProviderChoice) -> Void = { _ in }
+    var openSearchSettings: () -> Void = {}
+    /// System uptime when a Smart Search started; the accent strip shows progress while it runs.
+    var searchingSince: TimeInterval? = nil
     var activate: () -> Void
     var submit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -13,9 +48,14 @@ struct LibrarySearchField: View {
     var body: some View {
         NativeLibrarySearchField(
             text: $text, focused: $focused,
-            loading: controller.isLoading, stage: controller.loadingStage,
-            startedAt: controller.loadingStartedAt, duration: controller.loadingDuration, ready: controller.isReady,
-            reduceMotion: reduceMotion, activate: activate, submit: submit
+            loading: controller.isLoading || searchingSince != nil,
+            stage: searchingSince != nil ? "Smart Search is searching." : controller.loadingStage,
+            startedAt: searchingSince ?? controller.loadingStartedAt,
+            // A typical Smart Search takes several seconds; the strip eases toward the end meanwhile.
+            duration: searchingSince != nil ? 12 : controller.loadingDuration, ready: controller.isReady,
+            reduceMotion: reduceMotion, provider: provider, listed: listed, menuItems: menuItems,
+            selectProvider: selectProvider,
+            openSearchSettings: openSearchSettings, activate: activate, submit: submit
         )
         .frame(minWidth: 90, idealWidth: 280, maxWidth: 360).frame(height: 28)
         .task {
@@ -38,14 +78,23 @@ private struct NativeLibrarySearchField: NSViewRepresentable {
     let duration: TimeInterval
     let ready: Bool
     let reduceMotion: Bool
+    let provider: SearchProviderChoice
+    let listed: [SearchProviderChoice]
+    let menuItems: () -> [SearchProviderMenuItem]
+    let selectProvider: (SearchProviderChoice) -> Void
+    let openSearchSettings: () -> Void
     let activate: () -> Void
     let submit: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> LoadingSearchField {
         let field = LoadingSearchField()
-        field.placeholderString = "Search"
+        field.placeholderString = provider.title
         field.setAccessibilityLabel("Search")
+        field.accessory.onOpen = { [weak coordinator = context.coordinator, weak field] in
+            guard let coordinator, let field else { return }
+            coordinator.showMenu(from: field)
+        }
         field.sendsSearchStringImmediately = false
         field.sendsWholeSearchString = true
         field.delegate = context.coordinator
@@ -62,6 +111,15 @@ private struct NativeLibrarySearchField: NSViewRepresentable {
         let focusChanged = context.coordinator.requestedFocus != focused
         context.coordinator.requestedFocus = focused
         if field.stringValue != text { field.stringValue = text }
+        field.updateProvider(provider, reduceMotion: reduceMotion)
+        field.setAccessibilityCustomActions(
+            listed.filter { $0 != provider }.map { choice in
+                NSAccessibilityCustomAction(name: "Search with \(choice.title)") {
+                    [weak coordinator = context.coordinator] in
+                    coordinator?.parent.selectProvider(choice)
+                    return true
+                }
+            })
         field.updateLoading(loading, startedAt: startedAt, duration: duration, ready: ready, reduceMotion: reduceMotion)
         field.setAccessibilityHelp(loading ? stage : "Search meeting content")
         let isEditing = field.currentEditor() != nil
@@ -95,11 +153,159 @@ private struct NativeLibrarySearchField: NSViewRepresentable {
             parent.text = sender.stringValue
             if !sender.stringValue.isEmpty { parent.submit() }
         }
+
+        /// The native **Search With** menu, below the provider symbol.
+        func showMenu(from field: LoadingSearchField) {
+            let menu = NSMenu(title: "Search With")
+            menu.autoenablesItems = false
+            let header = NSMenuItem.sectionHeader(title: "Search With")
+            menu.addItem(header)
+            for (index, item) in parent.menuItems().enumerated() {
+                // Command-1, 2, 3 choose a provider while the menu is open.
+                let entry = NSMenuItem(
+                    title: item.choice.title, action: #selector(choose(_:)),
+                    keyEquivalent: index < 9 ? "\(index + 1)" : "")
+                entry.keyEquivalentModifierMask = .command
+                entry.target = self
+                entry.representedObject = item.choice.rawValue
+                entry.image = NSImage(systemSymbolName: item.choice.symbol, accessibilityDescription: nil)
+                entry.state = item.choice == parent.provider ? .on : .off
+                entry.isEnabled = item.unavailableReason == nil
+                if let reason = item.unavailableReason {
+                    // Kept minimal: an info symbol after the title, with the reason on hover.
+                    let title = NSMutableAttributedString(
+                        string: item.choice.title + " ",
+                        attributes: [
+                            .foregroundColor: NSColor.disabledControlTextColor, .font: NSFont.menuFont(ofSize: 0),
+                        ])
+                    let symbol = NSTextAttachment()
+                    symbol.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: reason)?
+                        .withSymbolConfiguration(.init(pointSize: NSFont.systemFontSize(for: .small), weight: .regular))
+                    title.append(NSAttributedString(attachment: symbol))
+                    entry.attributedTitle = title
+                    entry.toolTip = reason
+                }
+                menu.addItem(entry)
+            }
+            menu.addItem(.separator())
+            let settings = NSMenuItem(title: "Search Settings…", action: #selector(openSettings), keyEquivalent: "")
+            settings.target = self
+            menu.addItem(settings)
+            let anchor = field.accessory
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.maxY + 4), in: anchor)
+        }
+
+        @objc private func choose(_ sender: NSMenuItem) {
+            guard let raw = sender.representedObject as? String, let choice = SearchProviderChoice(rawValue: raw) else {
+                return
+            }
+            parent.selectProvider(choice)
+        }
+
+        @objc private func openSettings() { parent.openSearchSettings() }
+    }
+}
+
+/// Reserves the trailing edge for the provider symbol, left of the clear button.
+private final class ProviderSearchFieldCell: NSSearchFieldCell {
+    static let accessoryWidth: CGFloat = 22
+
+    override func searchTextRect(forBounds rect: NSRect) -> NSRect {
+        var value = super.searchTextRect(forBounds: rect)
+        value.size.width = max(0, value.width - Self.accessoryWidth)
+        return value
+    }
+
+    override func cancelButtonRect(forBounds rect: NSRect) -> NSRect {
+        var value = super.cancelButtonRect(forBounds: rect)
+        value.origin.x -= Self.accessoryWidth
+        return value
+    }
+
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        var value = super.drawingRect(forBounds: rect)
+        value.size.width = max(0, value.width - Self.accessoryWidth)
+        return value
+    }
+}
+
+/// The provider symbol: a borderless button in the key view loop. The symbol changes with
+/// a render-server replace transition.
+final class SearchProviderAccessory: NSButton {
+    var onOpen: (() -> Void)?
+    private let symbol = NSImageView()
+    private(set) var provider: SearchProviderChoice?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title = ""
+        isBordered = false
+        bezelStyle = .accessoryBarAction
+        setButtonType(.momentaryChange)
+        imagePosition = .noImage
+        focusRingType = .default
+        target = self
+        action = #selector(open)
+        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        symbol.contentTintColor = .secondaryLabelColor
+        symbol.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(symbol)
+        NSLayoutConstraint.activate([
+            symbol.centerXAnchor.constraint(equalTo: centerXAnchor),
+            symbol.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Search Provider")
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var acceptsFirstResponder: Bool { true }
+    override var canBecomeKeyView: Bool { true }
+
+    @objc private func open() { onOpen?() }
+
+    override func keyDown(with event: NSEvent) {
+        // Space or Return opens the menu, like a pop-up button.
+        if event.charactersIgnoringModifiers == " " || event.keyCode == 36 || event.keyCode == 76 {
+            onOpen?()
+        }
+        else {
+            super.keyDown(with: event)
+        }
+    }
+
+    func show(_ provider: SearchProviderChoice, reduceMotion: Bool) {
+        guard provider != self.provider else { return }
+        let animate = self.provider != nil && !reduceMotion
+        self.provider = provider
+        guard let image = NSImage(systemSymbolName: provider.symbol, accessibilityDescription: provider.title) else {
+            return
+        }
+        if animate {
+            symbol.setSymbolImage(image, contentTransition: .replace)
+        }
+        else {
+            symbol.image = image
+        }
+        symbol.contentTintColor = provider == .smart ? .controlAccentColor : .secondaryLabelColor
+        toolTip = "Search With: \(provider.title)"
+        setAccessibilityValue(provider.title)
     }
 }
 
 private final class LoadingSearchField: NSSearchField {
+    override class var cellClass: AnyClass? {
+        get { ProviderSearchFieldCell.self }
+        set {}
+    }
     var onActivate: (() -> Void)?
+    let accessory = SearchProviderAccessory(frame: .zero)
+
+    func updateProvider(_ provider: SearchProviderChoice, reduceMotion: Bool) {
+        if accessory.provider != provider { placeholderString = provider.title }
+        accessory.show(provider, reduceMotion: reduceMotion)
+    }
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { DispatchQueue.main.async { [weak self] in self?.onActivate?() } }
@@ -121,6 +327,7 @@ private final class LoadingSearchField: NSSearchField {
         strip.fillColor = nil
         strip.strokeEnd = 0
         layer?.addSublayer(strip)
+        addSubview(accessory)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidChangeEffectiveAppearance() {
@@ -129,6 +336,8 @@ private final class LoadingSearchField: NSSearchField {
     }
     override func layout() {
         super.layout()
+        let width = ProviderSearchFieldCell.accessoryWidth
+        accessory.frame = NSRect(x: bounds.maxX - width - 4, y: (bounds.height - 20) / 2, width: width, height: 20)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         strip.frame = bounds

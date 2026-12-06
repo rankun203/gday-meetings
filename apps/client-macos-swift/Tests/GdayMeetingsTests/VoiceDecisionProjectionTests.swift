@@ -713,7 +713,7 @@ struct VoiceDecisionProjectionTests {
         ]
         #expect(meeting.speakerName(for: meeting.transcript[0], people: [person]) == "Example Person (Tentative)")
         let messages = SummaryPrompt.messages(
-            provider: ServiceProvider(kind: .openAICompatible), meeting: meeting, people: [person])
+            provider: ServiceProvider(kind: .summarization), meeting: meeting, people: [person])
         #expect(messages.contains { $0.content.contains("Example Person ?") })
         #expect(messages.contains { $0.content.contains(person.notes) })
     }

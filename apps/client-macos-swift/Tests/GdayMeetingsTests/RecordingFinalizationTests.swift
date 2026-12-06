@@ -68,7 +68,7 @@ import Testing
     }
 
     @Test func olderSettingsChooseOpusAndPersistFormatSelection() throws {
-        let old = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        let old = try AppSettings.decoding("{}")
         #expect(old.recordingFormat == .opus)
         var selected = old
         selected.recordingFormat = .m4a

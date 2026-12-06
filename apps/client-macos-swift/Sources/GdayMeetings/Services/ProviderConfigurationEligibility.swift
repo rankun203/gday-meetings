@@ -3,36 +3,29 @@ import Foundation
 /// Configuration requirements for choosing task defaults. Connection status is
 /// checked separately and never prevents saving a provider for later setup.
 enum ProviderConfigurationEligibility {
-    static func canSelect(
-        _ provider: ServiceProvider, for capability: ProviderCapability, providers: [ServiceProvider]
-    ) -> Bool {
+    static func canSelect(_ provider: ServiceProvider, for capability: ProviderCapability, settings: AppSettings)
+        -> Bool
+    {
         guard provider.supports(capability), hasText(provider.name) else { return false }
-        if provider.kind == .quickSearch || provider.kind == .appleSpeech {
-            return true
-        }
-        if provider.kind.isLocalSpeaker {
-            return capability == .diarization
-        }
-        guard
-            (try? ProviderEndpoint.base(provider.endpoint)) != nil
-        else { return false }
         switch provider.kind {
-        case .speakerLabeling, .quickSearch, .appleSpeech: return false
+        case .appleSpeech, .quickSearch: return true
+        case .speakerLabeling: return capability == .diarization
+        case .smartSearch, .summarization, .runpod, .gdayWebsite: break
+        }
+        guard settings.connectionIssue(for: provider) == nil else { return false }
+        let resolved = settings.resolved(provider)
+        guard resolved.isEnabled, (try? ProviderEndpoint.base(resolved.endpoint)) != nil else { return false }
+        switch provider.kind {
         case .runpod:
-            guard (try? ProviderEndpoint.runpod(provider.endpoint)) != nil,
-                hasText(provider.apiKey)
+            guard (try? ProviderEndpoint.runpod(resolved.endpoint)) != nil, hasText(resolved.apiKey),
+                let upload = settings.connection(resolved.uploadProviderID)
             else { return false }
-            return providers.contains {
-                $0.id == provider.uploadProviderID && $0.kind == .filedrop
-                    && canSelect($0, for: .fileTransfer, providers: [])
-            }
-        case .filedrop:
-            return hasText(provider.apiKey)
-        case .openAICompatible:
-            // Local compatible services can accept requests without an API key.
-            return hasText(provider.model)
-        case .gdayWebsite:
-            return true
+            return upload.kind == .filedrop && upload.isEnabled && hasText(upload.apiKey)
+                && (try? ProviderEndpoint.base(upload.endpoint)) != nil
+        // connectionIssue already requires an endpoint, a model and, except on this Mac, an API key.
+        case .smartSearch, .summarization: return hasText(resolved.model)
+        case .gdayWebsite: return true
+        case .appleSpeech, .quickSearch, .speakerLabeling: return false
         }
     }
 

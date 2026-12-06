@@ -3,11 +3,11 @@ import Foundation
 enum ThisMacProvider {
     static let id = UUID(uuidString: "5987605A-1329-46E3-906D-2EC2D08B4D16")!
     static let capabilities: Set<ProviderCapability> = [.liveTranscription, .transcription]
-    static func transcriptionProvider(settings: AppSettings) -> ServiceProvider {
-        var provider = ServiceProvider(kind: .appleSpeech)
+    /// The built-in provider record; settings always contain exactly one.
+    static func record() -> ServiceProvider {
+        var provider = ServiceProvider(kind: .appleSpeech, among: [])
         provider.id = id
         provider.key = ProviderKey.thisMac
-        provider.enabledCapabilities = settings.thisMacCapabilities
         return provider
     }
 }
@@ -27,8 +27,7 @@ enum TranscriptionLanguage {
 
 /// App capability contracts are documented in docs/protocols/.
 enum ProviderCapability: String, Codable, CaseIterable, Identifiable {
-    case transcription, liveTranscription, diarization, summarization, search,
-        playback, fileTransfer
+    case transcription, liveTranscription, diarization, summarization, search, playback
     static func decodeActive(from decoder: Decoder) throws -> Set<Self> {
         let values = try decoder.singleValueContainer().decode([String].self)
         return Set(values.compactMap(Self.init(rawValue:)))
@@ -42,71 +41,205 @@ enum ProviderCapability: String, Codable, CaseIterable, Identifiable {
         case .summarization: return "Summarization"
         case .search: return "Search"
         case .playback: return "Playback"
-        case .fileTransfer: return "File Transfer"
         }
     }
 }
 
-enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
-    case runpod, openAICompatible, gdayWebsite, filedrop, speakerLabeling, quickSearch, appleSpeech
+/// Where requests go and how they are authorized. Connections carry no feature settings.
+enum ConnectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openAICompatible, runpod, gdayWebsite, filedrop
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .openAICompatible: "OpenAI-Compatible LLM"
+        case .runpod: "RunPod"
+        case .gdayWebsite: "Gday Meetings Website"
+        case .filedrop: "Filedrop"
+        }
+    }
+    var systemImage: String { self == .gdayWebsite ? "globe" : "server.rack" }
+    /// The provider created with a connection of this kind, for workers whose endpoint defines the feature.
+    var workerProvider: ServiceProviderKind? {
+        switch self {
+        case .runpod: .runpod
+        case .gdayWebsite: .gdayWebsite
+        case .openAICompatible, .filedrop: nil
+        }
+    }
+}
+
+/// What one model at one endpoint supports, shared by every feature that uses that model.
+/// Image support is the person's choice; the API is detected when the connection or a custom
+/// endpoint is saved or refreshed, and corrected when a request finds it wrong.
+struct ModelFact: Codable, Equatable, Sendable {
+    var endpoint: String
+    var model: String
+    var supportsImages: Bool?
+    var api: ModelAPI?
+    var apiCheckedAt: Date?
+
+    var isEmpty: Bool { supportsImages == nil && api == nil }
+}
+
+/// The OpenAI-compatible API a model answers on.
+enum ModelAPI: String, Codable, Sendable {
+    case responses, chatCompletions
+}
+
+struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
+    var id = UUID()
+    var kind: ConnectionKind
+    var name: String
+    var isEnabled = true
+    var endpoint = ""
+    /// Loaded from and saved to Keychain; never written to settings.json.
+    var apiKey = ""
+    /// OpenAI-compatible only: the model features use unless they choose their own.
+    var model = ""
+    var modelFacts: [ModelFact] = []
+    /// RunPod only: the Filedrop connection that hosts audio for the worker.
+    var uploadConnectionID: UUID?
+
+    init(kind: ConnectionKind) {
+        self.kind = kind
+        name = kind.title
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, name, isEnabled, endpoint, model, modelFacts, uploadConnectionID
+    }
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        kind = try values.decode(ConnectionKind.self, forKey: .kind)
+        name = try values.decode(String.self, forKey: .name)
+        isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
+        endpoint = try values.decode(String.self, forKey: .endpoint)
+        model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
+        modelFacts = try values.decodeIfPresent([ModelFact].self, forKey: .modelFacts) ?? []
+        uploadConnectionID = try values.decodeIfPresent(UUID.self, forKey: .uploadConnectionID)
+    }
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(kind, forKey: .kind)
+        try values.encode(name, forKey: .name)
+        try values.encode(isEnabled, forKey: .isEnabled)
+        try values.encode(endpoint, forKey: .endpoint)
+        if kind == .openAICompatible {
+            try values.encode(model, forKey: .model)
+            if !modelFacts.isEmpty { try values.encode(modelFacts, forKey: .modelFacts) }
+        }
+        try values.encodeIfPresent(uploadConnectionID, forKey: .uploadConnectionID)
+    }
+
+    /// The saved image support for a model at this connection's endpoint, if the person chose one.
+    func imageSupport(endpoint: String, model: String) -> Bool? {
+        fact(endpoint: endpoint, model: model)?.supportsImages
+    }
+    mutating func setImageSupport(_ value: Bool?, endpoint: String, model: String) {
+        updateFact(endpoint: endpoint, model: model) { $0.supportsImages = value }
+    }
+    /// The API detected for a model at an endpoint, if one was checked.
+    func api(endpoint: String, model: String) -> ModelAPI? { fact(endpoint: endpoint, model: model)?.api }
+    mutating func setAPI(_ value: ModelAPI, endpoint: String, model: String, checkedAt: Date = Date()) {
+        updateFact(endpoint: endpoint, model: model) {
+            $0.api = value
+            $0.apiCheckedAt = checkedAt
+        }
+    }
+
+    private func fact(endpoint: String, model: String) -> ModelFact? {
+        modelFacts.first { $0.endpoint == endpoint && $0.model == model }
+    }
+    private mutating func updateFact(endpoint: String, model: String, _ change: (inout ModelFact) -> Void) {
+        var fact = fact(endpoint: endpoint, model: model) ?? .init(endpoint: endpoint, model: model)
+        change(&fact)
+        modelFacts.removeAll { $0.endpoint == endpoint && $0.model == model }
+        if !fact.isEmpty { modelFacts.append(fact) }
+    }
+}
+
+/// How a feature is done. Providers that send requests reference a connection.
+enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case appleSpeech, speakerLabeling, quickSearch, smartSearch, summarization, runpod, gdayWebsite
     var id: String { rawValue }
     var title: String {
         switch self {
         case .appleSpeech: return "This Mac"
-        case .runpod: return "RunPod"
-        case .filedrop: return "Filedrop"
-        case .openAICompatible: return "OpenAI-Compatible LLM"
-        case .gdayWebsite: return "Gday Meetings Website"
         case .speakerLabeling: return "Speaker Diarization"
         case .quickSearch: return "Quick Search"
+        case .smartSearch: return "Smart Search"
+        case .summarization: return "Summarization"
+        case .runpod: return "RunPod Transcription"
+        case .gdayWebsite: return "Gday Meetings Website Transcription"
         }
     }
     var systemImage: String {
         switch self {
         case .appleSpeech: "desktopcomputer"
         case .speakerLabeling: "person.wave.2"
-        case .quickSearch: "text.magnifyingglass"
+        case .quickSearch: "bolt"
+        case .smartSearch: "sparkles"
+        case .summarization: "doc.plaintext"
         case .gdayWebsite: "globe"
-        case .runpod, .openAICompatible, .filedrop: "server.rack"
+        case .runpod: "server.rack"
         }
     }
     var capabilities: Set<ProviderCapability> {
         switch self {
         case .appleSpeech: return ThisMacProvider.capabilities
-        case .runpod: return [.transcription, .diarization]
-        case .filedrop: return [.fileTransfer]
-        case .openAICompatible: return [.summarization]
-        // Search and remote playback have no app adapters. Do not advertise them as available.
-        case .gdayWebsite: return [.transcription, .diarization]
         case .speakerLabeling: return [.diarization]
-        case .quickSearch: return [.search]
+        case .quickSearch, .smartSearch: return [.search]
+        case .summarization: return [.summarization]
+        // Search and remote playback have no app adapters. Do not advertise them as available.
+        case .runpod, .gdayWebsite: return [.transcription, .diarization]
         }
     }
+    /// The connection kind this provider sends requests through; nil when it runs on this Mac.
+    var connectionKind: ConnectionKind? {
+        switch self {
+        case .smartSearch, .summarization: .openAICompatible
+        case .runpod: .runpod
+        case .gdayWebsite: .gdayWebsite
+        case .appleSpeech, .speakerLabeling, .quickSearch: nil
+        }
+    }
+    /// LLM features may use their own endpoint or model instead of the connection's.
+    var allowsOverrides: Bool { connectionKind == .openAICompatible }
+    /// Built-in providers stay in settings; the others can be removed.
+    var isRemovable: Bool { ![.appleSpeech, .quickSearch, .smartSearch, .summarization].contains(self) }
     var isLocalSpeaker: Bool { self == .speakerLabeling }
-    var isLocal: Bool { isLocalSpeaker || self == .quickSearch || self == .appleSpeech }
+    var isLocal: Bool { connectionKind == nil }
 }
 
-/// A provider's readable folder name in the library, such as `openai` or `openai-2`.
+/// A provider's readable folder name in the library, such as `summarization` or `runpod-transcription-3f9a2c`.
 /// It is assigned once when the provider is created and never follows a rename.
 /// See docs/design/2026-12-06-library-storage-contract.md.
 enum ProviderKey {
     static let thisMac = "this-mac"
     static let quickSearch = "quick-search"
+    static let smartSearch = "smart-search"
     static let textSearch = "text-search"
-    /// Built-in providers that are not stored in settings still own these folder names.
-    static let builtIn: Set<String> = [thisMac, textSearch]
+    /// Text Search is built in and not stored with the providers, yet owns its folder name.
+    static let reserved: Set<String> = [textSearch]
 
     static func base(for kind: ServiceProviderKind) -> String {
         switch kind {
         case .appleSpeech: thisMac
-        case .runpod: "runpod"
-        case .openAICompatible: "openai"
-        case .gdayWebsite: "gday-website"
-        case .filedrop: "filedrop"
         case .speakerLabeling: "speaker-diarization"
         case .quickSearch: quickSearch
+        case .smartSearch: smartSearch
+        case .summarization: "summarization"
+        case .runpod: "runpod-transcription"
+        case .gdayWebsite: "gday-meetings-website"
         }
     }
+
+    /// Kinds a library can hold more than once. Each instance key adds a hex suffix taken from the
+    /// provider's ID, so it never changes on rename and never depends on what other providers exist.
+    /// Summarization is one provider that can switch connection and model, so only RunPod has instances.
+    static func hasInstances(_ kind: ServiceProviderKind) -> Bool { kind == .runpod }
 
     /// Lowercase ASCII words joined by single hyphens, so a key is always one safe path component.
     static func isValid(_ key: String) -> Bool {
@@ -116,56 +249,144 @@ enum ProviderKey {
             }
     }
 
-    /// The base itself when free, otherwise the first free `base-2`, `base-3`, …
-    /// Built-in keys are never free, so only ThisMacProvider uses `this-mac`.
-    static func unique(_ base: String, taken: some Sequence<String>) -> String {
-        let taken = Set(taken).union(builtIn)
-        guard taken.contains(base) else { return base }
-        var suffix = 2
-        while taken.contains("\(base)-\(suffix)") { suffix += 1 }
-        return "\(base)-\(suffix)"
+    /// Single-instance kinds use their base. Other kinds, and a single-instance kind whose base is
+    /// taken, use `base-` and the first 6 hex digits of the ID, extended by 2 digits while a provider
+    /// or deleted provider holds that key. settings_connections.py applies the same rule.
+    static func make(kind: ServiceProviderKind, id: UUID, taken: some Sequence<String>) -> String {
+        let base = base(for: kind)
+        let taken = Set(taken).union(reserved)
+        if !hasInstances(kind), !taken.contains(base) { return base }
+        let hex = id.uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        var length = 6
+        while length < hex.count, taken.contains("\(base)-\(hex.prefix(length))") { length += 2 }
+        return "\(base)-\(hex.prefix(length))"
     }
 }
 
-struct ServiceProvider: Identifiable, Codable, Equatable {
+/// Smart Search stops at whichever limit it reaches first. Defaults come from `AgentLimits`.
+struct SmartSearchLimits: Codable, Equatable, Sendable {
+    static let turnRange = 1...12
+    static let toolCallRange = 4...64
+    static let secondsRange = 30...300
+    /// Input plus output tokens across a run. The lower bound leaves room for a few passages.
+    static let tokenRange = 20_000...500_000
+    static let tokenStep = 10_000
+    static let `default` = SmartSearchLimits(AgentLimits())
+
+    var maxTurns: Int
+    var maxToolCalls: Int
+    var timeLimitSeconds: Int
+    var maxTotalTokens: Int
+
+    init(maxTurns: Int, maxToolCalls: Int, timeLimitSeconds: Int, maxTotalTokens: Int) {
+        self.maxTurns = maxTurns
+        self.maxToolCalls = maxToolCalls
+        self.timeLimitSeconds = timeLimitSeconds
+        self.maxTotalTokens = maxTotalTokens
+    }
+    init(_ limits: AgentLimits) {
+        self.init(
+            maxTurns: limits.maxTurns, maxToolCalls: limits.maxToolCalls,
+            timeLimitSeconds: Int(limits.wallClock.components.seconds), maxTotalTokens: limits.maxTotalTokens)
+    }
+
+    var normalized: Self {
+        func clamp(_ value: Int, _ range: ClosedRange<Int>) -> Int {
+            min(max(value, range.lowerBound), range.upperBound)
+        }
+        return Self(
+            maxTurns: clamp(maxTurns, Self.turnRange), maxToolCalls: clamp(maxToolCalls, Self.toolCallRange),
+            timeLimitSeconds: clamp(timeLimitSeconds, Self.secondsRange),
+            maxTotalTokens: clamp(maxTotalTokens, Self.tokenRange))
+    }
+
+    /// Agent limits with these values; other agent limits keep their defaults.
+    var agentLimits: AgentLimits {
+        let value = normalized
+        var limits = AgentLimits()
+        limits.maxTurns = value.maxTurns
+        limits.maxToolCalls = value.maxToolCalls
+        limits.wallClock = .seconds(value.timeLimitSeconds)
+        limits.maxTotalTokens = value.maxTotalTokens
+        return limits
+    }
+}
+
+/// A stored provider. For providers with a connection, `endpoint`, `model` and `apiKey` are this
+/// provider's own values and stay empty to use the connection's. `AppSettings.resolved(_:)` returns
+/// a copy with the connection's values filled in, which is what request code receives.
+struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     /// Names this provider's folders. Set at creation; renaming leaves it unchanged.
     var key: String
     var kind: ServiceProviderKind
     var name: String
+    var isEnabled = true
+    var enabledCapabilities: Set<ProviderCapability> = []
+    /// The connection this provider uses; nil means Automatic, the default connection of its kind.
+    var connectionID: UUID?
+    /// A custom endpoint for LLM features. It needs its own API key.
     var endpoint = ""
-    var apiKey = ""
+    /// A custom model for LLM features, or the local model of Speaker Diarization.
     var model = ""
+    /// Keychain value for a custom endpoint, or the connection's key in a resolved copy.
+    var apiKey = ""
+    /// Filled in a resolved RunPod provider from its connection; not stored on the provider.
+    var uploadProviderID: UUID?
     var quickSearch: QuickSearchConfiguration?
     var voiceMatching: VoiceMatchingPolicy?
     var voiceMatchingPolicy: VoiceMatchingPolicy {
         get { (voiceMatching ?? .default).normalized }
         set { voiceMatching = newValue.normalized }
     }
-    // Scoped to the exact endpoint/model; switching either returns to automatic detection.
-    var summaryImageOverride: SummaryImageOverride?
+    /// This Mac: favor accuracy in live transcription.
+    var favorAccuracy = false
+    /// Summarization: nil uses the default prompt, so default-prompt users get prompt improvements.
     var summarizationPrompt: String?
     var summaryPrompt: String {
         get { summarizationPrompt ?? SummaryPrompt.defaultInstructions }
-        set { summarizationPrompt = newValue }
+        set { summarizationPrompt = newValue == SummaryPrompt.defaultInstructions ? nil : newValue }
     }
-    var uploadProviderID: UUID?
-    var isEnabled = true
-    var enabledCapabilities: Set<ProviderCapability> = []
+    var smartSearchLimits: SmartSearchLimits?
+    var searchLimits: SmartSearchLimits {
+        get { (smartSearchLimits ?? .default).normalized }
+        set { smartSearchLimits = newValue.normalized == .default ? nil : newValue.normalized }
+    }
+    /// True when this provider sends to its own endpoint instead of its connection's.
+    var usesCustomEndpoint: Bool { kind.allowsOverrides && !endpoint.isEmpty }
+
     /// Pass the providers in settings and the retired keys so the new key is unique among them;
     /// `AppSettings.newProvider(kind:)` does both.
     init(kind: ServiceProviderKind, among existing: [ServiceProvider] = [], retired: [String] = []) {
+        let id = UUID()
+        self.id = id
         self.kind = kind
-        key = ProviderKey.unique(ProviderKey.base(for: kind), taken: existing.map(\.key) + retired)
+        key = ProviderKey.make(kind: kind, id: id, taken: existing.map(\.key) + retired)
         name = kind.title
         enabledCapabilities = kind.capabilities
         if kind == .speakerLabeling { model = "community1" }
         if kind == .quickSearch { quickSearch = QuickSearchConfiguration() }
     }
+
     enum CodingKeys: String, CodingKey {
-        case id, key, kind, name, endpoint, model, isEnabled, enabledCapabilities, uploadProviderID, summarizationPrompt
-        case summaryImageOverride, quickSearch, voiceMatching
+        case id, key, kind, name, isEnabled, capabilities, connection, settings
     }
+    private struct ConnectionReference: Codable {
+        var connectionID: UUID?
+        var endpoint: String?
+        var model: String?
+    }
+    /// Kind-specific settings; only the fields a kind uses are written.
+    private struct Settings: Codable {
+        var favorAccuracy: Bool?
+        var model: String?
+        var voiceMatching: VoiceMatchingPolicy?
+        var semanticModel: SemanticModelID?
+        var speakerMatchBoost: Double?
+        var prompt: String?
+        var limits: SmartSearchLimits?
+    }
+
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         kind = try values.decode(ServiceProviderKind.self, forKey: .kind)
@@ -176,16 +397,57 @@ struct ServiceProvider: Identifiable, Codable, Equatable {
                 forKey: .key, in: values, debugDescription: "Provider keys use lowercase letters, digits and hyphens.")
         }
         name = try values.decode(String.self, forKey: .name)
-        endpoint = try values.decode(String.self, forKey: .endpoint)
-        model = try values.decode(String.self, forKey: .model)
-        quickSearch = try values.decodeIfPresent(QuickSearchConfiguration.self, forKey: .quickSearch)
-        voiceMatching = try values.decodeIfPresent(VoiceMatchingPolicy.self, forKey: .voiceMatching)?.normalized
         isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
-        enabledCapabilities = try ProviderCapability.decodeActive(
-            from: values.superDecoder(forKey: .enabledCapabilities))
-        uploadProviderID = try values.decodeIfPresent(UUID.self, forKey: .uploadProviderID)
-        summarizationPrompt = try values.decodeIfPresent(String.self, forKey: .summarizationPrompt)
-        summaryImageOverride = try values.decodeIfPresent(SummaryImageOverride.self, forKey: .summaryImageOverride)
+        enabledCapabilities = try ProviderCapability.decodeActive(from: values.superDecoder(forKey: .capabilities))
+        if let reference = try values.decodeIfPresent(ConnectionReference.self, forKey: .connection) {
+            connectionID = reference.connectionID
+            if kind.allowsOverrides {
+                endpoint = reference.endpoint ?? ""
+                model = reference.model ?? ""
+            }
+        }
+        let settings = try values.decodeIfPresent(Settings.self, forKey: .settings) ?? Settings()
+        favorAccuracy = settings.favorAccuracy ?? false
+        if kind == .speakerLabeling { model = settings.model ?? "community1" }
+        voiceMatching = settings.voiceMatching?.normalized
+        if kind == .quickSearch {
+            quickSearch = QuickSearchConfiguration(
+                semanticModel: settings.semanticModel, speakerMatchBoost: settings.speakerMatchBoost)
+        }
+        summarizationPrompt = settings.prompt
+        smartSearchLimits = settings.limits?.normalized
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(key, forKey: .key)
+        try values.encode(kind, forKey: .kind)
+        try values.encode(name, forKey: .name)
+        try values.encode(isEnabled, forKey: .isEnabled)
+        try values.encode(enabledCapabilities.map(\.rawValue).sorted(), forKey: .capabilities)
+        if kind.connectionKind != nil {
+            try values.encode(
+                ConnectionReference(
+                    connectionID: connectionID, endpoint: kind.allowsOverrides && !endpoint.isEmpty ? endpoint : nil,
+                    model: kind.allowsOverrides && !model.isEmpty ? model : nil),
+                forKey: .connection)
+        }
+        var settings = Settings()
+        switch kind {
+        case .appleSpeech: settings.favorAccuracy = favorAccuracy
+        case .speakerLabeling:
+            settings.model = model
+            settings.voiceMatching = voiceMatching
+        case .runpod: settings.voiceMatching = voiceMatching
+        case .quickSearch:
+            settings.semanticModel = quickSearch?.semanticModel
+            settings.speakerMatchBoost = quickSearch?.speakerMatchBoost
+        case .summarization: settings.prompt = summarizationPrompt
+        case .smartSearch: settings.limits = smartSearchLimits
+        case .gdayWebsite: break
+        }
+        try values.encode(settings, forKey: .settings)
     }
 
     func supports(_ capability: ProviderCapability) -> Bool {
@@ -237,6 +499,11 @@ enum ProviderEndpoint {
             url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1", "[::1]"].contains(host))
         else { throw ServiceError("Enter an HTTPS endpoint URL. HTTP is supported on localhost.") }
         return url
+    }
+    /// A service on this Mac, such as a local model server, which may accept requests without a key.
+    static func isLocal(_ text: String) -> Bool {
+        guard let host = try? base(text).host else { return false }
+        return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
     }
     static func runpod(_ text: String) throws -> URL {
         let url = try base(text)
@@ -433,8 +700,8 @@ struct OpenAISummaryProvider: SummarizationProvider {
             filePaths: filePaths, purpose: purpose
         ) {
 
-            guard provider.kind == .openAICompatible, provider.supports(.summarization) else {
-                throw ServiceError("Enable Summarization for this provider before sending meeting text.")
+            guard provider.kind == .summarization, provider.supports(.summarization) else {
+                throw ServiceError("Enable this Summarization provider before sending meeting text.")
             }
             _ = try ProviderEndpoint.base(provider.endpoint)
             guard !provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -454,49 +721,67 @@ struct OpenAISummaryProvider: SummarizationProvider {
 }
 
 @MainActor enum ProviderConnectionChecker {
-    static func check(_ provider: ServiceProvider, server suppliedServer: GdayServerService? = nil) async throws
+    /// Checks a connection with credentials only. A model is checked when one is set.
+    static func check(_ connection: ServiceConnection, server: GdayServerService? = nil) async throws
+        -> ProviderResult<String>
+    {
+        guard connection.isEnabled else { throw ServiceError("Enable this connection to check it.") }
+        if connection.kind == .filedrop { return try await FiledropProvider(connection: connection).checkConnection() }
+        return try await check(
+            kind: connection.kind, targetID: connection.id, name: connection.name, endpoint: connection.endpoint,
+            apiKey: connection.apiKey, model: connection.model.isEmpty ? nil : connection.model,
+            requiresTranscription: false, server: server)
+    }
+
+    /// Checks a resolved provider: its endpoint, credentials, and what its feature needs.
+    static func check(_ provider: ServiceProvider, server: GdayServerService? = nil) async throws
         -> ProviderResult<String>
     {
         guard provider.isEnabled else { throw ServiceError("Enable this provider to check its connection.") }
-        guard !provider.kind.isLocal else {
+        guard let kind = provider.kind.connectionKind else {
             throw ServiceError("Manage local model readiness in Service Providers.")
         }
-        if provider.kind == .filedrop { return try await FiledropProvider(provider: provider).checkConnection() }
-        return try await ProviderDataOperation.perform(
-            targetID: provider.id, target: provider.name, endpoint: provider.endpoint, bodies: ["connection metadata"],
+        if kind == .openAICompatible, provider.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw ServiceError("Choose a model for \(provider.name).")
+        }
+        return try await check(
+            kind: kind, targetID: provider.id, name: provider.name, endpoint: provider.endpoint,
+            apiKey: provider.apiKey, model: kind == .openAICompatible ? provider.model : nil,
+            requiresTranscription: provider.enabledCapabilities.contains(.transcription), server: server)
+    }
+
+    private static func check(
+        kind: ConnectionKind, targetID: UUID, name: String, endpoint: String, apiKey: String, model: String?,
+        requiresTranscription: Bool, server suppliedServer: GdayServerService?
+    ) async throws -> ProviderResult<String> {
+        try await ProviderDataOperation.perform(
+            targetID: targetID, target: name, endpoint: endpoint, bodies: ["connection metadata"],
             purpose: "Connection check"
         ) {
-
-            // Disabled providers are never contacted, even by an explicit check.
-            guard provider.isEnabled else {
-                throw ServiceError("Enable this provider to check its connection.")
-            }
             let server = suppliedServer ?? GdayServerService.shared
-            let checkTrace = NetworkTrace(provider: provider.name, data: "connection check")
-            switch provider.kind {
-            case .speakerLabeling, .quickSearch, .appleSpeech:
-                throw ServiceError("Manage local model readiness in Service Providers.")
+            let checkTrace = NetworkTrace(provider: name, data: "connection check")
+            switch kind {
             case .filedrop:
-                return try await FiledropProvider(provider: provider).checkConnection().value
+                throw ServiceError("Check Filedrop from its connection.")
             case .runpod:
-                guard !provider.apiKey.isEmpty else { throw ServiceError("Enter the RunPod API key.") }
-                let url = try ProviderEndpoint.runpod(provider.endpoint).appendingPathComponent("health")
+                guard !apiKey.isEmpty else { throw ServiceError("Enter the RunPod API key.") }
+                let url = try ProviderEndpoint.runpod(endpoint).appendingPathComponent("health")
                 let response = try await ServiceHTTP.json(
-                    ProviderEndpoint.authorized(url, key: provider.apiKey), trace: checkTrace)
+                    ProviderEndpoint.authorized(url, key: apiKey), trace: checkTrace)
                 guard response["jobs"] is [String: Any], response["workers"] is [String: Any] else {
                     throw ServiceError("This endpoint did not return RunPod health information.")
                 }
                 return "Healthy"
             case .openAICompatible:
                 let models = try ProviderModelList.parse(
-                    await ServiceHTTP.json(ProviderModelList.request(provider), trace: checkTrace))
-                guard !provider.model.isEmpty else { throw ServiceError("Enter a model name.") }
-                guard models.contains(where: { $0.id == provider.model }) else {
-                    throw ServiceError("The model is not in this provider's model list. Check the model name.")
+                    await ServiceHTTP.json(
+                        ProviderModelList.request(endpoint: endpoint, apiKey: apiKey), trace: checkTrace))
+                if let model, !models.contains(where: { $0.id == model }) {
+                    throw ServiceError("The model is not in this connection's model list. Check the model name.")
                 }
                 return "Healthy"
             case .gdayWebsite:
-                let origin = try ServiceHTTP.origin(provider.endpoint)
+                let origin = try ServiceHTTP.origin(endpoint)
                 guard server.connected,
                     server.origin.flatMap(URL.init(string:)).map({ ServiceHTTP.sameOrigin($0, origin) }) == true
                 else {
@@ -507,12 +792,11 @@ struct OpenAISummaryProvider: SummarizationProvider {
                 guard response["durableTasks"] is Bool else {
                     throw ServiceError("This website did not return its capabilities.")
                 }
-                if provider.enabledCapabilities.contains(.transcription), response["transcription"] as? Bool != true {
+                if requiresTranscription, response["transcription"] as? Bool != true {
                     throw ServiceError("This website has no transcription worker configured.")
                 }
                 return "Healthy"
             }
-
         }
     }
 }
@@ -531,7 +815,8 @@ protocol FileTransferProvider {
 }
 
 struct FiledropProvider: FileTransferProvider {
-    let provider: ServiceProvider
+    let connection: ServiceConnection
+    private var provider: ServiceConnection { connection }
 
     func info() async throws -> ProviderResult<FiledropInfo> {
         return try await ProviderDataOperation.perform(
@@ -598,8 +883,8 @@ struct FiledropProvider: FileTransferProvider {
             purpose: "Audio upload"
         ) {
 
-            guard provider.kind == .filedrop, provider.supports(.fileTransfer) else {
-                throw ServiceError("Enable File Transfer for the selected Filedrop provider.")
+            guard provider.kind == .filedrop, provider.isEnabled else {
+                throw ServiceError("Enable the Filedrop connection that RunPod uses for audio uploads.")
             }
             guard !provider.apiKey.isEmpty else { throw ServiceError("Enter the Filedrop API key.") }
             let base = try ProviderEndpoint.base(provider.endpoint)

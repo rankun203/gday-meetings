@@ -1,6 +1,6 @@
 import Foundation
 
-struct SemanticSearchProvider: SearchIndexProvider {
+struct SemanticSearchProvider: SearchIndexProvider, BatchedSearchProvider {
     let id: UUID
     let configuration: QuickSearchConfiguration
     let directory: URL
@@ -184,5 +184,40 @@ struct SemanticSearchProvider: SearchIndexProvider {
             }
             continuation.onTermination = { @Sendable _ in task.cancel() }
         }
+    }
+
+    /// One embedding batch for all queries, then one index search per vector. Each request is
+    /// logged like a single search, sharing the batch's embedding time.
+    func searchBatch(_ requests: [ProviderSearchRequest]) async throws -> [[ProviderSearchResult]] {
+        guard !requests.isEmpty else { return [] }
+        let clock = ContinuousClock.now
+        let model = configuration.selectedModel
+        guard requests.allSatisfy({ $0.mode == .semantic }) else { throw SearchProviderError.unsupportedMode }
+        for request in requests {
+            searchLog?.record(
+                .init(
+                    kind: "search_started", requestID: request.id, submissionID: request.submissionID,
+                    request: request,
+                    configuration: ["embeddingModel": model.rawValue, "batch": String(requests.count)]))
+        }
+        let vectors = try await encoder.embedQueries(requests.map(\.query))
+        guard vectors.count == requests.count else { throw SearchProviderError.invalidResponse }
+        let embeddingMS = SearchLog.milliseconds(since: clock)
+        var results: [[ProviderSearchResult]] = []
+        for (request, vector) in zip(requests, vectors) {
+            try Task.checkCancellation()
+            let outcome = try await index.searchWithTrace(
+                vector: vector, model: model, request: request, boost: configuration.boost)
+            searchLog?.record(
+                .init(
+                    kind: "search_completed", requestID: request.id, submissionID: request.submissionID,
+                    timingsMS: ["embedding": embeddingMS, "total": SearchLog.milliseconds(since: clock)],
+                    snapshot: .init(
+                        requestID: request.id, providerID: id, sequence: 0, results: outcome.results,
+                        total: outcome.results.count, nextCursor: nil, isFinal: true),
+                    retrieval: outcome.trace))
+            results.append(outcome.results)
+        }
+        return results
     }
 }

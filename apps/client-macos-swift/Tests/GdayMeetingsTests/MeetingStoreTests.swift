@@ -47,17 +47,24 @@ import Testing
         #expect(try Data(contentsOf: file) == content)
     }
     @Test func defaultsAndCredentialsDoNotPersist() throws {
-        let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        let settings = AppSettings()
         #expect(settings.captureMicrophone)
-        #expect(settings.serviceProviders.count == 2)
-        #expect(Set(settings.serviceProviders.map(\.kind)) == [.quickSearch, .speakerLabeling])
-        #expect(settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.kind == .speakerLabeling)
-        #expect(settings.serviceProviders.first?.kind == .quickSearch)
-        #expect(settings.searchProviderID == settings.serviceProviders.first?.id)
+        #expect(
+            settings.providers.map(\.kind) == [
+                .appleSpeech, .speakerLabeling, .quickSearch, .smartSearch, .summarization,
+            ])
+        #expect(settings.providers.first { $0.id == settings.defaultProviders.diarization }?.kind == .speakerLabeling)
+        #expect(settings.providers.first { $0.id == settings.defaultProviders.search }?.kind == .quickSearch)
+        #expect(settings.defaultProviders.summarization == nil)
+        #expect(settings.connections.isEmpty)
         var secret = settings
-        var provider = ServiceProvider(kind: .runpod)
-        provider.apiKey = "private-audio"
-        secret.serviceProviders = [provider]
+        var connection = ServiceConnection(kind: .runpod)
+        connection.apiKey = "private-audio"
+        secret.connections = [connection]
+        var custom = secret.newProvider(kind: .summarization)
+        custom.endpoint = "https://custom.example.invalid/v1"
+        custom.apiKey = "private-custom"
+        secret.providers.append(custom)
         let encoded = String(decoding: try JSONEncoder().encode(secret), as: UTF8.self)
         #expect(!encoded.contains("private-"))
         #expect(!encoded.contains("APIKey"))

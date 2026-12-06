@@ -3,48 +3,66 @@ import Testing
 @testable import GdayMeetings
 
 struct ProviderConfigurationEligibilityTests {
-    private func configuredProviders() throws -> [ServiceProvider] {
-        try UIPreview.testProviders(
+    private func configured() throws -> AppSettings {
+        let test = try UIPreview.testProviders(
             configuration: """
                 RUNPOD_ENDPOINT_URL=https://example.invalid/v2/test
                 RUNPOD_API_KEY=test-key
                 FILE_DROP_URL=https://files.example.invalid
                 FILE_DROP_API_KEY=test-key
                 """)
+        var settings = AppSettings()
+        settings.connections = test.connections
+        settings.providers.append(test.runpod)
+        return settings
     }
 
-    @Test func runpodRequiresItsOwnConnectionFields() throws {
-        let providers = try configuredProviders()
-        var runpod = providers[0]
-        #expect(ProviderConfigurationEligibility.canSelect(runpod, for: .transcription, providers: providers))
+    private func runpod(_ settings: AppSettings) -> ServiceProvider {
+        settings.providers.first { $0.kind == .runpod }!
+    }
+
+    @Test func runpodRequiresItsConnectionFields() throws {
+        var settings = try configured()
+        #expect(ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
         for endpoint in ["", "not-a-url", "https://example.invalid/v2/test/run"] {
-            runpod.endpoint = endpoint
-            #expect(!ProviderConfigurationEligibility.canSelect(runpod, for: .transcription, providers: providers))
+            settings.connections[0].endpoint = endpoint
+            #expect(
+                !ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
         }
-        runpod = providers[0]
-        runpod.apiKey = "  "
-        #expect(!ProviderConfigurationEligibility.canSelect(runpod, for: .transcription, providers: providers))
+        settings = try configured()
+        settings.connections[0].apiKey = "  "
+        #expect(!ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
+        settings = try configured()
+        settings.connections[0].isEnabled = false
+        #expect(!ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
     }
 
-    @Test func runpodRequiresConfiguredEnabledUploadProvider() throws {
-        var providers = try configuredProviders()
-        let runpod = providers[0]
-        #expect(!ProviderConfigurationEligibility.canSelect(runpod, for: .transcription, providers: []))
-        providers[1].enabledCapabilities = []
-        #expect(!ProviderConfigurationEligibility.canSelect(runpod, for: .transcription, providers: providers))
-        providers = try configuredProviders()
-        providers[1].endpoint = ""
-        #expect(!ProviderConfigurationEligibility.canSelect(providers[0], for: .transcription, providers: providers))
+    @Test func runpodRequiresConfiguredEnabledUploadConnection() throws {
+        var settings = try configured()
+        settings.connections[0].uploadConnectionID = nil
+        #expect(!ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
+        settings = try configured()
+        settings.connections[1].isEnabled = false
+        #expect(!ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
+        settings = try configured()
+        settings.connections[1].endpoint = ""
+        #expect(!ProviderConfigurationEligibility.canSelect(runpod(settings), for: .transcription, settings: settings))
     }
 
-    @Test func compatibleLocalSummaryProviderNeedsModelButNotAPIKey() {
-        var provider = ServiceProvider(kind: .openAICompatible)
-        provider.endpoint = "http://localhost:8080/v1"
-        provider.enabledCapabilities = [.summarization]
-        #expect(!ProviderConfigurationEligibility.canSelect(provider, for: .summarization, providers: []))
-        provider.model = "local-model"
-        #expect(ProviderConfigurationEligibility.canSelect(provider, for: .summarization, providers: []))
-        provider.isEnabled = false
-        #expect(!ProviderConfigurationEligibility.canSelect(provider, for: .summarization, providers: []))
+    @Test func localSummarizationNeedsModelButNotAPIKey() {
+        var settings = AppSettings()
+        var connection = ServiceConnection(kind: .openAICompatible)
+        connection.endpoint = "http://localhost:8080/v1"
+        settings.connections = [connection]
+        let summarization = settings.providers.first { $0.kind == .summarization }!
+        #expect(!ProviderConfigurationEligibility.canSelect(summarization, for: .summarization, settings: settings))
+        settings.connections[0].model = "local-model"
+        #expect(ProviderConfigurationEligibility.canSelect(summarization, for: .summarization, settings: settings))
+        var custom = summarization
+        custom.model = "other-model"
+        settings.connections[0].model = ""
+        #expect(ProviderConfigurationEligibility.canSelect(custom, for: .summarization, settings: settings))
+        settings.connections[0].isEnabled = false
+        #expect(!ProviderConfigurationEligibility.canSelect(custom, for: .summarization, settings: settings))
     }
 }

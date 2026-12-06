@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Provider metadata (language and model lists) saved per provider, so views can
+/// Provider metadata (language and model lists) per provider or connection, so views can
 /// show it without contacting the provider. Each entry records the non-secret
 /// configuration it describes; a different endpoint makes the entry unusable.
 @MainActor final class ProviderMetadataCache<Value: Codable & Equatable> {
@@ -27,6 +27,13 @@ import Foundation
         self.file = file
         self.providerKeys = providerKeys
         self.canWrite = canWrite
+    }
+
+    /// A cache that never reads or writes files.
+    convenience init(directory: URL) {
+        self.init(
+            directory: directory, file: { .providerLanguages(providerKey: $0) }, providerKeys: { [:] },
+            canWrite: { false })
     }
 
     /// Hashes configuration fields so the file names no endpoint or credential.

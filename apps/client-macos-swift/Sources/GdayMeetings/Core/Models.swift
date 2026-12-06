@@ -84,21 +84,40 @@ struct MicrophoneDeviceChoice: Codable, Equatable {
     var name: String
 }
 
+/// The default provider for each capability, chosen in General.
+struct DefaultProviders: Codable, Equatable, Sendable {
+    var liveTranscription: UUID?
+    var transcription: UUID?
+    var diarization: UUID?
+    var summarization: UUID?
+    var search: UUID?
+}
+
+/// A Keychain item the settings migration renamed. The app moves it on its next launch,
+/// because API keys never pass through the migration script.
+struct CredentialMove: Codable, Equatable, Sendable {
+    var from: String
+    var to: String
+}
+
 struct AppSettings: Codable, Equatable {
-    private static let defaultSearchProvider = ServiceProvider(kind: .quickSearch)
     private static let defaultSpeakerProvider = ServiceProvider(kind: .speakerLabeling)
-    var serviceProviders: [ServiceProvider] = [Self.defaultSearchProvider, Self.defaultSpeakerProvider] {
+    private static let defaultQuickSearch = ServiceProvider(kind: .quickSearch)
+    var connections: [ServiceConnection] = []
+    var providers: [ServiceProvider] = [
+        ThisMacProvider.record(), Self.defaultSpeakerProvider, Self.defaultQuickSearch,
+        ServiceProvider(kind: .smartSearch), ServiceProvider(kind: .summarization),
+    ]
+    {
         didSet { retireRemovedKeys(oldValue) }
     }
     /// Keys of deleted providers. Their records keep the folder names, so new providers never reuse them.
     private(set) var retiredProviderKeys: [String] = []
-    var searchDefaultsVersion = 1
-    var transcriptionProviderID: UUID?
-    var summaryProviderID: UUID?
-    var searchProviderID: UUID? = Self.defaultSearchProvider.id
+    var defaultProviders = DefaultProviders(
+        liveTranscription: ThisMacProvider.id, diarization: Self.defaultSpeakerProvider.id,
+        search: Self.defaultQuickSearch.id)
     /// Text Search is built in and not stored with the providers; this switch decides whether search offers it.
     var isTextSearchEnabled = false
-    var diarizationProviderID: UUID? = Self.defaultSpeakerProvider.id
     /// Automatic diarization runs a local model, so battery use has its own switch.
     var autoDiarizeOnPowerAdapter = true
     /// Stored independently so turning the adapter switch back on restores this choice.
@@ -107,7 +126,10 @@ struct AppSettings: Codable, Equatable {
     var automaticDiarizationEnabled: Bool { autoDiarizeOnPowerAdapter }
     var automaticallyDiarizesOnBattery: Bool { autoDiarizeOnPowerAdapter && autoDiarizeOnBattery }
     var explicitlyDisabledFeatures: Set<String> = []
-    var initializedProviderCapabilities: Set<ProviderCapability> = []
+    /// Capabilities that have had a default, so a newly ready provider never replaces a choice.
+    var initializedCapabilities: Set<ProviderCapability> = []
+    /// Written by the settings migration and consumed on the next launch.
+    var pendingCredentialMoves: [CredentialMove] = []
     var recognizeSpeakers = false
     var defaultLanguage = "en"
     var useLastRecordingLanguage = true
@@ -127,13 +149,21 @@ struct AppSettings: Codable, Equatable {
     var autoExtractTodos = true
     var autoTranscribe = false
     var autoTranscribeEvenWithLiveTranscript = false
-    var liveTranscriptionProviderID: UUID? = ThisMacProvider.id
-    var thisMacCapabilityVersion = 2
-    var thisMacFavorAccuracy = false
-    var thisMacCapabilities: Set<ProviderCapability> = ThisMacProvider.capabilities
+    /// The built-in This Mac provider. Settings always contain it.
+    var thisMac: ServiceProvider {
+        get { providers.first { $0.id == ThisMacProvider.id } ?? ThisMacProvider.record() }
+        set {
+            if let index = providers.firstIndex(where: { $0.id == ThisMacProvider.id }) {
+                providers[index] = newValue
+            }
+            else {
+                providers.insert(newValue, at: 0)
+            }
+        }
+    }
     var liveTranscriptionEnabled: Bool {
-        showLiveTranscript && liveTranscriptionProviderID == ThisMacProvider.id
-            && thisMacCapabilities.contains(.liveTranscription)
+        showLiveTranscript && defaultProviders.liveTranscription == ThisMacProvider.id
+            && thisMac.supports(.liveTranscription)
     }
     var showLiveTranscript = true
     var captureSystemAudio = true
@@ -146,31 +176,22 @@ struct AppSettings: Codable, Equatable {
     var microphoneDevice: MicrophoneDeviceChoice?
     /// A new provider of this kind, with a key unused by current and deleted providers.
     func newProvider(kind: ServiceProviderKind) -> ServiceProvider {
-        ServiceProvider(kind: kind, among: serviceProviders, retired: retiredProviderKeys)
+        ServiceProvider(kind: kind, among: providers, retired: retiredProviderKeys)
     }
 
     private mutating func retireRemovedKeys(_ previous: [ServiceProvider]) {
-        let current = Set(serviceProviders.map(\.key))
+        let current = Set(providers.map(\.key))
         let retired = Set(retiredProviderKeys).union(previous.map(\.key)).subtracting(current)
         if retired != Set(retiredProviderKeys) { retiredProviderKeys = retired.sorted() }
     }
 
     enum CodingKeys: String, CodingKey {
-        // The single switch's key keeps its saved value for the power adapter.
-        case autoDiarizeOnPowerAdapter = "autoDiarize"
-        case autoDiarizeOnBattery
-        case diarizationProviderID = "speakerDiarizationProviderID"
-        case serviceProviders, retiredProviderKeys, transcriptionProviderID, summaryProviderID, searchProviderID,
-            isTextSearchEnabled,
-            searchDefaultsVersion,
-            recognizeSpeakers,
-            initializedProviderCapabilities, explicitlyDisabledFeatures,
+        case connections, providers, retiredProviderKeys, defaultProviders, isTextSearchEnabled,
+            autoDiarizeOnPowerAdapter, autoDiarizeOnBattery, recognizeSpeakers,
+            initializedCapabilities, explicitlyDisabledFeatures, pendingCredentialMoves,
             defaultLanguage, useLastRecordingLanguage, lastRecordingLanguage, autoTranscribe, autoSummarize,
-            autoExtractTodos,
-            autoTranscribeEvenWithLiveTranscript, showLiveTranscript, liveTranscriptionProviderID, thisMacCapabilities,
-            thisMacCapabilityVersion, thisMacFavorAccuracy,
-            captureSystemAudio,
-            captureMicrophone, recordingFormat, automaticVoiceProcessing, microphoneDevice
+            autoExtractTodos, autoTranscribeEvenWithLiveTranscript, showLiveTranscript,
+            captureSystemAudio, captureMicrophone, recordingFormat, automaticVoiceProcessing, microphoneDevice
     }
 
 }
@@ -281,12 +302,22 @@ extension AppSettings {
     init(from decoder: Decoder) throws {
         self.init()
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        serviceProviders = try values.decodeIfPresent([ServiceProvider].self, forKey: .serviceProviders) ?? []
+        // Required: settings saved before connections existed must be migrated, not reinterpreted.
+        connections = try values.decode([ServiceConnection].self, forKey: .connections)
+        providers = try values.decode([ServiceProvider].self, forKey: .providers)
         // Provider keys name library folders, so two providers can never share one.
-        let keys = serviceProviders.map(\.key)
-        guard Set(keys).count == keys.count, ProviderKey.builtIn.isDisjoint(with: keys) else {
+        let keys = providers.map(\.key)
+        let ids = providers.map(\.id) + connections.map(\.id)
+        guard Set(keys).count == keys.count, ProviderKey.reserved.isDisjoint(with: keys), Set(ids).count == ids.count
+        else {
             throw DecodingError.dataCorruptedError(
-                forKey: .serviceProviders, in: values, debugDescription: "Each provider needs its own key.")
+                forKey: .providers, in: values, debugDescription: "Each provider needs its own key and ID.")
+        }
+        guard providers.filter({ $0.kind == .appleSpeech }).map(\.id) == [ThisMacProvider.id],
+            providers.first(where: { $0.id == ThisMacProvider.id })?.key == ProviderKey.thisMac
+        else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .providers, in: values, debugDescription: "Settings need the This Mac provider.")
         }
         let retired = try values.decodeIfPresent([String].self, forKey: .retiredProviderKeys) ?? []
         guard retired.allSatisfy(ProviderKey.isValid) else {
@@ -294,36 +325,24 @@ extension AppSettings {
                 forKey: .retiredProviderKeys, in: values, debugDescription: "Retired provider keys must be valid keys.")
         }
         retiredProviderKeys = Array(Set(retired).subtracting(keys)).sorted()
-        transcriptionProviderID = try values.decodeIfPresent(UUID.self, forKey: .transcriptionProviderID)
-        summaryProviderID = try values.decodeIfPresent(UUID.self, forKey: .summaryProviderID)
-        searchProviderID = try values.decodeIfPresent(UUID.self, forKey: .searchProviderID)
-        isTextSearchEnabled = try values.decodeIfPresent(Bool.self, forKey: .isTextSearchEnabled) ?? false
-        searchDefaultsVersion = try values.decodeIfPresent(Int.self, forKey: .searchDefaultsVersion) ?? 0
-        if searchDefaultsVersion < 1 {
-            if !serviceProviders.contains(where: { $0.kind == .quickSearch }) {
-                serviceProviders.append(newProvider(kind: .quickSearch))
-            }
-            searchDefaultsVersion = 1
+        // Quick Search, Smart Search and Summarization can't be removed; restore them if a file lost them.
+        for kind in [ServiceProviderKind.quickSearch, .smartSearch, .summarization]
+        where !providers.contains(where: { $0.kind == kind }) {
+            providers.append(newProvider(kind: kind))
         }
-        selectSoleSearchProvider()
-        diarizationProviderID = try values.decodeIfPresent(UUID.self, forKey: .diarizationProviderID)
+        defaultProviders = try values.decodeIfPresent(DefaultProviders.self, forKey: .defaultProviders) ?? .init()
+        isTextSearchEnabled = try values.decodeIfPresent(Bool.self, forKey: .isTextSearchEnabled) ?? false
         recognizeSpeakers = try values.decodeIfPresent(Bool.self, forKey: .recognizeSpeakers) ?? false
-        autoDiarizeOnPowerAdapter =
-            try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnPowerAdapter) ?? true
-        // Settings saved before the battery switch keep their single-switch behavior on battery.
-        autoDiarizeOnBattery =
-            try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnBattery) ?? autoDiarizeOnPowerAdapter
+        autoDiarizeOnPowerAdapter = try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnPowerAdapter) ?? true
+        autoDiarizeOnBattery = try values.decodeIfPresent(Bool.self, forKey: .autoDiarizeOnBattery) ?? false
         explicitlyDisabledFeatures =
             try values.decodeIfPresent(Set<String>.self, forKey: .explicitlyDisabledFeatures) ?? []
-        if values.contains(.initializedProviderCapabilities),
-            try !values.decodeNil(forKey: .initializedProviderCapabilities)
-        {
-            initializedProviderCapabilities = try ProviderCapability.decodeActive(
-                from: values.superDecoder(forKey: .initializedProviderCapabilities))
+        if values.contains(.initializedCapabilities) {
+            initializedCapabilities = try ProviderCapability.decodeActive(
+                from: values.superDecoder(forKey: .initializedCapabilities))
         }
-        else {
-            initializedProviderCapabilities = []
-        }
+        pendingCredentialMoves =
+            try values.decodeIfPresent([CredentialMove].self, forKey: .pendingCredentialMoves) ?? []
         defaultLanguage = try values.decodeIfPresent(String.self, forKey: .defaultLanguage) ?? "en"
         useLastRecordingLanguage = try values.decodeIfPresent(Bool.self, forKey: .useLastRecordingLanguage) ?? true
         lastRecordingLanguage = try values.decodeIfPresent(String.self, forKey: .lastRecordingLanguage)
@@ -332,51 +351,42 @@ extension AppSettings {
         autoTranscribe = try values.decodeIfPresent(Bool.self, forKey: .autoTranscribe) ?? false
         autoTranscribeEvenWithLiveTranscript =
             try values.decodeIfPresent(Bool.self, forKey: .autoTranscribeEvenWithLiveTranscript) ?? false
-        liveTranscriptionProviderID = try values.decodeIfPresent(UUID.self, forKey: .liveTranscriptionProviderID)
-        thisMacCapabilities =
-            try values.decodeIfPresent(Set<ProviderCapability>.self, forKey: .thisMacCapabilities)
-            ?? ThisMacProvider.capabilities
-        thisMacFavorAccuracy = try values.decodeIfPresent(Bool.self, forKey: .thisMacFavorAccuracy) ?? false
-        if (try values.decodeIfPresent(Int.self, forKey: .thisMacCapabilityVersion) ?? 1) < 2 {
-            thisMacCapabilities.insert(.transcription)
-        }
         showLiveTranscript = try values.decodeIfPresent(Bool.self, forKey: .showLiveTranscript) ?? true
         captureSystemAudio = try values.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? true
         captureMicrophone = try values.decodeIfPresent(Bool.self, forKey: .captureMicrophone) ?? true
         recordingFormat = try values.decodeIfPresent(RecordingFormat.self, forKey: .recordingFormat) ?? .opus
         automaticVoiceProcessing = try values.decodeIfPresent(Bool.self, forKey: .automaticVoiceProcessing) ?? true
         microphoneDevice = try? values.decodeIfPresent(MicrophoneDeviceChoice.self, forKey: .microphoneDevice)
-        if !values.contains(.explicitlyDisabledFeatures) {
-            let legacyFeatures: [(CodingKeys, WritableKeyPath<AppSettings, Bool>)] = [
-                (.showLiveTranscript, \.showLiveTranscript),
-                (.recognizeSpeakers, \.recognizeSpeakers),
-                (.autoTranscribe, \.autoTranscribe),
-                (.autoSummarize, \.autoSummarize),
-                (.autoExtractTodos, \.autoExtractTodos),
-            ]
-            for (key, path) in legacyFeatures where values.contains(key) && !self[keyPath: path] {
-                recordExplicitFeatureChoice(path, enabled: false)
-            }
-            if values.contains(.recognizeSpeakers), !automaticDiarizationEnabled {
-                recordExplicitFeatureChoice(\.autoDiarizeOnPowerAdapter, enabled: false)
-            }
-        }
-        if !values.contains(.initializedProviderCapabilities) {
-            for capability in ProviderCapability.allCases where selectedProvider(for: capability) != nil {
-                initializedProviderCapabilities.insert(capability)
-            }
-        }
-        if diarizationProviderID == nil,
-            !values.contains(.autoDiarizeOnPowerAdapter) || !initializedProviderCapabilities.contains(.diarization)
-        {
-            let local =
-                serviceProviders.first { $0.kind == .speakerLabeling }
-                ?? newProvider(kind: .speakerLabeling)
-            if !serviceProviders.contains(where: { $0.id == local.id }) { serviceProviders.append(local) }
-            diarizationProviderID = local.id
-            initializedProviderCapabilities.insert(.diarization)
-        }
+    }
 
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(connections, forKey: .connections)
+        try values.encode(providers, forKey: .providers)
+        try values.encode(retiredProviderKeys, forKey: .retiredProviderKeys)
+        try values.encode(defaultProviders, forKey: .defaultProviders)
+        try values.encode(isTextSearchEnabled, forKey: .isTextSearchEnabled)
+        try values.encode(autoDiarizeOnPowerAdapter, forKey: .autoDiarizeOnPowerAdapter)
+        try values.encode(autoDiarizeOnBattery, forKey: .autoDiarizeOnBattery)
+        try values.encode(recognizeSpeakers, forKey: .recognizeSpeakers)
+        try values.encode(initializedCapabilities.map(\.rawValue).sorted(), forKey: .initializedCapabilities)
+        try values.encode(explicitlyDisabledFeatures.sorted(), forKey: .explicitlyDisabledFeatures)
+        if !pendingCredentialMoves.isEmpty {
+            try values.encode(pendingCredentialMoves, forKey: .pendingCredentialMoves)
+        }
+        try values.encode(defaultLanguage, forKey: .defaultLanguage)
+        try values.encode(useLastRecordingLanguage, forKey: .useLastRecordingLanguage)
+        try values.encodeIfPresent(lastRecordingLanguage, forKey: .lastRecordingLanguage)
+        try values.encode(autoTranscribe, forKey: .autoTranscribe)
+        try values.encode(autoSummarize, forKey: .autoSummarize)
+        try values.encode(autoExtractTodos, forKey: .autoExtractTodos)
+        try values.encode(autoTranscribeEvenWithLiveTranscript, forKey: .autoTranscribeEvenWithLiveTranscript)
+        try values.encode(showLiveTranscript, forKey: .showLiveTranscript)
+        try values.encode(captureSystemAudio, forKey: .captureSystemAudio)
+        try values.encode(captureMicrophone, forKey: .captureMicrophone)
+        try values.encode(recordingFormat, forKey: .recordingFormat)
+        try values.encode(automaticVoiceProcessing, forKey: .automaticVoiceProcessing)
+        try values.encodeIfPresent(microphoneDevice, forKey: .microphoneDevice)
     }
 }
 

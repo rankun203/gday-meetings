@@ -50,9 +50,10 @@ private final class SummaryQueueResponseGate: @unchecked Sendable {
         provider.endpoint = origin + "/v2/test"
         provider.apiKey = "fixture-key"
         provider.enabledCapabilities = [.transcription]
-        store.settings.serviceProviders = [provider]
-        store.settings.transcriptionProviderID = provider.id
+        store.settings.addConnected(provider)
+        store.settings.defaultProviders.transcription = provider.id
         store.transcriptionPollDelay = .milliseconds(5)
+        // Saved attempts record the endpoint the provider resolves to.
         return provider
     }
     private func savedAttempt(_ store: MeetingStore, provider: ServiceProvider, title: String) async throws -> UUID {
@@ -180,12 +181,12 @@ private final class SummaryQueueResponseGate: @unchecked Sendable {
         try await server.start()
         defer { server.stop() }
         let store = MeetingStore(dataDirectory: root)
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = server.origin + "/v1"
         provider.model = "fixture"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         store.settings.autoSummarize = true
         var ids: [UUID] = []
         for index in 0..<4 { ids.append(await store.createMeeting(title: "Summary \(index)")) }
@@ -257,7 +258,7 @@ private final class SummaryQueueResponseGate: @unchecked Sendable {
         }
         let recovered = MeetingStore(dataDirectory: root)
         // Test stores do not load Keychain; restore the synthetic credential before recovery runs.
-        recovered.settings.serviceProviders = [provider]
+        recovered.settings.addConnected(provider)
         recovered.transcriptionPollDelay = .milliseconds(1)
         try await waitUntil {
             !recovered.managedTasksLoading && recovered.managedTasks.count == 2

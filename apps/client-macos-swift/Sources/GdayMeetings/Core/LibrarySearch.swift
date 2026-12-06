@@ -1,5 +1,7 @@
+import AppKit
 import Combine
 import Foundation
+import SwiftUI
 
 /// Indexed source locations let search open content without starting playback.
 enum LibrarySearchKind: String, Codable, Sendable { case title, notes, summary, transcript }
@@ -25,22 +27,140 @@ struct LibrarySearchResult: Identifiable, Equatable, Codable, Sendable {
 }
 
 /// The results header after a search finishes, timed from Enter to the final results.
-/// Smart search adds the model turns and searches it used.
+/// Smart Search adds the model turns and searches it used.
 struct SearchCompletionSummary: Equatable, Sendable {
     var matches: Int
     var seconds: Double
     var turns: Int? = nil
     var searches: Int? = nil
+    /// Smart Search stopped by the person; the results are those gathered so far.
+    var stopped = false
 
     func text(locale: Locale = .current) -> String {
         let time = seconds.formatted(.number.precision(.fractionLength(3)).locale(locale)) + " seconds"
-        let found =
-            matches == 0
-            ? "No matches found in \(time)"
-            : "Found \(matches.formatted(.number.locale(locale))) \(matches == 1 ? "match" : "matches") in \(time)"
-        guard let turns, let searches else { return found + "." }
-        return found
-            + ", using \(turns) \(turns == 1 ? "turn" : "turns") and \(searches) \(searches == 1 ? "search" : "searches")."
+        let count = matches.formatted(.number.locale(locale)) + (matches == 1 ? " match" : " matches")
+        guard let turns, let searches else {
+            return matches == 0 ? "No matches found in \(time)." : "Found \(count) in \(time)."
+        }
+        let used = Self.usage(turns: turns, searches: searches)
+        if stopped {
+            return "Stopped after \(used). "
+                + (matches == 0 ? "No matches found so far." : "Showing \(count) found so far.")
+        }
+        return "Searched in \(used), found \(matches == 0 ? "no matches" : count) in \(time)."
+    }
+
+    /// "3 turns and 8 searches", with singular forms.
+    static func usage(turns: Int, searches: Int) -> String {
+        "\(turns) \(turns == 1 ? "turn" : "turns") and \(searches) \(searches == 1 ? "search" : "searches")"
+    }
+}
+
+/// The toolbar search field's provider for this app session. It starts at the General
+/// default each launch, keeps a switch until the app quits, and is never saved.
+@MainActor @Observable final class SearchProviderSwitch {
+    static let shared = SearchProviderSwitch()
+    /// nil follows the General default.
+    private(set) var chosen: SearchProviderChoice?
+    /// The person hid the Smart Search answer during this app session.
+    var answerHidden = false
+
+    func choose(_ choice: SearchProviderChoice, default defaultChoice: SearchProviderChoice) {
+        // Choosing the default again keeps following it, so a later change in General applies.
+        chosen = choice == defaultChoice && chosen == nil ? nil : choice
+    }
+
+    /// The active provider: the session's choice while it is listed, otherwise the default.
+    func active(listed: [SearchProviderChoice], default defaultChoice: SearchProviderChoice) -> SearchProviderChoice {
+        if let chosen, listed.contains(chosen) { return chosen }
+        return defaultChoice
+    }
+
+    /// A provider that left the list, such as Text Search turned off, returns the field to the default.
+    func reconcile(listed: [SearchProviderChoice]) {
+        if let chosen, !listed.contains(chosen) { self.chosen = nil }
+    }
+
+    func reset() {
+        chosen = nil
+        answerHidden = false
+    }
+}
+
+/// Smart Search progress and answer for the results page. Observed separately from the
+/// session, so progress updates re-evaluate only the step list and status line.
+@MainActor @Observable final class SmartSearchModel {
+    private(set) var progress = SmartSearchProgress()
+    private(set) var answer: SmartSearchAnswerPhase = .idle
+    /// Identifies the run, so a view can react to a new search once.
+    private(set) var runID = UUID()
+    /// The list collapses when a search finishes; the choice belongs to that search.
+    var stepsExpanded = true
+    @ObservationIgnored private var announcedTurn = 0
+
+    private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    func reset() {
+        runID = UUID()
+        progress = SmartSearchProgress()
+        answer = .searching
+        stepsExpanded = true
+        announcedTurn = 0
+    }
+
+    func clear() {
+        progress = SmartSearchProgress()
+        answer = .idle
+    }
+
+    /// One coalesced snapshot; Core Animation interpolates the change. The draft goes to
+    /// `answer` and results to the session, so the step list re-evaluates only for its own rows.
+    func apply(_ snapshot: SmartSearchProgress) {
+        if let draft = snapshot.draft, answer != .draft(draft) {
+            let first = answer.shownAnswer == nil
+            withAnimation(reduceMotion ? nil : (first ? .easeInOut(duration: 0.25) : .smooth(duration: 0.2))) {
+                answer = .draft(draft)
+            }
+            if first { Self.announce("First answer shown") }
+        }
+        var steps = snapshot
+        steps.draft = nil
+        steps.results = SmartSearchProvisionalResults()
+        guard steps != progress else { return }
+        let wasWriting = progress.writing
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.2) : .snappy) { progress = steps }
+        if steps.writing != wasWriting, answer.shownAnswer == nil {
+            answer = steps.writing ? .writing(passages: steps.passagesRead) : .searching
+        }
+        announceTurn(steps)
+    }
+
+    func finish(_ result: SmartSearchResult, status: String) {
+        apply(result.progress)
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.25)) { answer = result.answer }
+        // Failed, stopped and limited searches stay expanded so the ending step is visible.
+        if result.progress.phase == .finished {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.35).delay(0.4)) { stepsExpanded = false }
+        }
+        Self.announce(status)
+        if case .ready = result.answer { Self.announce("Answer ready") }
+    }
+
+    private func announceTurn(_ snapshot: SmartSearchProgress) {
+        let turn = snapshot.turns
+        guard turn > announcedTurn else { return }
+        let queries = snapshot.steps.filter { $0.turn == turn && $0.kind == .search }.map(\.title)
+        guard let first = queries.first else { return }
+        announcedTurn = turn
+        let query = first.trimmingCharacters(in: CharacterSet(charactersIn: "“”"))
+        Self.announce(
+            queries.count > 1 ? "Searching for \(query) and \(queries.count - 1) more" : "Searching for \(query)")
+    }
+
+    private static func announce(_ text: String) {
+        var message = AttributedString(text)
+        message.accessibilitySpeechAnnouncementPriority = .low
+        AccessibilityNotification.Announcement(message).post()
     }
 }
 
@@ -126,6 +246,14 @@ final class LibrarySearchSession: ObservableObject {
     @Published private(set) var contentQuery = ""
     @Published private(set) var peopleError: String?
     @Published private(set) var completion: SearchCompletionSummary?
+    /// The provider that ran the current search; Retry and Back to Search Results reuse it.
+    @Published private(set) var provider: SearchProviderChoice = .quick
+    /// Smart Search's step list and answer, observed apart from this session.
+    let smart = SmartSearchModel()
+    /// Smart Search ended with an error; the status line offers Try Again and Quick Search.
+    @Published private(set) var smartFailure: String?
+    private var smartStart: (@MainActor (String, [PeopleNameRecord]) async throws -> SmartSearchRun)?
+    private var smartRun: SmartSearchRun?
     private let peopleResolver: PeopleNameResolver
     private let resolveNames: @Sendable (String, [PeopleNameRecord]) async throws -> PeopleNameResolution
     private var nameTask: Task<Void, Never>?
@@ -195,12 +323,15 @@ final class LibrarySearchSession: ObservableObject {
         nameTask = nil
         task?.cancel()
         task = nil
+        smartRun?.discard()
+        smartRun = nil
         if isLoading { isLoading = false }
     }
     isolated deinit {
         cancelPreparation()
         nameTask?.cancel()
         task?.cancel()
+        smartRun?.discard()
     }
     private func startSubmission() {
         if preparingProviders, error == nil {
@@ -325,6 +456,11 @@ final class LibrarySearchSession: ObservableObject {
     }
     private func startContentSearch() {
         guard !preparingProviders else { return }
+        // Smart Search reads the whole query, names included.
+        if provider == .smart {
+            loadSmart()
+            return
+        }
         guard !contentQuery.isEmpty else {
             isLoading = false
             exhausted = true
@@ -383,6 +519,8 @@ final class LibrarySearchSession: ObservableObject {
         generation = UUID()
         query = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         self.mode = mode
+        provider = .quick
+        discardSmart()
         preparingProviders = true
         coordinator = nil
         results = []
@@ -451,7 +589,7 @@ final class LibrarySearchSession: ObservableObject {
         error = message
         isLoading = false
     }
-    var usesRankedSearch: Bool { coordinator != nil }
+    var usesRankedSearch: Bool { coordinator != nil || provider == .smart }
     var displayResults: [SearchDisplayResult] {
         if usesRankedSearch {
             return rankedResults.compactMap { fused in
@@ -491,6 +629,8 @@ final class LibrarySearchSession: ObservableObject {
         self.excludingTagIDs = excludingTagIDs
         query = trimmed
         mode = .text
+        provider = .text
+        discardSmart()
         preparingProviders = false
         coordinator = nil
         rankedResults = []
@@ -521,6 +661,8 @@ final class LibrarySearchSession: ObservableObject {
         searchLogs = providers.compactMap(\.searchLog)
         query = trimmed
         self.mode = mode
+        provider = .quick
+        discardSmart()
         preparingProviders = false
         self.excludingTagIDs = excludingTagIDs
         coordinator = SearchCoordinator(providers: providers)
@@ -536,10 +678,201 @@ final class LibrarySearchSession: ObservableObject {
         return true
     }
 
+    // MARK: Smart Search
+
+    /// Runs Smart Search on the agent core. `start` prepares the run from the app's
+    /// configuration; progress arrives as coalesced snapshots and results publish once.
+    @discardableResult
+    func submitSmart(
+        _ draft: String, log: SearchLog? = nil,
+        start: @escaping @MainActor (String, [PeopleNameRecord]) async throws -> SmartSearchRun
+    ) -> Bool {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        cancelPreparation()
+        task?.cancel()
+        generation = UUID()
+        startSubmission()
+        searchLogs = log.map { [$0] } ?? []
+        record(
+            .init(
+                kind: "query_submitted", requestID: submissionID, submissionID: submissionID,
+                request: .init(id: submissionID, query: trimmed, mode: .semantic)))
+        query = trimmed
+        mode = .semantic
+        provider = .smart
+        smartStart = start
+        preparingProviders = false
+        coordinator = nil
+        results = []
+        rankedResults = []
+        providerFailures = [:]
+        total = nil
+        exhausted = true
+        error = nil
+        selection = nil
+        scrollOffset = 0
+        discardSmart()
+        smart.reset()
+        isLoading = true
+        resolvePeopleAndLoad()
+        return true
+    }
+
+    /// Stops the agent; the results gathered so far appear when it ends.
+    func stopSmart() {
+        guard provider == .smart, isLoading else { return }
+        if let smartRun {
+            smartRun.stop()
+            return
+        }
+        // Still preparing (People names, Quick Search, the run itself): end now. A new
+        // generation makes any run that finishes preparing afterwards discard itself.
+        nameTask?.cancel()
+        nameTask = nil
+        task?.cancel()
+        generation = UUID()
+        finishSmart(
+            SmartSearchResult(
+                ending: .stopped, results: [], answer: .stopped, progress: smart.progress,
+                outcome: AgentOutcome(ending: .cancelled)))
+    }
+
+    var isSmartSearchRunning: Bool { provider == .smart && isLoading }
+
+    private func discardSmart() {
+        smartRun?.discard()
+        smartRun = nil
+        smartFailure = nil
+        if provider != .smart { smart.clear() }
+    }
+
+    private func loadSmart() {
+        guard let start = smartStart else { return }
+        task?.cancel()
+        smartRun?.discard()
+        smartRun = nil
+        generation = UUID()
+        let generation = generation
+        smart.reset()
+        smartFailure = nil
+        rankedResults = []
+        total = nil
+        error = nil
+        isLoading = true
+        let query = query
+        let people = peopleResolution.candidates.filter { peopleResolution.unambiguousPeople.contains($0.personID) }
+            .map { PeopleNameRecord(id: $0.personID, name: $0.name) }
+        let submission = submissionID
+        task = Task { [weak self] in
+            let run: SmartSearchRun
+            do { run = try await start(query, people) }
+            catch {
+                guard let self, !Task.isCancelled, generation == self.generation else { return }
+                smartFailure = error.localizedDescription
+                self.error = error.localizedDescription
+                smart.clear()
+                isLoading = false
+                return
+            }
+            // Holds the session only between awaits, so a released session can still deinit.
+            guard !Task.isCancelled, self?.attachSmart(run, generation: generation) == true else {
+                run.discard()
+                return
+            }
+            // A cancelled consumer ends the stream, which discards the run.
+            var shownResults = 0
+            for await snapshot in run.progress {
+                guard let self, generation == self.generation else { return }
+                smart.apply(snapshot)
+                // Results show as soon as searches return them; the final ranking replaces them.
+                if snapshot.results.revision != shownResults {
+                    shownResults = snapshot.results.revision
+                    showProvisional(snapshot.results.results)
+                }
+            }
+            let result = await run.result.value
+            guard let self, !Task.isCancelled, generation == self.generation, submission == submissionID else {
+                return
+            }
+            finishSmart(result)
+        }
+    }
+
+    private func showProvisional(_ results: [FusedSearchResult]) {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        withAnimation(reduceMotion ? nil : .snappy) { rankedResults = results }
+        total = results.count
+    }
+
+    private func attachSmart(_ run: SmartSearchRun, generation: UUID) -> Bool {
+        guard generation == self.generation else { return false }
+        smartRun = run
+        return true
+    }
+
+    private func finishSmart(_ result: SmartSearchResult) {
+        smartRun = nil
+        rankedResults = result.results
+        total = result.results.count
+        isLoading = false
+        let turns = result.progress.turns
+        let searches = result.progress.searches
+        switch result.ending {
+        case .failed(let message):
+            smartFailure = message
+            let status =
+                "Couldn’t finish Smart Search after \(SearchCompletionSummary.usage(turns: turns, searches: searches))."
+            // Without results the page shows the error itself, with its recovery actions.
+            if result.results.isEmpty { error = message }
+            smart.finish(result, status: status)
+        case .stopped:
+            completion = .init(
+                matches: result.results.count, seconds: SearchLog.milliseconds(since: searchStarted) / 1000,
+                turns: turns, searches: searches, stopped: true)
+            smart.finish(result, status: completion?.text() ?? "")
+        case .finished, .limit:
+            completion = .init(
+                matches: result.results.count, seconds: SearchLog.milliseconds(since: searchStarted) / 1000,
+                turns: turns, searches: searches)
+            smart.finish(result, status: completion?.text() ?? "")
+        }
+        recordDisplay(isFinal: true)
+        recordSmart(result)
+    }
+
+    /// Counts only: the search log never stores answer text.
+    private func recordSmart(_ result: SmartSearchResult) {
+        let outcome = result.outcome
+        var counts: [String: String] = [
+            "ending": String(describing: outcome.ending), "turns": String(outcome.turns),
+            "toolCalls": String(outcome.toolCalls), "searches": String(result.progress.searches),
+            "inputTokens": String(outcome.usage.inputTokens), "outputTokens": String(outcome.usage.outputTokens),
+            "cachedInputTokens": String(outcome.usage.cachedInputTokens), "mode": outcome.mode.rawValue,
+            "passagesRead": String(result.progress.passagesRead),
+        ]
+        if case .ready(let answer) = result.answer {
+            counts["answerPoints"] = String(answer.points.count)
+            counts["answerCitations"] = String(answer.points.reduce(0) { $0 + $1.citations.count })
+            counts["droppedCitations"] = String(answer.droppedCitations)
+        }
+        record(
+            .init(
+                kind: "smart_search_finished", requestID: submissionID, submissionID: submissionID,
+                configuration: counts,
+                timingsMS: [
+                    "agent": Double(outcome.duration / .milliseconds(1)),
+                    "sinceSubmission": SearchLog.milliseconds(since: submissionStarted),
+                ]))
+    }
+
     func retry() {
         searchStarted = .now
         completion = nil
-        if coordinator != nil {
+        if provider == .smart {
+            loadSmart()
+        }
+        else if coordinator != nil {
             loadRanked()
         }
         else {

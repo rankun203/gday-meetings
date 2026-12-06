@@ -7,6 +7,7 @@ struct GdayMeetingsApp: App {
     @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.librarySearchAction) private var librarySearchAction
     @FocusedValue(\.newMeetingNotesAction) private var newMeetingNotesAction
+    @FocusedValue(\.answerInspector) private var answerInspector
     @NSApplicationDelegateAdaptor(MeetingsAppDelegate.self) private var delegate
     /// Held without observing: the scene, commands, and menu bar extra read `commands`, so
     /// unrelated library publishes don't rebuild them.
@@ -46,6 +47,13 @@ struct GdayMeetingsApp: App {
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
             SidebarCommands()
+            CommandGroup(after: .sidebar) {
+                // Smart Search's answer inspector, also in the Search Results toolbar.
+                Button(answerInspector?.isPresented == true ? "Hide Answer" : "Show Answer") {
+                    answerInspector?.toggle()
+                }
+                .disabled(answerInspector == nil)
+            }
             CommandGroup(after: .textEditing) {
                 Button("Find Meetings…") { librarySearchAction?() }
                     .keyboardShortcut("f", modifiers: .command)

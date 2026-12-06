@@ -111,7 +111,7 @@ struct LiveTranscriptTests {
     }
 
     @Test func testOldSettingsDefaultToLiveTranscript() throws {
-        #expect(try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)).showLiveTranscript)
+        #expect(try AppSettings.decoding("{}").showLiveTranscript)
     }
     @Test func recordingSummaryUsesSemanticAvailability() {
         let fallback = RecordingMicrophoneStatus(

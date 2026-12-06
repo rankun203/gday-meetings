@@ -52,6 +52,8 @@ protocol AgentTool: Sendable {
 
 extension AgentTool {
     var name: String { spec.name }
+    /// Whether the loop reports this tool's arguments while the model writes them.
+    var streamsArguments: Bool { capability == .finish }
     func summarize(_ arguments: AgentJSON) -> String { name }
 }
 
@@ -121,30 +123,63 @@ enum AgentSchema {
     }
 }
 
+/// A finish argument problem. With `repaired`, the run accepts the repaired arguments
+/// when no turn remains, instead of ending without an answer.
+struct AgentFinishRejection: LocalizedError, Equatable {
+    let message: String
+    var repaired: AgentJSON? = nil
+    var errorDescription: String? { message }
+}
+
 /// The task-specific final answer. The schema is the finish tool's arguments.
 struct AgentFinishTool: AgentTool {
     let spec: AgentToolSpec
-    /// Task-specific checks, such as that each cited meeting exists. A thrown `AgentToolError`
-    /// goes back to the model, which corrects its answer in the next turn.
-    let validate: (@Sendable (AgentJSON) throws -> Void)?
+    /// Task-specific checks, such as that each cited meeting exists. Returns the arguments to
+    /// accept, possibly normalized. A thrown `AgentToolError` or `AgentFinishRejection` goes back
+    /// to the model, which corrects its answer in the next turn; on the last turn a rejection's
+    /// repaired arguments are accepted instead.
+    let check: (@Sendable (AgentJSON) throws -> AgentJSON)?
     var capability: AgentToolCapability { .finish }
 
     init(description: String, parameters: AgentJSON, validate: (@Sendable (AgentJSON) throws -> Void)? = nil) {
         spec = AgentToolSpec(name: "finish", description: description, parameters: parameters)
-        self.validate = validate
+        if let validate {
+            check = { @Sendable arguments in
+                try validate(arguments)
+                return arguments
+            }
+        }
+        else {
+            check = nil
+        }
+    }
+
+    init(description: String, parameters: AgentJSON, check: @escaping @Sendable (AgentJSON) throws -> AgentJSON) {
+        spec = AgentToolSpec(name: "finish", description: description, parameters: parameters)
+        self.check = check
     }
 
     func summarize(_ arguments: AgentJSON) -> String { "finish" }
 
-    /// Validates required top-level fields; the loop ends the run with these arguments.
     func execute(_ arguments: AgentJSON) async throws -> AgentToolResult {
+        try await finish(arguments, lastChance: false)
+    }
+
+    /// Validates required top-level fields and the task's checks; the loop ends the run with the result's payload.
+    func finish(_ arguments: AgentJSON, lastChance: Bool) async throws -> AgentToolResult {
         guard case .object(let object) = arguments else { throw AgentToolError("Arguments must be an object.") }
         let required = spec.parameters["required"]?.arrayValue?.compactMap(\.stringValue) ?? []
         let missing = required.filter { object[$0] == nil }
         guard missing.isEmpty else {
             throw AgentToolError("Missing \(missing.joined(separator: ", ")).")
         }
-        try validate?(arguments)
-        return AgentToolResult(text: "Done.", summary: "Finished", payload: arguments)
+        var accepted = arguments
+        if let check {
+            do { accepted = try check(arguments) }
+            catch let rejection as AgentFinishRejection where lastChance && rejection.repaired != nil {
+                accepted = rejection.repaired ?? arguments
+            }
+        }
+        return AgentToolResult(text: "Done.", summary: "Finished", payload: accepted)
     }
 }

@@ -14,18 +14,8 @@ struct ProviderReadinessRow: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 3) {
-                Label(
-                    provider.name,
-                    systemImage: provider.kind.systemImage
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                if !provider.isEnabled || provider.name != provider.kind.title {
-                    Text(provider.isEnabled ? provider.kind.title : "Disabled")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            SidebarItemLabel(
+                title: provider.name, subtitle: provider.sidebarSubtitle, systemImage: provider.kind.systemImage)
             Spacer(minLength: 0)
             if !issues.isEmpty {
                 Button {
@@ -65,5 +55,56 @@ struct ProviderReadinessDetails: View {
             Button("Open Provider Settings", action: showModels)
         }
         .padding(16).frame(width: 320, alignment: .leading)
+    }
+}
+
+/// A sidebar title with an optional subtitle aligned under the title, to the right of the icon.
+struct SidebarItemLabel: View {
+    let title: String
+    let subtitle: String?
+    let systemImage: String
+
+    var body: some View {
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).fixedSize(horizontal: false, vertical: true)
+                if let subtitle {
+                    // Hierarchical, so a selected row shows it in the selection's secondary color.
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } icon: {
+            Image(systemName: systemImage)
+        }
+    }
+}
+
+extension ServiceProvider {
+    /// What the provider does, such as "Live and Recorded Transcription", or Disabled.
+    /// Nil when it would repeat the name.
+    var sidebarSubtitle: String? {
+        guard isEnabled else { return "Disabled" }
+        var parts: [String] = []
+        let live = enabledCapabilities.contains(.liveTranscription)
+        let recorded = enabledCapabilities.contains(.transcription)
+        if live, recorded {
+            parts.append("Live and Recorded Transcription")
+        }
+        else if live {
+            parts.append("Live Transcription")
+        }
+        else if recorded {
+            parts.append(kind == .appleSpeech ? "Recorded Transcription" : "Transcription")
+        }
+        for capability in [ProviderCapability.diarization, .summarization, .search]
+        where enabledCapabilities.contains(capability) {
+            parts.append(capability.title)
+        }
+        let summary =
+            parts.isEmpty
+            ? "No Capabilities"
+            : parts.count == 1 ? parts[0] : parts.dropLast().joined(separator: ", ") + " and " + parts.last!
+        return summary == name ? nil : summary
     }
 }

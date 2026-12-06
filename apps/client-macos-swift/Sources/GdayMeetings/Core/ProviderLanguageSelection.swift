@@ -2,13 +2,13 @@ import Foundation
 
 extension MeetingStore {
     func languageIdentity(for providerID: UUID?) -> ProviderLanguageIdentity? {
-        guard let provider = settings.serviceProviders.first(where: { $0.id == providerID }) else { return nil }
+        guard let provider = settings.resolvedProvider(providerID) else { return nil }
         return ProviderLanguageIdentity(provider: provider)
     }
 
     /// Reads built-in or cached provider support only; never sends a request.
     func languageState(for providerID: UUID?) -> ProviderLanguageState {
-        guard let provider = settings.serviceProviders.first(where: { $0.id == providerID }) else { return .idle }
+        guard let provider = settings.resolvedProvider(providerID) else { return .idle }
         if let catalog = ProviderLanguageService.builtInCatalog(for: provider) { return .builtIn(catalog) }
         let identity = ProviderLanguageIdentity(provider: provider)
         if let transient = providerLanguageStates[identity] { return transient }
@@ -27,7 +27,7 @@ extension MeetingStore {
     /// Loads the provider's current list when the person chooses Load Languages.
     /// Providers with a built-in list are never asked.
     func refreshProviderLanguages(providerID: UUID?) async {
-        guard let provider = settings.serviceProviders.first(where: { $0.id == providerID }),
+        guard let provider = settings.resolvedProvider(providerID),
             ProviderLanguageService.builtInCatalog(for: provider) == nil
         else { return }
         _ = try? await resolveProviderLanguages(provider, refresh: true)
@@ -37,7 +37,7 @@ extension MeetingStore {
         -> ProviderLanguageCatalog
     {
         guard let identity = languageIdentity(for: provider.id),
-            settings.serviceProviders.first(where: { $0.id == provider.id }) == provider
+            settings.resolvedProvider(provider.id) == provider
         else {
             throw ServiceError("The provider settings changed. Load its languages again.")
         }
@@ -69,7 +69,7 @@ extension MeetingStore {
                     fetchedAt: Date()),
                 // Entries saved for RunPod before its list was built in are dropped here.
                 keeping: Set(
-                    settings.serviceProviders.filter { ProviderLanguageService.builtInCatalog(for: $0) == nil }
+                    settings.providers.filter { ProviderLanguageService.builtInCatalog(for: $0) == nil }
                         .map(\.id)))
             providerLanguageStates.removeValue(forKey: identity)
             return catalog

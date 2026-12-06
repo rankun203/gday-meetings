@@ -4,10 +4,7 @@ import Testing
 @testable import GdayMeetings
 
 struct SummaryImageTests {
-    @Test func capabilityRequiresExplicitMetadataOrScopedOverride() throws {
-        var provider = ServiceProvider(kind: .openAICompatible)
-        provider.endpoint = "https://models.example.invalid/v1"
-        provider.model = "vision-example"
+    @Test func capabilityRequiresExplicitMetadataOrSavedConnectionFact() throws {
         let models = try ProviderModelList.parse([
             "data": [
                 ["id": "vision-example", "architecture": ["input_modalities": ["text", "image"]]],
@@ -15,19 +12,23 @@ struct SummaryImageTests {
                 ["id": "unknown-example"],
             ]
         ])
-        #expect(SummaryImageSupport.resolve(provider, models: models) == true)
-        provider.model = "text-example"
-        #expect(SummaryImageSupport.resolve(provider, models: models) == false)
-        provider.model = "unknown-example"
-        #expect(SummaryImageSupport.resolve(provider, models: models) == nil)
-        provider.summaryImageOverride = .init(endpoint: provider.endpoint, model: provider.model, supported: true)
-        let restored = try JSONDecoder().decode(ServiceProvider.self, from: JSONEncoder().encode(provider))
-        #expect(SummaryImageSupport.resolve(restored, models: []) == true)
-        provider.model = "other-example"
-        #expect(SummaryImageSupport.resolve(provider, models: []) == nil)
-        provider.model = "unknown-example"
-        provider.endpoint = "https://other.example.invalid/v1"
-        #expect(SummaryImageSupport.resolve(provider, models: []) == nil)
+        #expect(SummaryImageSupport.resolve(saved: nil, model: "vision-example", models: models) == true)
+        #expect(SummaryImageSupport.resolve(saved: nil, model: "text-example", models: models) == false)
+        #expect(SummaryImageSupport.resolve(saved: nil, model: "unknown-example", models: models) == nil)
+        #expect(SummaryImageSupport.resolve(saved: false, model: "vision-example", models: models) == false)
+        // A saved fact applies to one endpoint and model on its connection.
+        var connection = ServiceConnection(kind: .openAICompatible)
+        connection.endpoint = "https://models.example.invalid/v1"
+        connection.model = "unknown-example"
+        connection.setImageSupport(true, endpoint: connection.endpoint, model: "unknown-example")
+        let restored = try JSONDecoder().decode(ServiceConnection.self, from: JSONEncoder().encode(connection))
+        #expect(restored.imageSupport(endpoint: connection.endpoint, model: "unknown-example") == true)
+        #expect(restored.imageSupport(endpoint: connection.endpoint, model: "other-example") == nil)
+        #expect(restored.imageSupport(endpoint: "https://other.example.invalid/v1", model: "unknown-example") == nil)
+        var settings = AppSettings()
+        settings.connections = [restored]
+        let provider = settings.resolved(settings.providers.first { $0.kind == .summarization }!)
+        #expect(settings.imageSupport(for: provider) == true)
         let legacy = Data(#"{"id":"legacy","name":null}"#.utf8)
         #expect(try JSONDecoder().decode(ProviderModel.self, from: legacy).inputModalities == nil)
     }
@@ -91,10 +92,13 @@ struct SummaryImageTests {
         var meeting = try #require(store.meeting(id: id))
         let path = try NotesImageStore.write(helper.png(), filename: "diagram.png", directory: store.directory(for: id))
         meeting.notes = "![Diagram](\(path)) <!-- gday:t=0:12 -->"
-        var provider = ServiceProvider(kind: .openAICompatible)
-        provider.endpoint = server.origin + "/v1"
-        provider.model = "fixture"
-        provider.summaryImageOverride = .init(endpoint: provider.endpoint, model: provider.model, supported: true)
+        var connection = ServiceConnection(kind: .openAICompatible)
+        connection.endpoint = server.origin + "/v1"
+        connection.model = "fixture"
+        connection.setImageSupport(true, endpoint: connection.endpoint, model: connection.model)
+        store.settings.connections = [connection]
+        let summarization = try #require(store.settings.providers.first { $0.kind == .summarization })
+        let provider = store.settings.resolved(summarization)
         let messages = try await store.summaryMessages(provider: provider, meeting: meeting)
         #expect(messages[1].images?.count == 1)
         #expect(messages[1].content.contains("[0:12]"))
@@ -108,7 +112,7 @@ struct SummaryImageTests {
             let parts = try #require(sent[1]["content"] as? [[String: Any]])
             #expect(parts.contains { $0["type"] as? String == "image_url" })
         }
-        provider.summaryImageOverride = .init(endpoint: provider.endpoint, model: provider.model, supported: false)
+        store.settings.connections[0].setImageSupport(false, endpoint: connection.endpoint, model: connection.model)
         let text = try await store.summaryMessages(provider: provider, meeting: meeting)
         #expect(text.allSatisfy { $0.images == nil })
         #expect(text.last?.content.contains("No images are attached") == true)

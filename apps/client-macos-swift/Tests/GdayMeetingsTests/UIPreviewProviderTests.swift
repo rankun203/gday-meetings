@@ -5,7 +5,7 @@ import Testing
 
 struct UIPreviewProviderTests {
     @Test func explicitConfigurationConnectsProviderDependency() throws {
-        let providers = try UIPreview.testProviders(
+        let test = try UIPreview.testProviders(
             configuration: """
                 # Test-only values
                 RUNPOD_ENDPOINT_URL = "https://example.invalid/v2/test"
@@ -13,14 +13,16 @@ struct UIPreviewProviderTests {
                 FILE_DROP_URL=https://files.example.invalid
                 FILE_DROP_API_KEY=test-filedrop-key
                 """)
-        let runpod = try #require(providers.first { $0.kind == .runpod })
-        let filedrop = try #require(providers.first { $0.kind == .filedrop })
+        var settings = AppSettings()
+        settings.connections = test.connections
+        settings.providers.append(test.runpod)
+        let filedrop = try #require(test.connections.first { $0.kind == .filedrop })
+        let runpod = settings.resolved(test.runpod)
         #expect(runpod.uploadProviderID == filedrop.id)
         #expect(runpod.supports(.transcription))
         #expect(runpod.supports(.diarization))
-        #expect(filedrop.supports(.fileTransfer))
         #expect(runpod.endpoint == "https://example.invalid/v2/test")
-        let encoded = String(decoding: try JSONEncoder().encode(providers), as: UTF8.self)
+        let encoded = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
         #expect(!encoded.contains("test-runpod-key"))
         #expect(!encoded.contains("test-filedrop-key"))
     }

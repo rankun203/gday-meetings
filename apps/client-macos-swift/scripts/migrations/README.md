@@ -62,6 +62,39 @@ Apply refuses to run while Gday Meetings is open or while `.document-transaction
 
 `settings.json` stays 0600 and each file is replaced atomically. After applying, it checks that nothing is left to change. A repeated run reports that no migration is needed. If a run stops partway, keep the app closed and apply again with a new backup folder; each step checks what it finds and skips work already done.
 
+# Connections and providers
+
+Use `settings_connections.py` after the Quick Search migration. It splits the providers in `settings.json` into connections, which hold endpoints and API keys, and providers, which describe how each feature is done. It requires Python 3.10 or later and uses only the standard library. Quit every copy of Gday Meetings first and keep it closed until the command finishes.
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/settings_connections.py \
+  "$HOME/.local/share/com.gdaymeetings.macos"
+```
+
+The default is a dry run that lists each change. Apply with a new backup folder outside the library:
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/settings_connections.py \
+  "$HOME/.local/share/com.gdaymeetings.macos" \
+  --apply --backup "$HOME/.local/share/gday-meetings-backups/before-connections"
+```
+
+Apply refuses to run while Gday Meetings is open or while `.document-transaction` holds an interrupted save. It copies every file it will change into the backup folder and verifies the copies before changing anything. Then it:
+
+- Turns OpenAI-compatible and Filedrop providers into connections with the same ID, name, endpoint and model. An image support choice becomes a model fact on the connection.
+- Keeps each RunPod and Gday Meetings website provider, with its ID, name and capabilities, and gives it a new connection with the endpoint and upload choice.
+- Creates one Summarization provider, which can switch connection and model. It takes the ID, Summary Prompt, Summarization switch and connection of the default OpenAI-compatible provider, or the first one when none is the default, and that connection gets a new ID. Other OpenAI-compatible providers stay as connections; the summary lists any Summary Prompt that is not kept. Without an OpenAI-compatible provider, the Summarization provider uses the connection automatically.
+- Gives providers keys that name their kind, such as `this-mac`, `quick-search` and `summarization`. RunPod Transcription, which a library can hold more than once, gets `runpod-transcription-<hex>`, with 6 hex digits from the provider ID.
+- Adds This Mac as a provider record and a Smart Search provider that uses the connection automatically. Defaults move to `defaultProviders`, and `autoDiarize` becomes `autoDiarizeOnPowerAdapter`. Settings from earlier versions get the choices the earlier app inferred while reading them.
+- Moves `providers/<old key>/` to `providers/<new key>/` in each meeting and in the library for every changed key, and updates `providerKey` in every JSON file of each meeting, such as summary records, transcriptions, summary histories and `content.json`. The folders of every former OpenAI-compatible provider merge into `providers/summarization/`. A record found in more than one of them is kept once when the copies are identical after the update; when they differ, the command stops before changing anything and names both files.
+- Updates `providerID` values that name another former OpenAI-compatible provider, in `tasks.jsonl` and in finished summary records, to the Summarization provider. Other references stay unchanged.
+- Stops before changing anything while unfinished summary tasks (queued, running or paused) use an OpenAI-compatible provider other than the default. Their requests were prepared for that provider's connection and must not run on another one. The message gives counts only; open the app, let them finish or cancel them, quit, then run again. A cancelled or discarded prepared request doesn't block; it moves with its folder and keeps its provider ID, so it can never be sent to another connection.
+- Moves library-wide `providers/<key>/` folders of providers that became connections, such as the cached model list, to `.archive/providers/<key>/`.
+
+API keys never pass through the command. When a key's owner gets a new ID, `settings.json` lists the move in `pendingCredentialMoves`. Open Gday Meetings once after applying: on launch it moves each listed Keychain item to the new connection and removes the list. These are items Gday Meetings created, so macOS does not ask for permission. If a move fails, the app keeps the list, reports the error, and tries again on the next launch.
+
+Folders and records change first and `settings.json` last, so a current `settings.json` marks a finished run. `settings.json` stays 0600 and each file is replaced atomically. After applying, it checks that nothing is left to change. A repeated run reports that no migration is needed. If a run stops partway, keep the app closed and apply again with a new backup folder; each step checks what it finds and skips work already done.
+
 # Saved transcript arrays to JSONL
 
 Use `transcript_jsonl.py` to convert the local `transcript.json` segment arrays used before the canonical JSONL change. This is an explicit maintenance command, not an automatic app migration. It requires Python 3.10 or later and uses only the standard library.

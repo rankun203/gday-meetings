@@ -133,20 +133,21 @@ import Testing
         second.id = UUID()
         second.name = "Second"
         second.endpoint = "https://second.example"
-        store.settings.serviceProviders = [first, second]
-        store.settings.thisMacCapabilities = []
-        store.settings.transcriptionProviderID = first.id
+        store.settings.addConnected(first)
+        store.settings.addConnected(second)
+        store.settings.thisMac.enabledCapabilities = []
+        store.settings.defaultProviders.transcription = first.id
         let id = await store.createMeeting(title: "Manual choice")
         var meeting = try #require(store.meetings.first)
         #expect(store.eligibleTranscriptionProviders.map(\.id) == [first.id, second.id])
         #expect(try store.transcriptionProvider(for: meeting, providerID: second.id).id == second.id)
-        #expect(store.settings.transcriptionProviderID == first.id)
+        #expect(store.settings.defaultProviders.transcription == first.id)
         meeting.transcriptionAttempt = .init(provider: second, meeting: meeting)
         await store.updateMeeting(meeting)
         #expect(try store.transcriptionProvider(for: meeting).id == second.id)
         #expect(throws: (any Error).self) { try store.transcriptionProvider(for: meeting, providerID: first.id) }
         await #expect(throws: (any Error).self) { try await store.transcribeWithProvider(id: id, provider: first) }
         #expect(store.meetings.first?.transcriptionAttempt?.providerID == second.id)
-        #expect(store.settings.transcriptionProviderID == first.id)
+        #expect(store.settings.defaultProviders.transcription == first.id)
     }
 }

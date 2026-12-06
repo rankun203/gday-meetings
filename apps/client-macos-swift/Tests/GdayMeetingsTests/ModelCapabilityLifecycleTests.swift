@@ -169,11 +169,11 @@ struct ModelCapabilityLifecycleTests {
         }
         let provider = ServiceProvider(kind: .quickSearch)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         health.seed(providerID: provider.id, capability: .search, health: .ready)
         // A separate nonseeded provider exercises real validation publication.
         let other = ServiceProvider(kind: .quickSearch)
-        settings.serviceProviders.append(other)
+        settings.providers.append(other)
         let snapshot = settings
         let first = Task { await health.checkProvider(providerID: other.id, settings: snapshot) }
         while continuation == nil { await Task.yield() }

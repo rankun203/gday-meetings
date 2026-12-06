@@ -16,22 +16,23 @@ extension MeetingStore {
     }
 
     var eligibleTranscriptionProviders: [ServiceProvider] {
-        ([ThisMacProvider.transcriptionProvider(settings: settings)] + settings.serviceProviders).filter {
-            ProviderConfigurationEligibility.canSelect($0, for: .transcription, providers: settings.serviceProviders)
-        }
+        settings.providers.filter {
+            ProviderConfigurationEligibility.canSelect($0, for: .transcription, settings: settings)
+        }.map(settings.resolved)
     }
 
     func transcriptionProvider(for meeting: Meeting, providerID requestedID: UUID? = nil) throws -> ServiceProvider {
         if let attempt = meeting.transcriptionAttempt, let requestedID, requestedID != attempt.providerID {
             throw ServiceError("Resume or discard the pending transcription before choosing another provider.")
         }
-        let providerID = meeting.transcriptionAttempt?.providerID ?? requestedID ?? settings.transcriptionProviderID
-        guard let providerID,
-            let provider = providerID == ThisMacProvider.id
-                ? ThisMacProvider.transcriptionProvider(settings: settings)
-                : settings.serviceProviders.first(where: { $0.id == providerID })
-        else {
+        let providerID =
+            meeting.transcriptionAttempt?.providerID ?? requestedID ?? settings.defaultProviders.transcription
+        guard let providerID, let provider = settings.resolvedProvider(providerID) else {
             throw ServiceError("Choose a transcription provider in Settings → General.")
+        }
+        // Only complete providers run; an incomplete one stays saved for the person to finish.
+        if let stored = settings.provider(providerID), let issue = settings.connectionIssue(for: stored) {
+            throw ServiceError(issue)
         }
         guard provider.supports(.transcription) else {
             throw ServiceError("Enable Transcription for \(provider.name) in Service Providers.")
@@ -47,12 +48,13 @@ extension MeetingStore {
         return provider
     }
 
+    /// The resolved Summarization provider: its connection's endpoint, key and model fill what it leaves empty.
     func summaryProvider(providerID: UUID? = nil) throws -> OpenAISummaryProvider {
-        guard let id = providerID ?? settings.summaryProviderID,
-            let provider = settings.serviceProviders.first(where: { $0.id == id }),
-            provider.kind == .openAICompatible, provider.supports(.summarization)
-        else { throw ServiceError("Choose and enable a summary provider in Settings → General.") }
-        return OpenAISummaryProvider(provider: provider)
+        guard let id = providerID ?? settings.defaultProviders.summarization,
+            let stored = settings.provider(id), stored.kind == .summarization, stored.supports(.summarization)
+        else { throw ServiceError("Choose and enable a Summarization provider in Settings → General.") }
+        if let issue = settings.connectionIssue(for: stored) { throw ServiceError(issue) }
+        return OpenAISummaryProvider(provider: settings.resolved(stored))
     }
     /// Called only after a transcript has been committed to the local library.
     func scheduleAutomaticSummary(id: UUID) {

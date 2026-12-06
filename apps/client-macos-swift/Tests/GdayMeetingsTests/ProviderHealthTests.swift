@@ -9,8 +9,8 @@ import Testing
     @Test func appleProviderPanelReceivesBothCapabilityResultsWithoutGeneralSelection() async {
         let health = ProviderHealthStore { _, _, _ in .ready }
         var settings = AppSettings()
-        settings.transcriptionProviderID = nil
-        settings.liveTranscriptionProviderID = nil
+        settings.defaultProviders.transcription = nil
+        settings.defaultProviders.liveTranscription = nil
         _ = await health.checkProvider(providerID: ThisMacProvider.id, settings: settings)
         for capability in [ProviderCapability.transcription, .liveTranscription] {
             #expect(health.validationState(providerID: ThisMacProvider.id, capability: capability) == .ready)
@@ -73,7 +73,7 @@ import Testing
     @Test func disabledOrUnsupportedAppleCapabilitySkipsSpeechChecks() async {
         for capability in [ProviderCapability.transcription, .liveTranscription, .summarization] {
             var settings = AppSettings()
-            settings.thisMacCapabilities = []
+            settings.thisMac.enabledCapabilities = []
             let result = await ThisMacProvider.health(
                 for: capability, settings: settings,
                 speechAvailable: {
@@ -101,12 +101,12 @@ import Testing
             await withCheckedContinuation { continuation = $0 }
         }
         var settings = AppSettings()
-        let provider = ServiceProvider(kind: .openAICompatible)
-        settings.serviceProviders = [provider]
+        let provider = ServiceProvider(kind: .summarization)
+        settings.providers = [ThisMacProvider.record(), provider]
         let original = settings
         let task = Task { await health.check(providerID: provider.id, capability: .summarization, settings: original) }
         while continuation == nil { await Task.yield() }
-        settings.serviceProviders[0].endpoint = "https://example.invalid/v1"
+        settings.providers[1].endpoint = "https://example.invalid/v1"
         health.invalidateChangedConfiguration(settings: settings)
         continuation?.resume(returning: .ready)
         _ = await task.value
@@ -119,25 +119,27 @@ import Testing
             contacted.append(id)
             return .ready
         }
-        let provider = ServiceProvider(kind: .openAICompatible)
-        let upload = ServiceProvider(kind: .filedrop)
+        let provider = ServiceProvider(kind: .summarization)
+        let upload = ServiceConnection(kind: .filedrop)
         var current = AppSettings()
-        current.serviceProviders = [provider, upload]
+        current.providers = [ThisMacProvider.record(), provider]
+        current.connections = [upload]
         let old = current
-        current.serviceProviders[0].endpoint = "https://example.invalid/new"
+        current.providers[1].endpoint = "https://example.invalid/new"
         _ = await health.check(providerID: provider.id, capability: .summarization, settings: current)
-        let dependency = await health.checkDependency(providerID: upload.id, capability: .fileTransfer, settings: old)
+        // The old settings no longer match, so the upload connection is never contacted.
+        let dependency = await health.checkConnectionDependency(upload.id, settings: old)
         #expect(!dependency.isReady)
         #expect(contacted == [provider.id])
         #expect(health.state(providerID: provider.id, capability: .summarization) == .ready)
-        #expect(health.state(providerID: upload.id, capability: .fileTransfer) == .checking)
+        #expect(health.connectionResults[upload.id] == nil)
     }
 
     @Test func providerCapabilitySequenceCannotRestoreOldConfiguration() async {
         var pending: CheckedContinuation<ProviderHealth, Never>?
         var contacted: [UUID] = []
         let provider = ServiceProvider(kind: .runpod)
-        let other = ServiceProvider(kind: .openAICompatible)
+        let other = ServiceProvider(kind: .summarization)
         let health = ProviderHealthStore { id, _, _ in
             contacted.append(id)
             if id == provider.id && pending == nil {
@@ -146,11 +148,11 @@ import Testing
             return .ready
         }
         var settings = AppSettings()
-        settings.serviceProviders = [provider, other]
+        settings.providers = [ThisMacProvider.record(), provider, other]
         let old = settings
         let task = Task { await health.checkProvider(providerID: provider.id, settings: old) }
         while pending == nil { await Task.yield() }
-        settings.serviceProviders[0].endpoint = "https://example.invalid/updated"
+        settings.providers[1].endpoint = "https://example.invalid/updated"
         _ = await health.check(providerID: other.id, capability: .summarization, settings: settings)
         pending?.resume(returning: .ready)
         _ = await task.value
@@ -163,14 +165,14 @@ import Testing
 
     @Test func dropdownPublishesEachResultBeforeOthersFinish() async {
         var slow: CheckedContinuation<ProviderHealth, Never>?
-        let first = ServiceProvider(kind: .openAICompatible)
-        let second = ServiceProvider(kind: .openAICompatible)
+        let first = ServiceProvider(kind: .summarization)
+        let second = ServiceProvider(kind: .summarization)
         let health = ProviderHealthStore { id, _, _ in
             if id == second.id { return await withCheckedContinuation { slow = $0 } }
             return .ready
         }
         var settings = AppSettings()
-        settings.serviceProviders = [first, second]
+        settings.providers = [ThisMacProvider.record(), first, second]
         let snapshot = settings
         let task = Task { await health.checkEligible(capability: .summarization, settings: snapshot) }
         while slow == nil || health.state(providerID: first.id, capability: .summarization) != .ready {
@@ -189,13 +191,14 @@ import Testing
             contacted.insert(id)
             return .ready
         }
-        let selected = ServiceProvider(kind: .openAICompatible)
-        let unused = ServiceProvider(kind: .openAICompatible)
+        let selected = ServiceProvider(kind: .summarization)
+        let unused = ServiceProvider(kind: .summarization)
         var settings = AppSettings()
-        settings.liveTranscriptionProviderID = nil
-        settings.diarizationProviderID = nil
-        settings.serviceProviders = [selected, unused]
-        settings.summaryProviderID = selected.id
+        settings.defaultProviders.liveTranscription = nil
+        settings.defaultProviders.diarization = nil
+        settings.defaultProviders.search = nil
+        settings.providers = [ThisMacProvider.record(), selected, unused]
+        settings.defaultProviders.summarization = selected.id
         await health.checkSelected(settings: settings)
         #expect(contacted == [selected.id])
     }
@@ -207,9 +210,9 @@ import Testing
             calls += 1
             return await withCheckedContinuation { pending = $0 }
         }
-        let provider = ServiceProvider(kind: .openAICompatible)
+        let provider = ServiceProvider(kind: .summarization)
         var settings = AppSettings()
-        settings.serviceProviders = [provider]
+        settings.providers = [ThisMacProvider.record(), provider]
         let snapshot = settings
         let first = Task { await health.check(providerID: provider.id, capability: .summarization, settings: snapshot) }
         while pending == nil { await Task.yield() }

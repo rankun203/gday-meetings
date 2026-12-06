@@ -70,8 +70,8 @@ struct VoiceSampleManagementView: View {
                         .disabled(
                             !canEdit || preparing
                                 || library.jobs.contains { $0.state == .running || $0.state == .queued }
-                                || store.settings.serviceProviders.first(where: {
-                                    $0.id == store.settings.diarizationProviderID
+                                || store.settings.providers.first(where: {
+                                    $0.id == store.settings.defaultProviders.diarization
                                 })
                                 .map { VoiceLibraryPreparation.capability(for: $0).isAvailable } != true)
                     if preparing { ProgressView().controlSize(.small) }
@@ -207,8 +207,8 @@ struct VoiceSampleManagementView: View {
 
     private func prepareReviewedVoices() {
         guard canEdit, !preparing,
-            let provider = store.settings.serviceProviders.first(where: {
-                $0.id == store.settings.diarizationProviderID
+            let provider = store.settings.providers.first(where: {
+                $0.id == store.settings.defaultProviders.diarization
             }),
             VoiceLibraryPreparation.capability(for: provider).isAvailable
         else { return }
@@ -229,7 +229,7 @@ struct VoiceSampleManagementView: View {
                 let meetings = try await store.voicePreparationMeetings()
                 guard !Task.isCancelled, preparationRequest == token, canEdit, store.voiceLibrary === library,
                     store.dataDirectory == directory,
-                    store.settings.serviceProviders.first(where: { $0.id == store.settings.diarizationProviderID })
+                    store.settings.providers.first(where: { $0.id == store.settings.defaultProviders.diarization })
                         == provider,
                     !library.jobs.contains(where: { $0.state == .running || $0.state == .queued })
                 else { return }

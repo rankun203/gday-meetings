@@ -280,7 +280,7 @@ extension MeetingStore {
             }
         case .runpod:
             try await transcribeOnRunPod(id: id, provider: provider, meeting: meeting, attempt: &attempt)
-        case .openAICompatible, .filedrop, .speakerLabeling, .quickSearch:
+        case .speakerLabeling, .quickSearch, .smartSearch, .summarization:
             throw ServiceError("This provider doesn’t support transcription.")
         }
     }
@@ -297,7 +297,7 @@ extension MeetingStore {
                 )
             }
             let upload = try uploadProvider(for: provider, attempt: attempt)
-            let filedrop = FiledropProvider(provider: upload)
+            let filedrop = FiledropProvider(connection: upload)
             do { _ = try await ProviderConnectionChecker.check(provider) }
             catch let error as ServiceHTTPStatusError where error.statusCode == 404 {
                 throw ServiceError(
@@ -331,14 +331,14 @@ extension MeetingStore {
         try await pollRunPod(id: id, runpod: runpod, attempt: &attempt)
     }
 
+    /// The Filedrop connection for a resolved RunPod provider. A resumed attempt keeps its original one.
     func uploadProvider(for provider: ServiceProvider, attempt: ProviderTranscriptionAttempt? = nil) throws
-        -> ServiceProvider
+        -> ServiceConnection
     {
         let id = attempt?.uploadProviderID ?? provider.uploadProviderID
-        guard let upload = settings.serviceProviders.first(where: { $0.id == id }),
-            upload.kind == .filedrop, upload.supports(.fileTransfer)
-        else {
-            throw ServiceError("Add and enable a Filedrop provider, then select it under RunPod → Audio Uploads.")
+        guard let upload = settings.connection(id), upload.kind == .filedrop, upload.isEnabled else {
+            throw ServiceError(
+                "Add and enable a Filedrop connection, then choose it under Audio Uploads in the RunPod connection.")
         }
         if let endpoint = attempt?.uploadEndpoint, endpoint != upload.endpoint {
             throw ServiceError("Restore the original Filedrop address to resume this transcription.")
@@ -347,7 +347,7 @@ extension MeetingStore {
     }
 
     private func uploadAndSubmitRunPod(
-        id: UUID, provider: ServiceProvider, upload: ServiceProvider,
+        id: UUID, provider: ServiceProvider, upload: ServiceConnection,
         filedrop: FiledropProvider, info: FiledropInfo, meeting: Meeting,
         attempt: inout ProviderTranscriptionAttempt
     ) async throws {

@@ -14,12 +14,12 @@ import Testing
         FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     }
     private func setup(_ store: MeetingStore, origin: String) async -> UUID {
-        var provider = ServiceProvider(kind: .openAICompatible)
+        var provider = ServiceProvider(kind: .summarization)
         provider.endpoint = origin + "/v1"
         provider.model = "fixture"
         provider.enabledCapabilities = [.summarization]
-        store.settings.serviceProviders = [provider]
-        store.settings.summaryProviderID = provider.id
+        store.settings.providers = [ThisMacProvider.record(), provider]
+        store.settings.defaultProviders.summarization = provider.id
         let id = await store.createMeeting(title: "Streaming summary")
         var meeting = store.meetings[0]
         meeting.notes = "Send the report."
@@ -56,13 +56,13 @@ import Testing
         defer { server.stop() }
         let store = MeetingStore(dataDirectory: root)
         let id = await setup(store, origin: server.origin)
-        store.settings.serviceProviders[0].enabledCapabilities = []
+        store.settings.providers[1].enabledCapabilities = []
         let taskID = try #require(await store.queueSummary(id: id, instructions: "Write in English."))
         await store.waitForManagedTask(taskID)
         #expect(store.managedTask(id: taskID)?.state == .failed)
         #expect(server.requests.isEmpty)
         #expect(store.managedTaskJournal.record(id: taskID)?.summaryInstructions == "Write in English.")
-        store.settings.serviceProviders[0].enabledCapabilities = [.summarization]
+        store.settings.providers[1].enabledCapabilities = [.summarization]
         await store.retryManagedTask(id: taskID)
         await store.waitForManagedTask(taskID)
         #expect(store.managedTask(id: taskID)?.state == .completed)
@@ -195,7 +195,7 @@ import Testing
 
     @Test func todoExtractionDefaultsOnAndPersistsOff() throws {
         #expect(AppSettings().autoExtractTodos)
-        #expect(try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8)).autoExtractTodos)
+        #expect(try AppSettings.decoding("{}").autoExtractTodos)
         var settings = AppSettings()
         settings.autoExtractTodos = false
         #expect(try !JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings)).autoExtractTodos)

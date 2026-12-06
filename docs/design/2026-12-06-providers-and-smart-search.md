@@ -1,7 +1,7 @@
 ---
 title: Connections, feature providers and Smart Search progress
 date: 2026-12-06
-status: proposed
+status: part 1 implemented; parts 2–4 proposed
 scope: swift-settings, swift-search
 related:
   - docs/design/2026-12-06-library-storage-contract.md
@@ -35,6 +35,18 @@ Recorded verbatim from the request (`tmp/agent-core/request.md`) and follow-up m
 ---
 
 # Part 1: Connections and feature providers
+
+Status: implemented on 2026-12-06; see [the worklog](../worklogs/2026-12-06-connections-and-providers.md). Decisions made after review take precedence over the text below:
+
+- No Chat provider, Chat row or Chat default; Chat paragraphs below are superseded.
+- RunPod and the Gday Meetings website each split into a connection and a provider.
+- Smart Search has a **Limits** setting (turns 1–12, tool calls 4–64, time 30–300 seconds; defaults from `AgentLimits`: 6, 32, 90 seconds), replacing "Settings: none at first".
+- Text Search stays a built-in provider with its **Enabled** switch, off by default; General's Search row lists it when it is on.
+- The settings migration is the script `scripts/migrations/settings_connections.py`, run while the app is stopped, instead of `Core/SettingsMigration.swift`. The app moves the renamed Keychain items on its next launch.
+- Provider keys are kebab-case kind keys (`this-mac`, `quick-search`, `summarization`). Only RunPod Transcription, which a library can hold more than once, adds 6 hex digits of its ID (`runpod-transcription-3f9a2c`).
+- A library has one Summarization provider with the fixed key `summarization`; it switches connection and model and can't be removed. The migration merges every former OpenAI-compatible provider into it, keeping the default's ID, connection and model, and points queued work and prepared summaries at it. Other LLMs stay connections.
+- Only complete connections and providers are used. One missing its endpoint, API key or model stays saved and editable, but General, Automatic resolution, the search field and the pipeline skip it, and its pane shows the reason.
+- The API each model answers on (Responses or Chat Completions) is detected with one short request when a connection or custom endpoint is saved or refreshed, and saved with its date in the connection's model facts. The agent client starts with the saved API, falls back at run time if it is wrong, and saves the correction.
 
 ## Current inventory
 
@@ -509,18 +521,16 @@ Mockup: `tmp/agent-core/design/mock-search-field.png` (Quick Search, Smart Searc
                      ┌──────────────────────────────┐
                      │ Search With                  │
                      │ ✓ ⚡︎ Quick Search             │
-                     │   ✦ Smart Search             │
-                     │     Add an OpenAI-compatible │  (disabled, with reason)
-                     │     LLM connection.          │
+                     │   ✦ Smart Search ⓘ           │  (disabled; ⓘ hover: "Requires an LLM provider")
                      │ ──────────────────────────── │
                      │   Search Settings…           │
                      └──────────────────────────────┘
 ```
 
 - **Interaction.** Clicking the symbol opens a native menu titled **Search With**, listing every search provider in the Default Providers Search row, with a checkmark on the active one. **Search Settings…** opens Service Providers at the active provider. Choosing a provider changes the symbol and placeholder; if the field has a query and Search Results is showing, the query runs again with the new provider.
-- **Unavailable providers** stay in the menu, disabled, with the reason as the item's subtitle, such as "Add an OpenAI-compatible LLM connection." There is no automatic fallback.
+- **Unavailable providers** stay in the menu, disabled, with a small `info.circle` after the title. Hovering shows "Requires an LLM provider". User decision (2026-12-06): keep the note minimal. There is no automatic fallback.
 - **Help and accessibility.** Help: "Search With: Quick Search". The symbol is a button in the key view loop, labeled "Search Provider" with the provider name as its value; Space or Return opens the menu. The field also offers accessibility custom actions "Search with Quick Search" and "Search with Smart Search".
-- **Implementation.** `LoadingSearchField` gets a custom `NSSearchFieldCell` that reserves trailing space in `searchTextRect(forBounds:)` and `cancelButtonRect(forBounds:)`, and a small borderless accessory control at the trailing edge. The symbol is an `NSImageView` updated with `setSymbolImage(_:contentTransition: .replace)`, so the change animates in the render server. The menu is an `NSMenu` with `NSMenuItem.subtitle` for reasons. The loading strip is unchanged.
+- **Implementation.** `LoadingSearchField` gets a custom `NSSearchFieldCell` that reserves trailing space in `searchTextRect(forBounds:)` and `cancelButtonRect(forBounds:)`, and a small borderless accessory control at the trailing edge. The symbol is an `NSImageView` updated with `setSymbolImage(_:contentTransition: .replace)`, so the change animates in the render server. The menu is an `NSMenu`; an unavailable item has an attributed title with the symbol and the reason as its tooltip. The loading strip is unchanged.
 
 ## Persistence
 
@@ -539,7 +549,7 @@ The session state lives on the object that already owns search for the app sessi
 
 # Part 4: Smart Search answer
 
-Status: draft for review. Layout, content, citations and the agent contract are proposed; lifecycle and evaluation are outlined and will be refined after feedback.
+Status: implemented, with progressive results and a streamed answer (user decisions of 2026-12-06, round 2). Instruction tuning and the evaluation on a real-library clone belong to a separate evaluation pass.
 
 ## Current screen
 
@@ -613,6 +623,17 @@ The model can only cite passages it received. The run keeps a passage table, fil
 - `search` labels each returned passage `p1`, `p2`, … in its text, in return order across the run. The label is added to the existing line, such as `p12. meetings/<folder>/transcript.jsonl [12:30-12:45] …`.
 - `read` with a transcript time range labels each returned row the same way. Summary and notes reads get one label per heading section.
 - Each entry records meeting ID, file kind, start, end, segment ID and speaker person ID. Text stays in the tool result only; the table never stores model text.
+- A label is also a read position: `read` with `{"around":{"label":"p7"}}` returns the text around that passage, without a path.
+
+### Bounded reads and passages
+
+A transcript is summarized once; the agent reads pieces of it, never the whole file again.
+
+- `read` returns about 3,000 characters by default and at most 12,000 per file (36,000 per call). `{"around":{…}}` anchors a piece at a line, time, label or text, with `before` and `after` sizes in characters.
+- Pieces end at whole transcript rows and at whole lines elsewhere, preferring paragraph edges.
+- Each read starts with its position: rows (or lines), times and length of the whole file, how much lies before and after, and ready-to-use `Earlier` and `Later` selectors that continue without gaps or overlap.
+- `search` shows at most 500 characters per passage. Notes and summary passages show the part that matches most of the query's words. A passage already shown in the run is named without its text. The default is 10 passages per query.
+- `grep` matches files as stored with a byte search, redacts only the lines it shows, and stops after 20 seconds with the matches found and the number of files searched.
 
 The table lives in the Smart Search task (a `SmartSearchEvidence` value built from `toolFinished` payloads), so the agent core needs only a way for tools to emit labels. Labels are short to keep output tokens low; IDs never repeat within a run.
 
@@ -640,6 +661,12 @@ Instructions added to `v2.md` (subtractive; three lines):
 - "Each point is one or two sentences under 30 words and cites 1–3 passage labels that support it. Cite only passages you read."
 - "State only what the cited passages say. Omit answer when no passage answers the search."
 
+### Budget, parallel search and time
+
+- **Budget.** Each turn ends its newest message with the remaining budget, such as `[Budget: turn 3 of 6; 20 tool calls, 61 seconds and 72000 tokens left.]`. Earlier messages keep their bytes, so the cached prefix holds; the system prompt never carries it. The run stops before a request that would exceed `maxTotalTokens` (default 100,000), with a final finish-only turn.
+- **Parallel and batched search.** Instructions ask for independent tool calls in one turn. `search` takes `queries`; the Quick Search backend embeds them in one batch (`embedQueries`) and searches each vector, returning grouped results with shared passage labels.
+- **Time.** The task input states the current local date and time with weekday and time zone (`Now: 2026-12-06 Sun 14:05 (Australia/Sydney).`). Dates in listings and search hits carry a relative phrase computed locally, such as `2026-12-04 Fri 10:00, last Friday morning`. One instruction line asks the model to mind the current time.
+
 ### Validation
 
 The existing finish `validate` hook checks the answer before the run ends:
@@ -657,9 +684,24 @@ Text length is not rejected: it is enforced by instructions and measured in eval
 
 The user asked for brief output, and the measured design already favors input over output (about 21,000 input against 211 output tokens per run). Five points of at most 30 words plus a lead is about 170 words, roughly 230 output tokens. At observed gpt-6-luna speeds, this adds about 1–2 seconds to the last turn and about $0.0001 per search. Five points cover the result count that people scan at once; meetings beyond five stay in the results.
 
-### Streaming
+### Progressive answer
 
-The answer is not streamed in this version. It arrives inside the finish tool call, whose arguments stream as partial JSON; showing them would need a partial JSON parser and would show text that validation may still reject. The answer is short, so the inspector shows "Writing answer…" with redacted placeholder lines (`.redacted(reason: .placeholder)`) during the finish turn, then replaces them in one animated update. Streaming is an open decision if measured finish turns exceed about 2 seconds.
+User decision (2026-12-06): "anything new things that would help user answer should show as soon as possible", and "the answer should stream where it's possible … we want to let the user progressively have better coverage of the answer." This supersedes the earlier "not streamed" proposal.
+
+| Source | When it shows | How it is checked |
+| --- | --- | --- |
+| **Glance** | The agent calls the `glance` tool mid-run, in the same turn as further searches, when early passages already answer part of the search. Its arguments have the answer's shape. | The same citation checks as finish. Invalid citations are removed and reported back to the model ("Not shown: Unknown passage p40."). |
+| **Streamed answer** | While the model writes glance or finish arguments, the reducer parses them with a tolerant partial-JSON reader (`AgentPartialJSON`) once per coalesced snapshot. | Text shows as it arrives. A citation chip appears only when its label is complete, exists in the passage table and belongs to the point's meeting. |
+| **Final answer** | The finish answer after validation. | Full validation; points without valid citations are dropped. |
+
+- **Why a tool and streaming.** Streaming alone starts only at the last turn; the glance tool lets the agent show what it knows after its first searches and keep digging. Both API paths stream function-call arguments, so streaming costs no extra request.
+- **Identity.** Each point's identity is its position in the model's list. The final answer keeps the positions of the points it kept, so it replaces the draft in place. A new stream replaces a shown draft only once it has a point, so the answer never blanks between glance and finish.
+- **Marking.** A draft shows "Still searching. This answer may change." with a small spinner at its end. **Copy Answer** is enabled for the final or kept answer only.
+- **Animation.** Snapshots arrive at most every 120 ms. The answer change uses `.smooth(duration: 0.2)`; new points use `.opacity` combined with `.move(edge: .top)`, and new chips use `.opacity`. Reduce Motion turns these off.
+
+### Progressive results
+
+Results appear when the first search returns, ranked provisionally by reciprocal-rank fusion across the run's searches. Each search that finishes re-ranks them. The final ranking (finish items) replaces them when the run ends. Provisional results are carried in the snapshot with a revision number, so snapshot comparison stays cheap and the step list doesn't re-evaluate for result changes.
 
 ### Results and answer together
 
@@ -670,11 +712,14 @@ The result list always shows when the run ends, as Part 2 defines. The answer ad
 | State | Results (Part 2) | Answer inspector |
 | --- | --- | --- |
 | Search starts | Steps expanded | Empty, with "Searching…" and a small spinner |
-| Finish turn running | Step "Writing answer from *N* passages" | "Writing answer…" with placeholder lines |
-| Finished with answer | Results; steps collapse | Answer appears with `.opacity` transition; VoiceOver announces "Answer ready" |
+| First search returns | Provisional results appear | Unchanged |
+| Glance shown, or answer streaming | Results re-rank as searches finish | Draft answer with checked citations and "Still searching. This answer may change."; VoiceOver announces "First answer shown" once |
+| Finish turn running, nothing streamed yet | Step "Writing answer from *N* passages" | "Writing answer…" with placeholder lines |
+| Finished with answer | Final ranking; steps collapse | Final answer replaces the draft in place; VoiceOver announces "Answer ready" |
 | Finished, no answer | Results or empty state | "No answer found." |
-| Stopped | Results so far (decided) | "Stopped before an answer was written." No partial answer, because no finish arguments exist |
-| Limit reached | Results from finished searches | Answer if the forced finish produced one; otherwise "Smart Search reached its limit before writing an answer." |
+| Stopped | Results so far (decided) | The draft so far, marked "Stopped before the answer was finished."; without a draft, "Stopped before an answer was written." |
+| Stopped while preparing | Ends at once, before any request | "Stopped before an answer was written." |
+| Limit reached | Results from finished searches | Answer if the forced finish produced one; otherwise the draft marked incomplete, or "Smart Search reached its limit before writing an answer." |
 | Failed | Part 2 failure states | "Couldn’t write an answer." with **Try Again** |
 | Try Again | Reruns the search | Resets with the run |
 | New query | Replaced | Replaced; the old answer disappears without a cancelled state |
@@ -686,7 +731,7 @@ The answer is held in memory on the search session with its results and is never
 
 ### Main-thread budget
 
-Validation and evidence lookup run in the progress reducer off the main actor (Part 2). The main actor receives one immutable `SmartSearchAnswer` value per search. The inspector observes a separate `@Observable` answer model, so showing it does not re-evaluate the results table. Speaker chips resolve names from the evidence table before publishing.
+Partial-JSON parsing, validation and evidence lookup run in the progress reducer off the main actor (Part 2), at most once per 120 ms snapshot. The main actor receives immutable `SmartSearchAnswer` values. The inspector observes a separate `@Observable` answer model, so a growing draft does not re-evaluate the results table or the step list. Answer text renders through the app's Markdown reading renderer (`MarkdownReadingRenderer`, the summary renderer) in a non-scrolling text view per lead and point; each renders only when its own text changes, so a snapshot re-renders only the growing point. The measured cost is in the Smart Search worklog.
 
 ## Accessibility
 
@@ -725,7 +770,7 @@ Estimated spend: about $0.001 per agent run and $0.01 per judged query; two runs
 1. **Inspector or top card.** Proposed: trailing inspector, with a one-row summary in narrow windows. Alternative: a collapsible card above results everywhere.
 2. **Open automatically.** Proposed: open on each Smart Search when the window is wide enough, unless hidden this session. Alternative: open only on **Show Answer**.
 3. **Answer for every query.** Proposed: answer whenever results exist. Alternative: answer only for question-like queries (who, what, why, talks about), saving the finish-turn time on keyword searches.
-4. **Streaming.** Proposed: no streaming; a placeholder during the finish turn. Revisit if finish turns exceed about 2 seconds.
+4. **Streaming.** Decided (round 2): stream the answer, show a checked glance mid-run, and show results as searches return.
 5. **Limits.** Proposed: 5 points, 30 words each, 3 citations each. Should these follow the Smart Search limits setting from Decision 3, or stay fixed?
 6. **Citation click.** Proposed: open the meeting dialog and play, matching result rows. Alternative: play in place without opening the dialog, and offer **Open Meeting** in the context menu.
 7. **Copy and keep.** Proposed: **Copy Answer** only, never saved. Alternative: save to a meeting's notes or keep answers in search history.
