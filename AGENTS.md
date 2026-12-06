@@ -130,3 +130,9 @@ Keep unrelated tasks in their own worklogs.
 - **Notes:** optional related context worth preserving, such as compatibility,
   migration, validation, release, or remaining-blocker details. Include the
   relevant test results, independent review outcomes, and validation limits.
+- **Time spent:** wall-clock time by phase: planning, coding, reviewing, and
+  cleanup. Under reviewing, list each command or script run (builds, tests,
+  lint, migrations, evaluations, external reviews) with its duration. Include
+  sub-agent work and say which agent did it. Measure durations (for example
+  with `time` or tool timestamps) rather than estimating; mark any estimate.
+  Update the totals as the task continues across rounds and sessions.
