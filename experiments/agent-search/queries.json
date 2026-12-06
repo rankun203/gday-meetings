@@ -1,0 +1,437 @@
+{
+ "today": "2026-12-06",
+ "queries": [
+  {
+   "id": "v1",
+   "category": "vague",
+   "query": "that time we argued about pricing",
+   "gold": [
+    "pricing-debate"
+   ],
+   "also": [
+    "pricing-followup"
+   ]
+  },
+  {
+   "id": "v2",
+   "category": "vague",
+   "query": "the meeting where customers were furious because nothing could be saved",
+   "gold": [
+    "db-incident"
+   ]
+  },
+  {
+   "id": "v3",
+   "category": "vague",
+   "query": "when we talked about maybe moving somewhere else",
+   "gold": [
+    "office-move"
+   ]
+  },
+  {
+   "id": "v4",
+   "category": "vague",
+   "query": "nobody watches it anyway",
+   "gold": [
+    "design-onboarding"
+   ]
+  },
+  {
+   "id": "v5",
+   "category": "vague",
+   "query": "the trip to the mountains",
+   "gold": [
+    "offsite"
+   ]
+  },
+  {
+   "id": "v6",
+   "category": "vague",
+   "query": "someone said they were exhausted and wanted a calmer month",
+   "gold": [
+    "one-on-one"
+   ]
+  },
+  {
+   "id": "l1",
+   "category": "long",
+   "query": "Find the September design review where Priya and Marcus disagreed about the onboarding flow and the team decided to drop the tutorial video in favor of inline tips",
+   "gold": [
+    "design-onboarding"
+   ]
+  },
+  {
+   "id": "l2",
+   "category": "long",
+   "query": "I need the incident review from October about the primary database running out of disk, including how long writes were down and who owns the runbook",
+   "gold": [
+    "db-incident"
+   ]
+  },
+  {
+   "id": "l3",
+   "category": "long",
+   "query": "The board preparation meeting in mid October where Leo covered revenue and the 2027 headcount request was the main ask",
+   "gold": [
+    "board-prep"
+   ],
+   "also": [
+    "hiring-plan-oct"
+   ]
+  },
+  {
+   "id": "l4",
+   "category": "long",
+   "query": "Customer renewal call where the customer asked for single sign-on by the second quarter and got a ten percent discount for a two year term",
+   "gold": [
+    "customer-acme"
+   ]
+  },
+  {
+   "id": "l5",
+   "category": "long",
+   "query": "the go/no-go meeting right before the Bluefin launch where the rollback plan was confirmed and Dana asked if anyone objected",
+   "gold": [
+    "launch-plan"
+   ]
+  },
+  {
+   "id": "s1",
+   "category": "specific",
+   "query": "INC-4502",
+   "gold": [
+    "cache-incident"
+   ]
+  },
+  {
+   "id": "s2",
+   "category": "specific",
+   "query": "ship it behind a flag",
+   "gold": [
+    "launch-retro"
+   ]
+  },
+  {
+   "id": "s3",
+   "category": "specific",
+   "query": "NW-2027-118",
+   "gold": [
+    "customer-acme"
+   ]
+  },
+  {
+   "id": "s4",
+   "category": "specific",
+   "query": "Harbor Street",
+   "gold": [
+    "office-move"
+   ]
+  },
+  {
+   "id": "s5",
+   "category": "specific",
+   "query": "meeting on October 14",
+   "gold": [
+    "board-prep"
+   ]
+  },
+  {
+   "id": "s6",
+   "category": "specific",
+   "query": "rounded icons hallway test",
+   "gold": [
+    "design-icons"
+   ]
+  },
+  {
+   "id": "p1",
+   "category": "person-topic",
+   "query": "what did Dana say about the launch",
+   "gold": [
+    "launch-retro",
+    "launch-plan"
+   ],
+   "also": [
+    "board-prep",
+    "cn-launch"
+   ]
+  },
+  {
+   "id": "p2",
+   "category": "person-topic",
+   "query": "Marcus on usage-based billing",
+   "gold": [
+    "pricing-debate",
+    "pricing-followup"
+   ]
+  },
+  {
+   "id": "p3",
+   "category": "person-topic",
+   "query": "what did Tomás commit to after outages",
+   "gold": [
+    "db-incident",
+    "cache-incident"
+   ]
+  },
+  {
+   "id": "p4",
+   "category": "person-topic",
+   "query": "Sam's career goals",
+   "gold": [
+    "one-on-one"
+   ]
+  },
+  {
+   "id": "p5",
+   "category": "person-topic",
+   "query": "Ingrid's view on cutting marketing spend",
+   "gold": [
+    "budget-cut"
+   ]
+  },
+  {
+   "id": "t1",
+   "category": "structure",
+   "query": "meetings tagged hiring last month",
+   "gold": [
+    "hiring-backend",
+    "hiring-design",
+    "cn-hiring"
+   ]
+  },
+  {
+   "id": "t2",
+   "category": "structure",
+   "query": "all incident meetings",
+   "gold": [
+    "db-incident",
+    "cache-incident"
+   ]
+  },
+  {
+   "id": "t3",
+   "category": "structure",
+   "query": "meetings where both Wei Zhang and 王芳 were present",
+   "gold": [
+    "cn-launch"
+   ]
+  },
+  {
+   "id": "t4",
+   "category": "structure",
+   "query": "design meetings in October",
+   "gold": [
+    "design-icons"
+   ]
+  },
+  {
+   "id": "t5",
+   "category": "structure",
+   "query": "pricing meetings in November",
+   "gold": [
+    "pricing-followup"
+   ],
+   "also": [
+    "cache-incident"
+   ]
+  },
+  {
+   "id": "c1",
+   "category": "chinese",
+   "query": "关于预算削减的会议",
+   "gold": [
+    "cn-budget"
+   ],
+   "also": [
+    "budget-cut"
+   ]
+  },
+  {
+   "id": "c2",
+   "category": "chinese",
+   "query": "刘浩说了什么关于招聘",
+   "gold": [
+    "cn-hiring"
+   ]
+  },
+  {
+   "id": "c3",
+   "category": "chinese",
+   "query": "中文版为什么延后发布",
+   "gold": [
+    "cn-launch"
+   ]
+  },
+  {
+   "id": "c4",
+   "category": "chinese",
+   "query": "上次讨论差旅预算",
+   "gold": [
+    "cn-budget"
+   ]
+  },
+  {
+   "id": "m1",
+   "category": "mixed",
+   "query": "Q3 OKR 复盘 meeting",
+   "gold": [
+    "cn-okr"
+   ]
+  },
+  {
+   "id": "m2",
+   "category": "mixed",
+   "query": "启动速度 startup time priority",
+   "gold": [
+    "cn-okr"
+   ]
+  },
+  {
+   "id": "m3",
+   "category": "mixed",
+   "query": "the Chinese translation problems for Bluefin",
+   "gold": [
+    "cn-launch"
+   ]
+  },
+  {
+   "id": "m4",
+   "category": "mixed",
+   "query": "培训预算 training budget decision",
+   "gold": [
+    "cn-budget"
+   ]
+  },
+  {
+   "id": "n1",
+   "category": "no-answer",
+   "query": "the meeting about opening a Tokyo office",
+   "gold": []
+  },
+  {
+   "id": "n2",
+   "category": "no-answer",
+   "query": "讨论股票期权的会议",
+   "gold": []
+  },
+  {
+   "id": "n3",
+   "category": "no-answer",
+   "query": "when did we decide to acquire a competitor",
+   "gold": []
+  },
+  {
+   "id": "n4",
+   "category": "no-answer",
+   "query": "Priya's parental leave plans",
+   "gold": []
+  },
+  {
+   "id": "h1",
+   "category": "hard",
+   "query": "the incident that happened a couple of weeks after the database one",
+   "gold": [
+    "cache-incident"
+   ]
+  },
+  {
+   "id": "h2",
+   "category": "hard",
+   "query": "what did we end up deciding about the thing Marcus pushed back on in September",
+   "gold": [
+    "pricing-debate"
+   ],
+   "also": [
+    "pricing-followup",
+    "design-onboarding"
+   ]
+  },
+  {
+   "id": "h3",
+   "category": "hard",
+   "query": "the prep meeting where the person who owns the launch checklist was assigned slides",
+   "gold": [
+    "board-prep"
+   ]
+  },
+  {
+   "id": "h4",
+   "category": "hard",
+   "query": "which customer is the reason we're building SSO",
+   "gold": [
+    "customer-acme"
+   ],
+   "also": [
+    "security-review"
+   ]
+  },
+  {
+   "id": "h5",
+   "category": "hard",
+   "query": "what replaced the tutorial video",
+   "gold": [
+    "design-onboarding"
+   ]
+  },
+  {
+   "id": "h6",
+   "category": "hard",
+   "query": "the hiring meeting that wanted a support rotation interview question",
+   "gold": [
+    "hiring-backend"
+   ]
+  },
+  {
+   "id": "h7",
+   "category": "hard",
+   "query": "who prepares the offer letter for the designer",
+   "gold": [
+    "hiring-design"
+   ]
+  },
+  {
+   "id": "h8",
+   "category": "hard",
+   "query": "上海团队测试工程师面试到哪一步了",
+   "gold": [
+    "cn-hiring"
+   ]
+  },
+  {
+   "id": "h9",
+   "category": "hard",
+   "query": "the meeting before the board prep where the number of new roles was set",
+   "gold": [
+    "hiring-plan-oct"
+   ],
+   "also": [
+    "board-prep"
+   ]
+  },
+  {
+   "id": "h10",
+   "category": "hard",
+   "query": "the meeting where something won seven to two",
+   "gold": [
+    "design-icons"
+   ]
+  },
+  {
+   "id": "h11",
+   "category": "hard",
+   "query": "how many customers are in the add-on pilot",
+   "gold": [
+    "pricing-followup"
+   ]
+  },
+  {
+   "id": "h12",
+   "category": "hard",
+   "query": "the conversation where we learned that people commute by train",
+   "gold": [
+    "office-move"
+   ]
+  }
+ ]
+}
