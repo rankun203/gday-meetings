@@ -116,9 +116,9 @@ struct TaskVisibilityTests {
         #expect(store.taskQueueActivitySummary == "Search index maintenance")
         store.tags = [tag]
         let scan = Task<Void, Never> {}
-        store.localSearch.scanTask = scan
+        store.quickSearch.scanTask = scan
         #expect(store.visibleSearchMaintenanceBatchActive)
-        store.localSearch.scanTask = nil
+        store.quickSearch.scanTask = nil
         #expect(!store.visibleSearchMaintenanceBatchActive)
     }
 

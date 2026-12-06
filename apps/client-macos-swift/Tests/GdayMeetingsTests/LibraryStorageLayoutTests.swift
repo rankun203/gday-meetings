@@ -271,7 +271,7 @@ import Testing
             "LibraryPaths.swift", "LegacyImport.swift", "MeetingExport.swift", "MeetingArchiveExport.swift",
         ]
         let names: Set<String> = [
-            "AGENTS.md", "settings.json", "tasks.jsonl", "context-chats.json", "meetings", "people", "tags",
+            "AGENTS.md", "settings.json", "tasks.jsonl", "meetings", "people", "tags",
             "voice-library", "providers", "history", ".index", ".archive", ".document-transaction",
             ".task-awake-time.json", "index.db", "index.db.md", "search-graphs", "metadata.json", "content.json",
             "transcript.jsonl", "transcript-checkpoint.json", "summary.md", "notes.md", "server-archive.json",

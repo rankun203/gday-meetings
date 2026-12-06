@@ -14,7 +14,7 @@ import Testing
         meeting.title = "Renamed meeting"
         meeting.transcript[0].speaker = "Speaker 2"
         meeting.transcript[0].personID = UUID()
-        meeting.chat = [.init(content: "Synthetic chat")]
+        meeting.todos = [.init(title: "Synthetic to-do")]
         #expect(MeetingStore.automaticTaskSource(meeting, kind: .summary) == original)
         meeting.notes = "New notes"
         #expect(MeetingStore.automaticTaskSource(meeting, kind: .summary) != original)
@@ -140,13 +140,13 @@ import Testing
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         let meetingID = await store.createMeeting(title: "Synthetic search meeting")
         var request = SearchIndexRebuild()
         request.meetings = [meetingID]
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         let batch = request.id
         let first = try #require(
             await store.queueSearchIndex(id: meetingID, revision: "one", force: true, batchID: batch))
@@ -169,18 +169,18 @@ import Testing
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         let id = await store.createMeeting(title: "Synthetic recovery meeting")
         var request = SearchIndexRebuild()
         request.meetings = [id]
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         let child = try #require(
             await store.queueSearchIndex(id: id, revision: "source", force: true, batchID: request.id))
         // Simulate termination after the durable cancel marker but before child cancellation.
         request.state = .cancelled
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         #expect(await store.queueSearchIndex(id: id, revision: "new source", force: true, batchID: request.id) == nil)
         store.isSchedulingManagedTasks = false
         await store.recoverUnfinishedManagedTasks()
@@ -195,7 +195,7 @@ import Testing
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         let meetingID = await store.createMeeting(title: "Synthetic stopping task")
@@ -211,7 +211,7 @@ import Testing
         try await store.restoreManagedTasks()
         var replacement = SearchIndexRebuild()
         replacement.meetings = [meetingID]
-        try await store.localSearch.saveRebuild(replacement)
+        try await store.quickSearch.saveRebuild(replacement)
         #expect(
             await store.queueSearchIndex(id: meetingID, revision: "source", force: true, batchID: replacement.id) == nil
         )

@@ -189,29 +189,6 @@ struct DataEventTests {
         #expect(try DataEventJournal.read(directory: folder) == before)
     }
 
-    @MainActor @Test func contextualChatNamesItsOwnHistoryWithoutClaimingMeetingChatWasSent() throws {
-        let directory = temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = MeetingStore(dataDirectory: directory)
-        var meeting = Meeting(title: "Synthetic meeting")
-        meeting.notes = "Synthetic note"
-        meeting.summary = "Synthetic summary"
-        meeting.transcript = [.init(speaker: "sys", text: "Synthetic passage")]
-        meeting.chat = [.init(role: "user", content: "Synthetic private meeting question")]
-        let contextual = store.chatDataBodies(meeting, contextual: true)
-        #expect(contextual.contains("context-chats.json (library folder)"))
-        #expect(!contextual.contains("content.json (chat)"))
-        #expect(contextual.contains("notes.md"))
-        #expect(contextual.contains("summary.md"))
-        let direct = store.chatDataBodies(meeting)
-        #expect(direct.contains("content.json (chat)"))
-        #expect(!direct.contains("context-chats.json (library folder)"))
-        #expect(direct.contains("transcript.jsonl"))
-        #expect(store.chatDataFilePaths(meeting).contains("transcript.jsonl"))
-        #expect(store.summaryDataFilePaths(meeting, messages: []).contains("transcript.jsonl"))
-        #expect(store.summaryDataBodies(meeting, messages: []).contains("transcript.jsonl"))
-    }
-
     @MainActor @Test func summaryReceiptReferencesLanguageInContentFile() {
         let directory = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

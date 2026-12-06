@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Owns the native field so loading stays inside its bounds without inspecting SwiftUI's views.
 struct LibrarySearchField: View {
-    @ObservedObject var controller: LocalSearchController
+    @ObservedObject var controller: QuickSearchController
     @Binding var text: String
     @Binding var focused: Bool
     var activate: () -> Void

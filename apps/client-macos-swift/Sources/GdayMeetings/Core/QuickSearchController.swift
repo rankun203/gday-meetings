@@ -2,7 +2,7 @@ import Combine
 import Foundation
 
 @MainActor
-final class LocalSearchController: ObservableObject {
+final class QuickSearchController: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var isReady = false
     @Published private(set) var loadingStartedAt: TimeInterval = 0
@@ -110,7 +110,7 @@ final class LocalSearchController: ObservableObject {
         configured = provider
         if let old { await old.unload() }
         guard generation == request else { throw CancellationError() }
-        let configuration = provider.localSearch ?? .init()
+        let configuration = provider.quickSearch ?? .init()
         let directory = directory
         let indexDirectory = indexDirectory
         let providerKey = provider.key
@@ -165,7 +165,7 @@ final class LocalSearchController: ObservableObject {
         let observations = try? await Task.detached(priority: .utility) {
             try RuntimeObservations(indexDirectory: indexDirectory)
         }.value
-        let key = "search.prepare.seconds." + (provider.localSearch ?? .init()).selectedModel.space
+        let key = "search.prepare.seconds." + (provider.quickSearch ?? .init()).selectedModel.space
         let estimate = try? await observations?.value(for: key)
         guard loadingRequest == loadRequest, !Task.isCancelled else { throw CancellationError() }
         loadingDuration = estimate ?? 1
@@ -235,9 +235,9 @@ final class LocalSearchController: ObservableObject {
             }.value
             guard request == indexingGeneration, !Task.isCancelled else { throw CancellationError() }
             let result = SemanticSearchProvider(
-                id: provider.id, configuration: provider.localSearch ?? .init(),
+                id: provider.id, configuration: provider.quickSearch ?? .init(),
                 directory: root, index: index,
-                encoder: makeEncoder((provider.localSearch ?? .init()).selectedModel, .indexing))
+                encoder: makeEncoder((provider.quickSearch ?? .init()).selectedModel, .indexing))
             indexing = result
             return result
         }
@@ -332,7 +332,7 @@ final class LocalSearchController: ObservableObject {
             }
             else {
                 // Removal touches only index rows, so any provider key opens the index.
-                let providerKey = configured?.key ?? ProviderKey.localSearch
+                let providerKey = configured?.key ?? ProviderKey.quickSearch
                 index = try await Task.detached(priority: .utility) {
                     try SemanticSearchIndex(
                         directory: directory, indexDirectory: indexDirectory, providerKey: providerKey)
@@ -385,23 +385,23 @@ extension MeetingStore {
     }
     func searchConfigurationChanged() {
         guard libraryWritable, !isPreparingToQuit, !isChangingLibrary else { return }
-        localSearch.observeModels { [weak self] in self?.searchConfigurationChanged() }
+        quickSearch.observeModels { [weak self] in self?.searchConfigurationChanged() }
         settings.selectSoleSearchProvider()
         guard let provider = selectedSearchProvider else {
-            localSearch.configurationChanged(nil)
-            localSearch.observedSearchConfiguration = nil
+            quickSearch.configurationChanged(nil)
+            quickSearch.observedSearchConfiguration = nil
             return
         }
-        localSearch.configurationChanged(provider)
-        let model = (provider.localSearch ?? .init()).selectedModel
+        quickSearch.configurationChanged(provider)
+        let model = (provider.quickSearch ?? .init()).selectedModel
         let ready = LocalModelManager.shared.states[model.localID]?.phase == .ready
         let configuration = "\(provider.id):\(model.space):\(ready)"
-        guard localSearch.observedSearchConfiguration != configuration else { return }
-        localSearch.observedSearchConfiguration = configuration
+        guard quickSearch.observedSearchConfiguration != configuration else { return }
+        quickSearch.observedSearchConfiguration = configuration
         scheduleSearchIndexing()
     }
     func scheduleSearchIndexing(rebuild: Bool = false) {
-        let controller = localSearch
+        let controller = quickSearch
         controller.scanRequested = true
         controller.scanRequestedAt = .now
         if rebuild, controller.rebuildRequest?.isActive != true {
@@ -439,7 +439,7 @@ extension MeetingStore {
                     controller.deferredRecordingChanges = true
                     return
                 }
-                let model = (selected.localSearch ?? .init()).selectedModel
+                let model = (selected.quickSearch ?? .init()).selectedModel
                 let ready = await controller.modelReady(model)
                 guard !Task.isCancelled else { return }
                 guard ready else {
@@ -591,7 +591,7 @@ extension MeetingStore {
         guard recordingID == nil, !isStartingRecording, !isFinalizingRecording else { throw CancellationError() }
         let attemptID = jobProgressAttemptID(.searchIndex, .meeting(id))
         setJobProgress(.searchIndex, .meeting(id), "Preparing search indexing…")
-        let provider = try await localSearch.indexingProvider(selected)
+        let provider = try await quickSearch.indexingProvider(selected)
         let startedAt = Date()
         let delivery = SearchTaskProgressDelivery()
         let performanceKey = TaskPerformanceKey(
@@ -599,8 +599,8 @@ extension MeetingStore {
             model: provider.configuration.selectedModel.space, configuration: "characters-v1")
         defer {
             delivery.persisted = true
-            localSearch.progress = nil
-            localSearch.indexingFinished()
+            quickSearch.progress = nil
+            quickSearch.indexingFinished()
         }
         let progress: @Sendable (SearchIndexProgress) -> Void = { [weak self] progress in
             Task { @MainActor in
@@ -611,7 +611,7 @@ extension MeetingStore {
                 else { return }
                 delivery.completed = progress.completed
                 delivery.persisted = progress.persisted
-                self.localSearch.progress = progress
+                self.quickSearch.progress = progress
                 if progress.completed == progress.total {
                     self.setJobProgress(.searchIndex, .meeting(id), "Saving search index…")
                     return
@@ -650,7 +650,7 @@ extension MeetingStore {
 extension AppSettings {
     var selectedSearchProvider: ServiceProvider? {
         serviceProviders.first {
-            $0.id == searchProviderID && $0.kind == .localSearch && $0.supports(.search)
+            $0.id == searchProviderID && $0.kind == .quickSearch && $0.supports(.search)
         }
     }
 

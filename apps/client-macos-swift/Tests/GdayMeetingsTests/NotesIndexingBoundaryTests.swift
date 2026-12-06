@@ -27,10 +27,10 @@ private actor NotesBoundaryEncoder: SemanticEmbedding {
         let store = MeetingStore(dataDirectory: root)
         store.notesStorage.beginEditing(meeting.id)
         let encoder = NotesBoundaryEncoder()
-        store.localSearch = LocalSearchController(
+        store.quickSearch = QuickSearchController(
             directory: root, indexDirectory: store.indexDirectory,
             makeEncoder: { _, _ in encoder }, modelReady: { _ in true })
-        var provider = ServiceProvider(kind: .localSearch)
+        var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
@@ -50,7 +50,7 @@ private actor NotesBoundaryEncoder: SemanticEmbedding {
             try String(contentsOf: store.notesStorage.url(meeting.id), encoding: .utf8) == "Final draft for indexing")
         store.scheduleSearchIndexing()
         let scanned = try await waitForMainActorTestCondition(timeout: .seconds(8)) {
-            store.localSearch.scanTask == nil
+            store.quickSearch.scanTask == nil
         }
         #expect(scanned)
         #expect(store.managedTasks.filter { $0.kind == .searchIndex }.isEmpty)
@@ -79,10 +79,10 @@ private actor NotesBoundaryEncoder: SemanticEmbedding {
 
         let restored = MeetingStore(dataDirectory: root)
         let encoder = NotesBoundaryEncoder()
-        restored.localSearch = LocalSearchController(
+        restored.quickSearch = QuickSearchController(
             directory: root, indexDirectory: restored.indexDirectory,
             makeEncoder: { _, _ in encoder }, modelReady: { _ in true })
-        var provider = ServiceProvider(kind: .localSearch)
+        var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
         restored.settings.serviceProviders = [provider]
         restored.settings.searchProviderID = provider.id

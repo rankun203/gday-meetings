@@ -7,7 +7,7 @@ enum ProviderConfigurationEligibility {
         _ provider: ServiceProvider, for capability: ProviderCapability, providers: [ServiceProvider]
     ) -> Bool {
         guard provider.supports(capability), hasText(provider.name) else { return false }
-        if provider.kind == .localSearch || provider.kind == .appleSpeech {
+        if provider.kind == .quickSearch || provider.kind == .appleSpeech {
             return true
         }
         if provider.kind.isLocalSpeaker {
@@ -17,7 +17,7 @@ enum ProviderConfigurationEligibility {
             (try? ProviderEndpoint.base(provider.endpoint)) != nil
         else { return false }
         switch provider.kind {
-        case .speakerLabeling, .localSearch, .appleSpeech: return false
+        case .speakerLabeling, .quickSearch, .appleSpeech: return false
         case .runpod:
             guard (try? ProviderEndpoint.runpod(provider.endpoint)) != nil,
                 hasText(provider.apiKey)

@@ -43,7 +43,7 @@ struct SearchPreparationLifecycleTests {
         let passage = LifecycleEmbedding()
         var queryCreations = 0
         var passageCreations = 0
-        let controller = LocalSearchController(
+        let controller = QuickSearchController(
             directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
             makeEncoder: { _, usage in
                 if usage == .query {
@@ -53,7 +53,7 @@ struct SearchPreparationLifecycleTests {
                 passageCreations += 1
                 return passage
             })
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         #expect(queryCreations == 0)
         controller.configurationChanged(provider)
         #expect(queryCreations == 0)
@@ -79,13 +79,13 @@ struct SearchPreparationLifecycleTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let query = LifecycleEmbedding()
         var creations = 0
-        let controller = LocalSearchController(
+        let controller = QuickSearchController(
             directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
             makeEncoder: { _, _ in
                 creations += 1
                 return query
             })
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         controller.configurationChanged(provider)
         for _ in 0..<3 { controller.prewarm(provider) }
         while !controller.isReady {
@@ -109,13 +109,13 @@ struct SearchPreparationLifecycleTests {
         let cancelled = LifecycleEmbedding(waitForCancellation: true)
         let replacement = LifecycleEmbedding()
         var creations = 0
-        let controller = LocalSearchController(
+        let controller = QuickSearchController(
             directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
             makeEncoder: { _, _ in
                 creations += 1
                 return creations == 1 ? cancelled : replacement
             })
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         let request = Task { try await controller.prepare(provider) }
         while await cancelled.preparations == 0 { await Task.yield() }
         await controller.shutdown()
@@ -137,14 +137,14 @@ struct SearchPreparationLifecycleTests {
         let newQuery = LifecycleEmbedding()
         let newIndex = LifecycleEmbedding()
         var queryCreations = 0
-        let controller = LocalSearchController(
+        let controller = QuickSearchController(
             directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
             makeEncoder: { _, usage in
                 if usage == .indexing { return newIndex }
                 queryCreations += 1
                 return queryCreations == 1 ? oldQuery : newQuery
             })
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         _ = try await controller.prepare(provider)
         let retirement = Task { await controller.shutdown() }
         while await oldQuery.releases == 0 { await Task.yield() }
@@ -165,10 +165,10 @@ struct SearchPreparationLifecycleTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let query = LifecycleEmbedding(waitForCancellation: true)
-        let controller = LocalSearchController(
+        let controller = QuickSearchController(
             directory: directory, indexDirectory: directory.appendingPathComponent("indexes"),
             makeEncoder: { _, _ in query })
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         let request = Task { try await controller.prepare(provider) }
         while await query.preparations == 0 { await Task.yield() }
         controller.configurationChanged(nil)

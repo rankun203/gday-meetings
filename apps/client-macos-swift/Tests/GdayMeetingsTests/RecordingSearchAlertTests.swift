@@ -28,8 +28,8 @@ import Testing
             store.scheduleSearchIndexing()
         }
         await store.reloadExternalManagedTasks()
-        #expect(store.localSearch.deferredRecordingChanges)
-        #expect(store.localSearch.scanTask == nil)
+        #expect(store.quickSearch.deferredRecordingChanges)
+        #expect(store.quickSearch.scanTask == nil)
         #expect(store.managedTaskOperations.isEmpty)
         #expect(store.managedTask(id: task.id)?.state == .queued)
         #expect(store.taskAttentionCount == 0)

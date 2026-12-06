@@ -48,7 +48,7 @@ enum ProviderCapability: String, Codable, CaseIterable, Identifiable {
 }
 
 enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
-    case runpod, openAICompatible, gdayWebsite, filedrop, speakerLabeling, localSearch, appleSpeech
+    case runpod, openAICompatible, gdayWebsite, filedrop, speakerLabeling, quickSearch, appleSpeech
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -58,14 +58,14 @@ enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
         case .openAICompatible: return "OpenAI-Compatible LLM"
         case .gdayWebsite: return "Gday Meetings Website"
         case .speakerLabeling: return "Speaker Diarization"
-        case .localSearch: return "Local Search"
+        case .quickSearch: return "Quick Search"
         }
     }
     var systemImage: String {
         switch self {
         case .appleSpeech: "desktopcomputer"
         case .speakerLabeling: "person.wave.2"
-        case .localSearch: "text.magnifyingglass"
+        case .quickSearch: "text.magnifyingglass"
         case .gdayWebsite: "globe"
         case .runpod, .openAICompatible, .filedrop: "server.rack"
         }
@@ -79,11 +79,11 @@ enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
         // Search and remote playback have no app adapters. Do not advertise them as available.
         case .gdayWebsite: return [.transcription, .diarization]
         case .speakerLabeling: return [.diarization]
-        case .localSearch: return [.search]
+        case .quickSearch: return [.search]
         }
     }
     var isLocalSpeaker: Bool { self == .speakerLabeling }
-    var isLocal: Bool { isLocalSpeaker || self == .localSearch || self == .appleSpeech }
+    var isLocal: Bool { isLocalSpeaker || self == .quickSearch || self == .appleSpeech }
 }
 
 /// A provider's readable folder name in the library, such as `openai` or `openai-2`.
@@ -91,11 +91,10 @@ enum ServiceProviderKind: String, Codable, CaseIterable, Identifiable {
 /// See docs/design/2026-12-06-library-storage-contract.md.
 enum ProviderKey {
     static let thisMac = "this-mac"
-    /// The built-in quick search provider; the Swift kind is still named `localSearch`.
-    static let localSearch = "quick-search"
-    static let libraryTextSearch = "library-text-search"
+    static let quickSearch = "quick-search"
+    static let textSearch = "text-search"
     /// Built-in providers that are not stored in settings still own these folder names.
-    static let builtIn: Set<String> = [thisMac, libraryTextSearch]
+    static let builtIn: Set<String> = [thisMac, textSearch]
 
     static func base(for kind: ServiceProviderKind) -> String {
         switch kind {
@@ -105,7 +104,7 @@ enum ProviderKey {
         case .gdayWebsite: "gday-website"
         case .filedrop: "filedrop"
         case .speakerLabeling: "speaker-diarization"
-        case .localSearch: localSearch
+        case .quickSearch: quickSearch
         }
     }
 
@@ -137,7 +136,7 @@ struct ServiceProvider: Identifiable, Codable, Equatable {
     var endpoint = ""
     var apiKey = ""
     var model = ""
-    var localSearch: LocalSearchConfiguration?
+    var quickSearch: QuickSearchConfiguration?
     var voiceMatching: VoiceMatchingPolicy?
     var voiceMatchingPolicy: VoiceMatchingPolicy {
         get { (voiceMatching ?? .default).normalized }
@@ -161,11 +160,11 @@ struct ServiceProvider: Identifiable, Codable, Equatable {
         name = kind.title
         enabledCapabilities = kind.capabilities
         if kind == .speakerLabeling { model = "community1" }
-        if kind == .localSearch { localSearch = LocalSearchConfiguration() }
+        if kind == .quickSearch { quickSearch = QuickSearchConfiguration() }
     }
     enum CodingKeys: String, CodingKey {
         case id, key, kind, name, endpoint, model, isEnabled, enabledCapabilities, uploadProviderID, summarizationPrompt
-        case summaryImageOverride, localSearch, voiceMatching
+        case summaryImageOverride, quickSearch, voiceMatching
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -179,36 +178,14 @@ struct ServiceProvider: Identifiable, Codable, Equatable {
         name = try values.decode(String.self, forKey: .name)
         endpoint = try values.decode(String.self, forKey: .endpoint)
         model = try values.decode(String.self, forKey: .model)
-        localSearch = try values.decodeIfPresent(LocalSearchConfiguration.self, forKey: .localSearch)
+        quickSearch = try values.decodeIfPresent(QuickSearchConfiguration.self, forKey: .quickSearch)
         voiceMatching = try values.decodeIfPresent(VoiceMatchingPolicy.self, forKey: .voiceMatching)?.normalized
-        if kind == .localSearch, ["Local Voice Search (CLSP)", "Local Voice Search"].contains(name) {
-            name = "Local Search"
-        }
         isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
-        // Retired worker configurations cannot silently activate semantic search.
-        if kind == .localSearch {
-            let legacy = try values.decodeIfPresent(RetiredSearchConfiguration.self, forKey: .localSearch)
-            if localSearch?.semanticModel == nil,
-                model.lowercased().contains("clsp") || legacy?.executableURL != nil || legacy?.modelCacheURL != nil
-            {
-                isEnabled = false
-                model = ""
-                localSearch = .init()
-            }
-            else if model.lowercased().contains("clsp") {
-                model = ""
-            }
-        }
         enabledCapabilities = try ProviderCapability.decodeActive(
             from: values.superDecoder(forKey: .enabledCapabilities))
         uploadProviderID = try values.decodeIfPresent(UUID.self, forKey: .uploadProviderID)
         summarizationPrompt = try values.decodeIfPresent(String.self, forKey: .summarizationPrompt)
         summaryImageOverride = try values.decodeIfPresent(SummaryImageOverride.self, forKey: .summaryImageOverride)
-    }
-
-    private struct RetiredSearchConfiguration: Decodable {
-        let executableURL: URL?
-        let modelCacheURL: URL?
     }
 
     func supports(_ capability: ProviderCapability) -> Bool {
@@ -480,7 +457,7 @@ struct OpenAISummaryProvider: SummarizationProvider {
     static func check(_ provider: ServiceProvider, server suppliedServer: GdayServerService? = nil) async throws
         -> ProviderResult<String>
     {
-        guard provider.isEnabled else { throw ServiceError("Turn on Enable This Provider to check its connection.") }
+        guard provider.isEnabled else { throw ServiceError("Enable this provider to check its connection.") }
         guard !provider.kind.isLocal else {
             throw ServiceError("Manage local model readiness in Service Providers.")
         }
@@ -492,12 +469,12 @@ struct OpenAISummaryProvider: SummarizationProvider {
 
             // Disabled providers are never contacted, even by an explicit check.
             guard provider.isEnabled else {
-                throw ServiceError("Turn on Enable This Provider to check its connection.")
+                throw ServiceError("Enable this provider to check its connection.")
             }
             let server = suppliedServer ?? GdayServerService.shared
             let checkTrace = NetworkTrace(provider: provider.name, data: "connection check")
             switch provider.kind {
-            case .speakerLabeling, .localSearch, .appleSpeech:
+            case .speakerLabeling, .quickSearch, .appleSpeech:
                 throw ServiceError("Manage local model readiness in Service Providers.")
             case .filedrop:
                 return try await FiledropProvider(provider: provider).checkConnection().value

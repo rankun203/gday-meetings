@@ -104,7 +104,6 @@ extension MeetingStore {
                     "meeting.json": try json(archivedMeeting),
                     "transcript.json": ["segments": try json(meeting.transcript)], "notes.md": meeting.notes,
                     "summary.md": meeting.summary, "todos.json": try json(meeting.todos),
-                    "chat.json": try json(meeting.chat),
                 ]
                 let imageReferences = meeting.notes + "\n" + meeting.summary
                 let hasImages = !NotesAssets.tokens(in: imageReferences).isEmpty

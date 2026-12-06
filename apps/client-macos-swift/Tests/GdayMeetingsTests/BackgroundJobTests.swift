@@ -21,9 +21,7 @@ private final class BackgroundResponseGate: @unchecked Sendable {
 }
 
 @MainActor struct BackgroundJobTests {
-    @Test(arguments: [false, true]) func suspendedProviderRequestPreservesEditsAndAllowsRecording(chat: Bool)
-        async throws
-    {
+    @Test func suspendedProviderRequestPreservesEditsAndAllowsRecording() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let gate = BackgroundResponseGate()
@@ -47,28 +45,15 @@ private final class BackgroundResponseGate: @unchecked Sendable {
         var meeting = try #require(store.meetings.first { $0.id == id })
         meeting.notes = "Original notes"
         await store.updateMeeting(meeting)
-        let operation = Task {
-            if chat {
-                await store.sendChat(id: id, message: "What did we decide?")
-            }
-            else {
-                await store.summarize(id: id)
-            }
-        }
+        let operation = Task { await store.summarize(id: id) }
         defer { operation.cancel() }
         let receivedRequest = try await waitForMainActorTestCondition { gate.hasRequest }
         try #require(receivedRequest, "The provider request must reach the loopback fixture.")
-        let kind: BackgroundJob.Kind = chat ? .chat : .summary
-        #expect(store.isJobRunning(kind, .meeting(id)))
+        #expect(store.isJobRunning(.summary, .meeting(id)))
         #expect(store.canStartRecording)
         // The real operation has suspended in URLSession. Repeated actions must
-        // return without submitting another request or adding another chat turn.
-        if chat {
-            await store.sendChat(id: id, message: "Duplicate question")
-        }
-        else {
-            await store.summarize(id: id)
-        }
+        // return without submitting another request.
+        await store.summarize(id: id)
         var edited = try #require(store.meetings.first { $0.id == id })
         edited.title = "Edited while waiting"
         edited.notes = "Notes added while waiting"
@@ -85,15 +70,10 @@ private final class BackgroundResponseGate: @unchecked Sendable {
         let saved = try #require(reopened.meeting(id: id))
         #expect(saved.title == edited.title)
         #expect(saved.notes == edited.notes)
-        if chat {
-            #expect(saved.chat.map(\.content) == ["What did we decide?", "Provider answer"])
-        }
-        else {
-            #expect(saved.summary == "Provider answer")
-            #expect(store.managedTasks.last?.state == .completed)
-            let history = try SummaryHistory.read(at: reopened.directory(for: id))
-            #expect(history.entries.filter { $0.completedAt != nil }.count == 1)
-        }
+        #expect(saved.summary == "Provider answer")
+        #expect(store.managedTasks.last?.state == .completed)
+        let history = try SummaryHistory.read(at: reopened.directory(for: id))
+        #expect(history.entries.filter { $0.completedAt != nil }.count == 1)
     }
 
     @Test func quitRejectsNewNonmanagedJobs() async {
@@ -101,7 +81,7 @@ private final class BackgroundResponseGate: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
         store.isPreparingToQuit = true
-        for kind in [BackgroundJob.Kind.chat, .contextChat, .archive, .importAudio] {
+        for kind in [BackgroundJob.Kind.archive, .importAudio] {
             #expect(!store.beginJob(kind, .library, progress: "Starting"))
         }
         #expect(store.backgroundJobs.isEmpty)

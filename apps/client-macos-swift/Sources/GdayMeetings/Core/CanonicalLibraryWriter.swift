@@ -43,7 +43,6 @@ enum CanonicalLibraryWriter {
         var meetings = input.current.meetings
         let people = input.current.people
         let tags = input.current.tags
-        let contextualChats = input.current.contextualChats
         let lastSavedLibrary = input.previous
         let recordingID = input.recordingID
         let personMerge = input.personMerge
@@ -186,9 +185,6 @@ enum CanonicalLibraryWriter {
                     try transaction.remember(LibraryPaths(dataDirectory).record(kind, id: id))
                 }
             }
-            if contextualChats != lastSavedLibrary.contextualChats {
-                try transaction.remember(LibraryPaths(dataDirectory).contextChats)
-            }
             for meeting in meetings where lastSavedLibrary.meetings.first(where: { $0.id == meeting.id }) != meeting {
                 try MeetingFolderStorage.write(
                     meeting, directory: dataDirectory, writeTranscript: writesTranscript(meeting))
@@ -197,10 +193,6 @@ enum CanonicalLibraryWriter {
             try FileEntityStorage.save(
                 people, previous: lastSavedLibrary.people, kind: .people, directory: dataDirectory)
             try FileEntityStorage.save(tags, previous: lastSavedLibrary.tags, kind: .tags, directory: dataDirectory)
-            if contextualChats != lastSavedLibrary.contextualChats {
-                try JSONEncoder().encode(contextualChats).write(
-                    to: LibraryPaths(dataDirectory).contextChats, options: .atomic)
-            }
             if let personMerge {
                 // The index is derived and may lag an acknowledged canonical save.
                 // Relationship changes must visit every canonical folder, including

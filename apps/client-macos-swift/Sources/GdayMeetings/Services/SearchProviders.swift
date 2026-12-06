@@ -98,14 +98,14 @@ enum SearchProviderError: Error, LocalizedError {
 }
 
 /// Built-in lexical retrieval uses the same asynchronous capability boundary as other providers.
-struct LocalTextSearchProvider: SearchProvider {
+struct TextSearchProvider: SearchProvider {
     static let id = UUID(uuidString: "838E72BD-5E66-4A76-956B-A90A979DEAB2")!
     let index: LibraryIndex
     var searchLog: SearchLog? {
-        .init(directory: index.directory, providerKey: ProviderKey.libraryTextSearch, providerID: Self.id)
+        .init(directory: index.directory, providerKey: ProviderKey.textSearch, providerID: Self.id)
     }
     var descriptor: SearchProviderDescriptor {
-        .init(id: Self.id, name: "Library Text Search", modes: [.text])
+        .init(id: Self.id, name: "Text Search", modes: [.text])
     }
 
     func search(_ request: ProviderSearchRequest) -> AsyncThrowingStream<ProviderResult<ProviderSearchSnapshot>, Error>

@@ -42,7 +42,7 @@ struct DataEventGroupingTests {
 
     @Test func actionAndExactBodyDistinguishGroupsWithoutParsingFilenames() {
         let sent = event(
-            targetID: firstTarget, bodies: ["notes (draft).md", "notes.md", "content.json (chat)"], time: 1)
+            targetID: firstTarget, bodies: ["notes (draft).md", "notes.md", "content.json (speakers)"], time: 1)
         var received = sent
         received.id = UUID()
         received.action = .received
@@ -51,7 +51,7 @@ struct DataEventGroupingTests {
         let groups = DataEventGroup.groups([sent, received, language])
         #expect(groups.count == 7)
         #expect(groups.filter { $0.file == "notes (draft).md" }.count == 2)
-        #expect(groups.filter { $0.file == "content.json (chat)" }.count == 2)
+        #expect(groups.filter { $0.file == "content.json (speakers)" }.count == 2)
         #expect(groups.filter { $0.file == "content.json (language)" }.count == 1)
     }
 

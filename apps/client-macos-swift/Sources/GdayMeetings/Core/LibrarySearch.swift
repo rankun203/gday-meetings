@@ -483,8 +483,8 @@ final class LibrarySearchSession: ObservableObject {
             index.map {
                 [
                     SearchLog(
-                        directory: $0.directory, providerKey: ProviderKey.libraryTextSearch,
-                        providerID: LocalTextSearchProvider.id)
+                        directory: $0.directory, providerKey: ProviderKey.textSearch,
+                        providerID: TextSearchProvider.id)
                 ]
             } ?? []
         self.index = index
@@ -607,7 +607,7 @@ final class LibrarySearchSession: ObservableObject {
                     page = try await loadPage(index, query, cursor, excludingTagIDs)
                 }
                 else {
-                    page = try await LocalTextSearchProvider(index: index).page(
+                    page = try await TextSearchProvider(index: index).page(
                         query: query, after: cursor, excludingTagIDs: excludingTagIDs,
                         requestID: generation, submissionID: submissionID)
                 }

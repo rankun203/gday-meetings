@@ -406,7 +406,7 @@ struct LibraryView: View {
         ToolbarSpacer(.fixed, placement: .primaryAction)
         ToolbarItem(id: "library-search", placement: .primaryAction) {
             LibrarySearchField(
-                controller: store.localSearch, text: $search, focused: $searchFocused,
+                controller: store.quickSearch, text: $search, focused: $searchFocused,
                 activate: activateLibrarySearch,
                 submit: submitSearch)
         }
@@ -510,16 +510,16 @@ struct LibraryView: View {
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 let provider = store.selectedSearchProvider
             {
-                store.localSearch.prewarm(provider)
+                store.quickSearch.prewarm(provider)
             }
         }
         .onChange(of: showsSearchResults) { _, shown in
             // Returning to results keeps the model loaded for the next search.
             if shown, let provider = store.selectedSearchProvider,
-                LocalModelManager.shared.states[(provider.localSearch ?? .init()).selectedModel.localID]?.phase
+                LocalModelManager.shared.states[(provider.quickSearch ?? .init()).selectedModel.localID]?.phase
                     == .ready
             {
-                store.localSearch.prewarm(provider)
+                store.quickSearch.prewarm(provider)
             }
         }
         .onChange(of: store.recordingID) { _, id in if let id { showMeeting(id) } }
@@ -530,7 +530,7 @@ struct LibraryView: View {
                 set: { if !$0 { searchModelNotice = nil } }),
             presenting: searchModelNotice
         ) { provider in
-            Button("Open Local Search Settings") {
+            Button("Open Quick Search Settings") {
                 searchFocused = false
                 ProviderHealthStore.shared.settingsProviderID = provider.id
                 settingsTab = "providers"
@@ -539,7 +539,7 @@ struct LibraryView: View {
             Button("Cancel", role: .cancel) {}
         } message: { provider in
             Text(
-                "Searching by meaning requires downloading \((provider.localSearch ?? .init()).selectedModel.title). Open Local Search settings to download the model or install it manually."
+                "Searching by meaning requires downloading \((provider.quickSearch ?? .init()).selectedModel.title). Open Quick Search settings to download the model or install it manually."
             )
         }
         // Messages lead with the problem; that sentence is the title, and what was
@@ -625,7 +625,7 @@ struct LibraryView: View {
             excludingTagIDs: store.excludedTagIDs
         ) { [store] in
             guard let configured = store.selectedSearchProvider else { throw SearchPreparationError.noProvider }
-            var provider = try await store.localSearch.prepare(configured)
+            var provider = try await store.quickSearch.prepare(configured)
             provider.logsSearch = store.libraryWritable
             return [provider]
         }
@@ -676,12 +676,12 @@ struct LibraryView: View {
     private func activateLibrarySearch() {
         guard let provider = store.selectedSearchProvider else { return }
         Task { @MainActor in
-            let model = (provider.localSearch ?? .init()).selectedModel
+            let model = (provider.quickSearch ?? .init()).selectedModel
             let manager = LocalModelManager.shared
             let health = await manager.health(for: model.localID)
             guard store.selectedSearchProvider == provider else { return }
             if health.isReady {
-                store.localSearch.prewarm(provider)
+                store.quickSearch.prewarm(provider)
                 return
             }
             guard ![.downloading, .verifying, .preparing].contains(manager.state(for: model.localID).phase) else {

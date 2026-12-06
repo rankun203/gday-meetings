@@ -22,7 +22,7 @@ struct LocalSpeakerProviderView: View {
                 Label(draft.kind.title, systemImage: draft.kind.systemImage)
                     .font(.title2.weight(.semibold))
                 TextField("Name", text: $draft.name)
-                Toggle("Enable This Provider", isOn: $draft.isEnabled)
+                Toggle("Enabled", isOn: $draft.isEnabled)
                 Text("Audio is processed on this Mac. Model downloads connect to Hugging Face.")
                     .font(.caption).foregroundStyle(.secondary)
             }

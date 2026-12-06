@@ -10,9 +10,6 @@ final class MeetingStore: ObservableObject {
         let owner = processingRecordingOwner
         Task { await ProcessingCoordinator.shared.releaseOwner(owner) }
     }
-    @Published var contextualChats: [String: [ChatMessage]] = [:] {
-        didSet { if oldValue != contextualChats { chatsMutationRevision = UUID() } }
-    }
     @Published var meetings: [Meeting] = [] {
         didSet {
             let previous = Dictionary(uniqueKeysWithValues: oldValue.map { ($0.id, $0) })
@@ -93,7 +90,7 @@ final class MeetingStore: ObservableObject {
     @Published var recordingID: UUID?
     private var lastStartedRecordingID: UUID?
     @Published var presentsRecordingSetup = false
-    /// Transcription, summaries, chat, archiving, and imports in progress, plus managed-task
+    /// Transcription, summaries, archiving, and imports in progress, plus managed-task
     /// records and counts; observed apart from the store. See TaskActivity and BackgroundJobs.swift.
     /// Change jobs only through beginJob and endJob. Jobs never block recording. Progress is
     /// transient: outcomes appear in the content itself, and failures use errorMessage.
@@ -152,7 +149,7 @@ final class MeetingStore: ObservableObject {
     var recordingLevels: RecordingLevels { recordingMeter.levels }
     let dataDirectory: URL
     let indexDirectory: URL
-    lazy var localSearch = LocalSearchController(
+    lazy var quickSearch = QuickSearchController(
         directory: dataDirectory, indexDirectory: indexDirectory,
         scanActivityChanged: { [weak self] active in self?.updateSearchMaintenanceBatch(scanActive: active) })
 
@@ -167,7 +164,7 @@ final class MeetingStore: ObservableObject {
     var isChangingLibrary: Bool { isCopyingLibrary || pendingLibraryFolder != nil }
     var canChangeLibraryFolder: Bool {
         !isPreparingToQuit && voiceLibrary.isLoaded && voiceAssignmentRefreshCount == 0
-            && !LocalModelManager.shared.isBusyExceptSearch && !localSearch.isLoading
+            && !LocalModelManager.shared.isBusyExceptSearch && !quickSearch.isLoading
             && !isChangingLibrary
             && recordingID == nil && !isStartingRecording
             && !isFinalizingRecording
@@ -266,7 +263,6 @@ final class MeetingStore: ObservableObject {
     private var activeRecordingFormat: RecordingFormat = .opus
     private var peopleMutationRevision = UUID()
     private var tagsMutationRevision = UUID()
-    private var chatsMutationRevision = UUID()
     private var canSave = true {
         didSet { if oldValue != canSave { objectWillChange.send() } }
     }
@@ -344,11 +340,6 @@ final class MeetingStore: ObservableObject {
             if !hasMeetingFolders { try libraryIndex?.markEmptyLibraryComplete() }
             people = try FileEntityStorage.load(Person.self, kind: .people, directory: self.dataDirectory)
             tags = try FileEntityStorage.load(MeetingTag.self, kind: .tags, directory: self.dataDirectory)
-            let chatsURL = LibraryPaths(self.dataDirectory).contextChats
-            if FileManager.default.fileExists(atPath: chatsURL.path) {
-                contextualChats = try JSONDecoder().decode(
-                    [String: [ChatMessage]].self, from: Data(contentsOf: chatsURL))
-            }
             let settingsURL = LibraryPaths(self.dataDirectory).settings
             if FileManager.default.fileExists(atPath: settingsURL.path) {
                 settings = try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settingsURL))
@@ -373,8 +364,7 @@ final class MeetingStore: ObservableObject {
             notesStorage.onError = { [weak self] error in
                 self?.errorMessage = "Couldn’t save meeting notes. \(error.localizedDescription)"
             }
-            lastSavedLibrary = LibrarySnapshot(
-                contextualChats: contextualChats, meetings: meetings, people: people, tags: tags)
+            lastSavedLibrary = LibrarySnapshot(meetings: meetings, people: people, tags: tags)
             resetMeetingPages()
             refreshDirectoryIndex(rebuild: true)
             startLibraryMonitoring()
@@ -468,7 +458,7 @@ final class MeetingStore: ObservableObject {
                 throw MeetingError.message("The current data folder is unavailable. Choose an existing library.")
             }
             if voiceLibrary.isLoaded { await voicePreparation.shutdown() }
-            await localSearch.shutdown()
+            await quickSearch.shutdown()
             try LocalModelManager.shared.suspendForLibraryChange()
             writableBeforeFolderChange = canSave
             previousFolderPreference = folderPreferences.data
@@ -601,7 +591,6 @@ final class MeetingStore: ObservableObject {
             }
         }
         let captured = LibrarySnapshot(
-            contextualChats: meetingID == nil ? contextualChats : lastSavedLibrary.contextualChats,
             meetings: meetings.filter { meetingID == nil || $0.id == meetingID }.map {
                 notesStorage.applyingDraft(to: $0)
             },
@@ -612,7 +601,6 @@ final class MeetingStore: ObservableObject {
         let revisions = externalMeetingRevisions
         let peopleRevision = peopleMutationRevision
         let tagsRevision = tagsMutationRevision
-        let chatsRevision = chatsMutationRevision
         let noteRevisions = Dictionary(
             uniqueKeysWithValues: captured.meetings.map { ($0.id, notesStorage.revision($0.id)) })
         let changed = captured.meetings.filter { !baseline.meetings.contains($0) }
@@ -681,9 +669,6 @@ final class MeetingStore: ObservableObject {
                 } + committedMeetings.filter { changedIDs.contains($0.id) && loaded.contains($0.id) }
             if captured.people != baseline.people { lastSavedLibrary.people = captured.people }
             if captured.tags != baseline.tags { lastSavedLibrary.tags = captured.tags }
-            if captured.contextualChats != baseline.contextualChats {
-                lastSavedLibrary.contextualChats = captured.contextualChats
-            }
             if let warning = result.warning { errorMessage = warning }
             if let error = result.indexError { libraryDataStatus.error = error }
             if !result.changedPaths.isEmpty {
@@ -716,7 +701,6 @@ final class MeetingStore: ObservableObject {
         }
         if peopleMutationRevision == peopleRevision { people = baseline.people }
         if tagsMutationRevision == tagsRevision { tags = baseline.tags }
-        if chatsMutationRevision == chatsRevision { contextualChats = baseline.contextualChats }
         errorMessage = "Couldn’t save changes. " + (result.error ?? "Try again.")
         return false
     }
@@ -888,11 +872,6 @@ final class MeetingStore: ObservableObject {
         externalReloadGeneration = UUID()
         meetings = []
         lastSavedLibrary.meetings = []
-    }
-    @discardableResult func saveContextChat(key: String, messages: [ChatMessage]) async -> Bool {
-        guard canSave else { return false }
-        contextualChats[key] = messages
-        return await save()
     }
     @discardableResult func saveSettings() -> Bool {
         guard canSave else {
@@ -1096,7 +1075,7 @@ final class MeetingStore: ObservableObject {
                 self.lastSavedLibrary.meetings.removeAll { $0.id == id }
                 self.meetingCatalog.removeAll { $0.id == id }
                 self.visibleMeetingIDs.removeAll { $0 == id }
-                await self.localSearch.removeMeeting(id)
+                await self.quickSearch.removeMeeting(id)
                 do { try await self.notesStorage.discard(id) }
                 catch {
                     self.errorMessage =
@@ -1175,17 +1154,6 @@ final class MeetingStore: ObservableObject {
             for source in sources { people[targetIndex] = PersonMerge.combining(source, into: people[targetIndex]) }
             people.removeAll { sourceIDs.contains($0.id) }
             for index in meetings.indices { merge.apply(to: &meetings[index]) }
-            let targetKey = Self.contextChatKey(personID: targetID)
-            for source in sources {
-                let sourceKey = Self.contextChatKey(personID: source.id)
-                if let messages = contextualChats.removeValue(forKey: sourceKey) {
-                    var combined = contextualChats[targetKey] ?? []
-                    for message in messages where !combined.contains(where: { $0.id == message.id }) {
-                        combined.append(message)
-                    }
-                    contextualChats[targetKey] = combined.sorted { $0.createdAt < $1.createdAt }
-                }
-            }
             return await saveStagedVoiceChange(personMerge: merge)
         }
     }
@@ -1203,7 +1171,6 @@ final class MeetingStore: ObservableObject {
                 return false
             }
             people.removeAll { $0.id == id }
-            contextualChats.removeValue(forKey: Self.contextChatKey(personID: id))
             return await saveStagedVoiceChange()
         }
     }
@@ -1287,7 +1254,6 @@ final class MeetingStore: ObservableObject {
         guard canSave, await removeRelationships(tagID: id) else { return }
         tags.removeAll { $0.id == id }
         for index in people.indices { people[index].tagIDs.removeAll { $0 == id } }
-        contextualChats.removeValue(forKey: Self.contextChatKey(tagID: id))
         await save()
     }
     func directory(for id: UUID) -> URL { MeetingFolderStorage.folder(id: id, directory: dataDirectory) }
@@ -1520,7 +1486,7 @@ final class MeetingStore: ObservableObject {
         }
         captureTransition = false
         isFinalizingRecording = false
-        localSearch.deferredRecordingChanges = false
+        quickSearch.deferredRecordingChanges = false
         scheduleSearchIndexing()
         resumeSearchIndexingAfterRecording()
         if voiceLibrary.isLoaded, !isPreparingToQuit, !isChangingLibrary {
@@ -1581,7 +1547,7 @@ final class MeetingStore: ObservableObject {
     @discardableResult func finalizeForQuit() async -> Bool {
         isPreparingToQuit = true
         if voiceLibrary.isLoaded { await voicePreparation.shutdown() }
-        await localSearch.shutdown()
+        await quickSearch.shutdown()
         libraryCopyTask?.cancel()
         await libraryCopyTask?.value
         RecordingPermissions.cancelPendingStart()

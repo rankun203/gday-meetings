@@ -170,7 +170,7 @@ struct TaskDisplayHistoryTests {
         let journal = ManagedTaskJournal(url: root.appendingPathComponent("tasks.jsonl"))
         let kinds: [BackgroundJob.Kind] = [
             .transcription, .diarization, .summary, .recordingFinalization, .speakerAssociation, .todoExtraction,
-            .libraryIndex, .searchIndex, .chat, .archive, .contextChat, .importAudio, .init(rawValue: "futureKind"),
+            .libraryIndex, .searchIndex, .archive, .importAudio, .init(rawValue: "futureKind"),
         ]
         let records = kinds.flatMap { kind in
             [false, true].map { automatic in

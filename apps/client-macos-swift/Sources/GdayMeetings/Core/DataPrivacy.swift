@@ -2,7 +2,7 @@ import Foundation
 
 /// Data types the app manages, in Settings → Data Privacy order.
 enum PrivacyDataType: String, CaseIterable, Identifiable {
-    case audio, meetingDetails, notes, transcripts, summaries, todos, chat, peopleAndTags, voiceSamples,
+    case audio, meetingDetails, notes, transcripts, summaries, todos, peopleAndTags, voiceSamples,
         credentials, settings, logs
     var id: String { rawValue }
     var title: String {
@@ -13,7 +13,6 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
         case .transcripts: "Transcripts"
         case .summaries: "Summaries"
         case .todos: "To-Dos"
-        case .chat: "Chat Messages"
         case .peopleAndTags: "People and Tags"
         case .voiceSamples: "Voice Recognition Data"
         case .credentials: "Credentials"
@@ -27,7 +26,7 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
         case .audio: "Microphone and system audio tracks. Live transcription audio is processed on this Mac."
         case .meetingDetails: "Title, date, duration, language, and recording devices"
         case .notes:
-            "Notes text and referenced images. Summary providers receive images when Image Input supports them; chat sends text only."
+            "Notes text and referenced images. Summary providers receive images when Image Input supports them."
         case .peopleAndTags: "Names, email addresses, notes, and speaker assignments"
         case .voiceSamples:
             "Voice patterns from transcription results and speaker assignments. Recognition runs on this Mac."
@@ -43,7 +42,6 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
         case .transcripts: "text.quote"
         case .summaries: "sparkles"
         case .todos: "checklist"
-        case .chat: "bubble.left.and.bubble.right"
         case .peopleAndTags: "person.2"
         case .voiceSamples: "waveform.badge.person.crop"
         case .credentials: "key"
@@ -55,7 +53,7 @@ enum PrivacyDataType: String, CaseIterable, Identifiable {
 
 /// What sends data. Cases are in sentence order: automatic first, then actions.
 enum PrivacyTrigger: Int, Comparable {
-    case afterRecording, afterTranscription, transcribe, summarizeOrChat, archive
+    case afterRecording, afterTranscription, transcribe, summarize, archive
     /// Opening an enabled provider's panel checks it and lists its models; saving and
     /// Check Connection happen in that panel.
     case openProvider
@@ -68,7 +66,7 @@ enum PrivacyTrigger: Int, Comparable {
     fileprivate var action: String? {
         switch self {
         case .transcribe: "transcribe a meeting"
-        case .summarizeOrChat: "generate a summary or send a chat message"
+        case .summarize: "generate a summary"
         case .archive: "choose Archive to Server"
         case .openProvider: "open the provider in Settings"
         case .editProvider: "edit the provider in Settings"
@@ -161,7 +159,7 @@ struct PrivacyContext {
 }
 
 /// Derives Settings → Data Privacy from provider settings. Each rule mirrors the
-/// guard that allows the matching request: MeetingIntelligence (summaries, chat),
+/// guard that allows the matching request: MeetingIntelligence (summaries),
 /// ProviderTranscription (transcription), ServerArchive (archive),
 /// ServiceProvidersView and ProviderModelListPolicy (checks and model
 /// lists), and ProviderLanguageSelection (explicit language discovery).
@@ -203,20 +201,20 @@ enum DataPrivacy {
                 for trigger in triggers {
                     routes.append(.init(data: [.audio, .meetingDetails], trigger: trigger, receivers: [transcriber]))
                 }
-            case .openAICompatible, .filedrop, .speakerLabeling, .localSearch, .appleSpeech:
+            case .openAICompatible, .filedrop, .speakerLabeling, .quickSearch, .appleSpeech:
                 continue
             }
         }
 
-        // Summaries and chat send meeting context and Summary Prompt; to-dos are not included.
+        // Summaries send meeting context and Summary Prompt; existing summaries and to-dos are not included.
         if let summarizer = provider(settings.summaryProviderID), summarizer.kind == .openAICompatible,
             summarizer.supports(.summarization), hasText(summarizer.model),
             (try? ProviderEndpoint.base(summarizer.endpoint)) != nil
         {
             routes.append(
                 .init(
-                    data: [.meetingDetails, .notes, .transcripts, .summaries, .chat, .peopleAndTags, .settings],
-                    trigger: .summarizeOrChat, receivers: [summarizer]))
+                    data: [.meetingDetails, .notes, .transcripts, .peopleAndTags, .settings],
+                    trigger: .summarize, receivers: [summarizer]))
             if settings.autoSummarize {
                 routes.append(
                     .init(
@@ -231,7 +229,7 @@ enum DataPrivacy {
                 routes.append(
                     .init(
                         data: [
-                            .audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .chat, .peopleAndTags,
+                            .audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .peopleAndTags,
                         ],
                         trigger: .archive, receivers: [website]))
             }

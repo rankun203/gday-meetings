@@ -117,7 +117,7 @@ import Testing
                 Issue.record("A disabled provider must not be checked")
             }
             catch {
-                #expect(error.localizedDescription.contains("Enable This Provider"))
+                #expect(error.localizedDescription.contains("Enable this provider"))
             }
         }
     }

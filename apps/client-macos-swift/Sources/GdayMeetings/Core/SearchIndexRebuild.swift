@@ -90,7 +90,7 @@ final class SearchIndexRebuildWriter: Sendable {
     }
 }
 
-extension LocalSearchController {
+extension QuickSearchController {
     /// Memory changes and the write is queued in one main-actor step, so admission checks never
     /// read a state older than one already saved and files land in the same order.
     /// A failed write restores the previous request unless a newer one replaced it.
@@ -139,36 +139,36 @@ extension MeetingStore {
     /// not cancel children: if the write fails, the rebuild resumes with its children intact.
     func isSearchRebuildCancelled(_ batchID: UUID) -> Bool {
         !isSearchRebuildActive(batchID)
-            && !(localSearch.durableRebuildRequest?.id == batchID
-                && localSearch.durableRebuildRequest?.isActive == true)
+            && !(quickSearch.durableRebuildRequest?.id == batchID
+                && quickSearch.durableRebuildRequest?.isActive == true)
     }
 
     /// The written, active batch whose in-memory request is no longer active; its children wait.
     var searchRebuildPendingCancellation: UUID? {
-        guard let durable = localSearch.durableRebuildRequest, durable.isActive, !isSearchRebuildActive(durable.id)
+        guard let durable = quickSearch.durableRebuildRequest, durable.isActive, !isSearchRebuildActive(durable.id)
         else { return nil }
         return durable.id
     }
 
     func cancelSearchIndexRebuild() async {
-        guard var request = localSearch.rebuildRequest, request.isActive else { return }
+        guard var request = quickSearch.rebuildRequest, request.isActive else { return }
         // Persist cancellation first, so launch recovery cannot admit more children.
         request.state = .cancelled
         do {
-            try await localSearch.saveRebuild(request)
-            localSearch.status = request.progress
+            try await quickSearch.saveRebuild(request)
+            quickSearch.status = request.progress
             if !((await cancelManagedTaskBatch(request.id))) {
-                localSearch.error = managedTaskJournalError ?? "Couldn't cancel all rebuild tasks. Try again in Tasks."
+                quickSearch.error = managedTaskJournalError ?? "Couldn't cancel all rebuild tasks. Try again in Tasks."
             }
         }
-        catch { localSearch.error = error.localizedDescription }
+        catch { quickSearch.error = error.localizedDescription }
     }
 
     func refreshSearchIndexRebuild() async throws {
-        guard let original = localSearch.rebuildRequest, original.isActive else { return }
+        guard let original = quickSearch.rebuildRequest, original.isActive else { return }
         let tasks = try await managedTasksForBatch(original.id)
         let present = await existingMeetings(original.meetings ?? [])
-        guard var request = localSearch.rebuildRequest, request.id == original.id, request.isActive else { return }
+        guard var request = quickSearch.rebuildRequest, request.id == original.id, request.isActive else { return }
         // A set collected during the await came from the index and needs no filtering.
         if let meetings = request.meetings, meetings == original.meetings {
             request.meetings = meetings.intersection(present)
@@ -195,7 +195,7 @@ extension MeetingStore {
         if let meetings = request.meetings, request.finished == meetings.count {
             request.state = .completed
         }
-        if request != localSearch.rebuildRequest { try await localSearch.saveRebuild(request) }
+        if request != quickSearch.rebuildRequest { try await quickSearch.saveRebuild(request) }
     }
 
     /// Matches `containsMeeting` for many meetings with one index query off the main actor.

@@ -135,8 +135,6 @@ import Testing
         projected.speakers[0].manuallyAssigned = true
         projected.speakers[0].voiceReviewOrigin = .init(speakerID: UUID(), personID: sourceID)
         #expect(await store.updateMeeting(projected))
-        let chat = ChatMessage(content: "Synthetic question")
-        await store.saveContextChat(key: MeetingStore.contextChatKey(personID: sourceID), messages: [chat])
         store.clearLoadedMeetingCache()
         let merged = await store.mergePerson(id: sourceID, into: targetID)
         try #require(merged, Comment(rawValue: store.errorMessage ?? "Merge failed without an error"))
@@ -148,7 +146,6 @@ import Testing
         #expect(person.notes.contains(source.notes) && person.notes.contains(target.notes))
         #expect(person.notes.contains(source.email))
         #expect(person.voiceSamples == source.voiceSamples)
-        #expect(reopened.contextualChats[MeetingStore.contextChatKey(personID: targetID)] == [chat])
         #expect(reopened.voiceLibrary.examples.first?.personID == targetID)
         #expect(reopened.voiceLibrary.decisions.first?.personID == targetID)
         #expect(!reopened.voiceLibrary.canUndo)

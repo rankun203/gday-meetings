@@ -280,7 +280,7 @@ extension MeetingStore {
             }
         case .runpod:
             try await transcribeOnRunPod(id: id, provider: provider, meeting: meeting, attempt: &attempt)
-        case .openAICompatible, .filedrop, .speakerLabeling, .localSearch:
+        case .openAICompatible, .filedrop, .speakerLabeling, .quickSearch:
             throw ServiceError("This provider doesn’t support transcription.")
         }
     }

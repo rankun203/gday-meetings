@@ -50,9 +50,9 @@ import Testing
         let settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
         #expect(settings.captureMicrophone)
         #expect(settings.serviceProviders.count == 2)
-        #expect(Set(settings.serviceProviders.map(\.kind)) == [.localSearch, .speakerLabeling])
+        #expect(Set(settings.serviceProviders.map(\.kind)) == [.quickSearch, .speakerLabeling])
         #expect(settings.serviceProviders.first { $0.id == settings.diarizationProviderID }?.kind == .speakerLabeling)
-        #expect(settings.serviceProviders.first?.kind == .localSearch)
+        #expect(settings.serviceProviders.first?.kind == .quickSearch)
         #expect(settings.searchProviderID == settings.serviceProviders.first?.id)
         var secret = settings
         var provider = ServiceProvider(kind: .runpod)
@@ -140,15 +140,6 @@ import Testing
         #expect(todos.count == 2)
         #expect(todos[0].title == "Send report")
         #expect(todos[1].isCompleted)
-    }
-    @Test func contextualChatPersistsIndependently() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = MeetingStore(dataDirectory: root)
-        let person = await store.addPerson(name: "Taylor")
-        let key = MeetingStore.contextChatKey(personID: person)
-        await store.saveContextChat(key: key, messages: [ChatMessage(content: "What did we decide?")])
-        #expect(MeetingStore(dataDirectory: root).contextualChats[key]?.first?.content == "What did we decide?")
     }
     @Test func archiveRemovesPrivateTaskCapability() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

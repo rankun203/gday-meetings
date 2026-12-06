@@ -26,7 +26,6 @@ enum RecordingMeetingMerge {
         try merge(\.duration)
         try merge(\.summary)
         try merge(\.tagIDs)
-        try merge(\.chat)
         try merge(\.todos)
         // Audio files and their profile describe one artifact and must agree.
         let localAudioChanged =

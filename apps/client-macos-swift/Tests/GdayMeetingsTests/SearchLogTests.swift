@@ -64,7 +64,7 @@ struct SearchLogTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let index = try LibraryIndex(directory: root)
         let log = SearchLog(
-            directory: root, providerKey: ProviderKey.libraryTextSearch, providerID: LocalTextSearchProvider.id)
+            directory: root, providerKey: ProviderKey.textSearch, providerID: TextSearchProvider.id)
         let meetingID = UUID()
         let session = LibrarySearchSession(loadPage: { _, _, _, _ in
             .init(
@@ -117,7 +117,7 @@ extension SearchLogTests {
     @Test func failuresAndCancellationHaveTerminalEventsWithoutResults() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         for cancelled in [false, true] {
             let encoder = SearchLogFailureEncoder(waits: cancelled)
             let provider = SemanticSearchProvider(

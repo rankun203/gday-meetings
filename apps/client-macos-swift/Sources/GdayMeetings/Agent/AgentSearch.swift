@@ -21,7 +21,7 @@ struct AgentSearchFilters: Sendable, Equatable {
     var before: Date? = nil
 }
 
-/// Dense retrieval the `search` tool calls. The app adapts its Fast search provider.
+/// Dense retrieval the `search` tool calls. The app adapts its Quick Search provider.
 protocol AgentSearchBackend: Sendable {
     func search(_ query: String, limit: Int, filters: AgentSearchFilters) async throws -> [AgentSearchPassage]
 }
@@ -153,7 +153,7 @@ struct AgentSearchTool: AgentTool {
     }
 }
 
-/// Adapts a `SearchProvider` (the Fast search provider) to the `search` tool.
+/// Adapts a `SearchProvider` (the Quick Search provider) to the `search` tool.
 struct AgentProviderSearchBackend: AgentSearchBackend {
     let provider: any SearchProvider
     let library: AgentLibrary
@@ -233,7 +233,7 @@ final class AgentMeetingFolders: @unchecked Sendable {
 }
 
 /// Records each model request in the Data Privacy history of every meeting whose files
-/// first reached the provider in that request, as context chat does for its meetings.
+/// first reached the provider in that request.
 /// Library-wide files, such as AGENTS.md and People records, have no history to record into.
 struct AgentMeetingDataRecorder: AgentDataRecorder {
     let library: AgentLibrary

@@ -32,8 +32,8 @@ extension ServiceProvider {
         guard kind.capabilities.contains(capability) else { return .notReady("Capability unavailable.") }
         guard isEnabled else { return .notReady("Provider is turned off.") }
         guard enabledCapabilities.contains(capability) else { return .notReady("Capability is turned off.") }
-        if kind == .localSearch {
-            return await (models ?? .shared).health(for: (localSearch ?? .init()).selectedModel.localID)
+        if kind == .quickSearch {
+            return await (models ?? .shared).health(for: (quickSearch ?? .init()).selectedModel.localID)
         }
         if kind.isLocalSpeaker {
             for id in localModelIDs(for: capability) {
@@ -332,7 +332,7 @@ extension MeetingStore {
 
 extension ServiceProvider {
     func localModelIDs(for capability: ProviderCapability) -> [LocalModelID] {
-        if kind == .localSearch, capability == .search { return [(localSearch ?? .init()).selectedModel.localID] }
+        if kind == .quickSearch, capability == .search { return [(quickSearch ?? .init()).selectedModel.localID] }
         guard kind.isLocalSpeaker else { return [] }
         if capability == .diarization { return [.community1] }
         return []

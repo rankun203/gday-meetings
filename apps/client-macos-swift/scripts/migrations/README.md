@@ -35,6 +35,33 @@ Data event paths stay as recorded. Unknown files stay in place and are listed. S
 
 Before changing anything, apply records the plan and the backup's inventory in `.archive/storage-v2-migration.json`. If a run stops partway, keep the app closed and run the same apply command again: it checks the backup against the recorded inventory, rechecks the library, and finishes the recorded steps, including each step of the keyword index removal. A run that stops before the record exists changed nothing; apply again with a new backup folder.
 
+# Quick Search settings and chat removal
+
+Use `settings_quick_search.py` after library storage v2. It renames Local Search to Quick Search in `settings.json` and moves chat data that the app no longer reads. It requires Python 3.10 or later and uses only the standard library. Quit every copy of Gday Meetings first and keep it closed until the command finishes.
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/settings_quick_search.py \
+  "$HOME/.local/share/com.gdaymeetings.macos"
+```
+
+The default is a dry run that lists each change. Apply with a new backup folder outside the library:
+
+```sh
+uv run --no-project python apps/client-macos-swift/scripts/migrations/settings_quick_search.py \
+  "$HOME/.local/share/com.gdaymeetings.macos" \
+  --apply --backup "$HOME/.local/share/gday-meetings-backups/before-quick-search"
+```
+
+Apply refuses to run while Gday Meetings is open or while `.document-transaction` holds an interrupted save. It copies every file it will change into the backup folder and verifies the copies before changing anything. Then it:
+
+- Changes provider kind `localSearch` to `quickSearch` and its `localSearch` settings field to `quickSearch`. The names "Local Search", "Local Voice Search" and "Local Voice Search (CLSP)" become "Quick Search"; a name chosen by the person stays. A provider that still points at the retired CLSP worker is turned off.
+- Adds `isTextSearchEnabled` (off) unless it is already set.
+- Moves `context-chats.json` to `.archive/context-chats.json`.
+- Moves meeting chat from `content.json` to `.archive/meetings/<folder>/content-chat.json` and removes the `chat` field. Empty `chat` fields stay; the app ignores them and drops them on its next save of that meeting.
+- Moves `providers/library-text-search/` to `providers/text-search/`.
+
+`settings.json` stays 0600 and each file is replaced atomically. After applying, it checks that nothing is left to change. A repeated run reports that no migration is needed. If a run stops partway, keep the app closed and apply again with a new backup folder; each step checks what it finds and skips work already done.
+
 # Saved transcript arrays to JSONL
 
 Use `transcript_jsonl.py` to convert the local `transcript.json` segment arrays used before the canonical JSONL change. This is an explicit maintenance command, not an automatic app migration. It requires Python 3.10 or later and uses only the standard library.

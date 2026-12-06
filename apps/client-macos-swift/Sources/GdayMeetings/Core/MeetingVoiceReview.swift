@@ -210,7 +210,7 @@ extension MeetingStore {
         guard people.first(where: { $0.id == created.id }) == created,
             !library.examples.contains(where: {
                 !ids.contains($0.id) && ($0.personID == created.id || $0.namedPersonID == created.id)
-            }), contextualChats[Self.contextChatKey(personID: created.id)]?.isEmpty != false
+            })
         else {
             errorMessage = "This person changed after naming. Keep the person and edit the samples individually."
             return false

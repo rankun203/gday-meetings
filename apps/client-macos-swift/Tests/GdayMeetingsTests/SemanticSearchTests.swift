@@ -48,7 +48,7 @@ struct SemanticSearchTests {
         var meeting = Meeting(title: "Synthetic cancel")
         meeting.transcript = [.init(start: 0, end: 8, text: "Cancel passage")]
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: SlowQuerySemanticEncoder())
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
@@ -78,7 +78,7 @@ struct SemanticSearchTests {
         }
         try MeetingFolderStorage.write(kept, directory: root)
         try MeetingFolderStorage.write(removed, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: FixtureSemanticEncoder())
         try await provider.updateIndex(meetingID: kept.id) { _ in }
@@ -119,7 +119,7 @@ struct SemanticSearchTests {
         meeting.transcript.append(
             .init(start: 7260, end: 7268, text: "speaker passage", speakerID: speaker.id, source: .microphone))
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
@@ -189,7 +189,7 @@ struct SemanticSearchTests {
             .init(start: 0, end: 8, text: "speaker passage", speakerID: speaker.id, source: .microphone)
         ]
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
@@ -202,7 +202,7 @@ struct SemanticSearchTests {
             #expect(result.value.results.first?.scoreBreakdown?.matchedPeople == 1)
         }
         let reopened = try SemanticSearchIndex(
-            directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+            directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         var queryVector = Array(repeating: 0.0, count: encoder.modelID.dimensions)
         queryVector[0] = 1
         let persisted = try await reopened.search(vector: queryVector, model: .granite97M, request: request, boost: 0.1)
@@ -304,7 +304,7 @@ extension SemanticSearchTests {
         meeting.summary = "- [ ] Send the report"
         let original = try SemanticSource.fingerprint(meeting)
         meeting.language = "fr"
-        meeting.chat.append(.init(content: "A separate chat message"))
+        meeting.todos.append(.init(title: "A separate to-do"))
         meeting.summary = "- [x] Send the report"
         #expect(try SemanticSource.fingerprint(meeting) == original)
         meeting.title = "Revised discussion"
@@ -337,14 +337,14 @@ extension SemanticSearchTests {
         var meeting = Meeting(title: "Synthetic discussion")
         meeting.summary = "- [ ] Send the report"
         try MeetingFolderStorage.write(meeting, directory: root)
-        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.localSearch)
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
         let encoder = FixtureSemanticEncoder()
         let provider = SemanticSearchProvider(
             id: UUID(), configuration: .init(), directory: root, index: index, encoder: encoder)
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
         let count = await encoder.passages
         meeting.summary = "- [x] Send the report"
-        meeting.chat.append(.init(content: "A separate chat message"))
+        meeting.todos.append(.init(title: "A separate to-do"))
         try MeetingFolderStorage.write(meeting, directory: root)
         try await provider.updateIndex(meetingID: meeting.id) { _ in }
         #expect(await encoder.passages == count)

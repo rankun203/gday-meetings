@@ -193,7 +193,6 @@ struct TaskDescription {
         case .recordingFinalization: "Save Recording"
         case .speakerAssociation: "Speaker Association"
         case .todoExtraction: "Extract To-Dos"
-        case .chat, .contextChat: "Chat"
         case .archive: "Archive"
         case .importAudio: "Audio Import"
         default: "Other Task"

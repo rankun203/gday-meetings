@@ -1,7 +1,7 @@
 import Foundation
 
-/// Semantic text search uses managed local assets. Retired subprocess fields are ignored on decode.
-struct LocalSearchConfiguration: Codable, Equatable, Sendable {
+/// Quick Search settings: the semantic model, which uses managed local assets, and ranking.
+struct QuickSearchConfiguration: Codable, Equatable, Sendable {
     var semanticModel: SemanticModelID?
     var speakerMatchBoost: Double?
     var selectedModel: SemanticModelID { semanticModel ?? .granite97M }

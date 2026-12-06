@@ -16,9 +16,7 @@ struct BackgroundJob: Identifiable, Equatable {
         static let todoExtraction = Self(rawValue: "todoExtraction")
         static let libraryIndex = Self(rawValue: "libraryIndex")
         static let searchIndex = Self(rawValue: "searchIndex")
-        static let chat = Self(rawValue: "chat")
         static let archive = Self(rawValue: "archive")
-        static let contextChat = Self(rawValue: "contextChat")
         static let importAudio = Self(rawValue: "importAudio")
         init(from decoder: Decoder) throws { rawValue = try decoder.singleValueContainer().decode(String.self) }
         func encode(to encoder: Encoder) throws {
@@ -28,8 +26,6 @@ struct BackgroundJob: Identifiable, Equatable {
     }
     enum Scope: Hashable, Sendable {
         case meeting(UUID)
-        /// A person, tag, or library chat, keyed by MeetingStore.contextChatKey.
-        case context(String)
         case library
     }
     struct Key: Hashable, Sendable {

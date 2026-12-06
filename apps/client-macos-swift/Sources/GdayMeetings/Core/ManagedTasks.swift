@@ -146,7 +146,7 @@ extension MeetingStore {
     {
         guard !notesStorage.isEditing(id), batchID.map(isSearchRebuildActive) ?? true else { return nil }
         if recordingID != nil || isStartingRecording || isFinalizingRecording {
-            localSearch.deferredRecordingChanges = true
+            quickSearch.deferredRecordingChanges = true
             guard force else { return nil }
         }
         guard let selected = selectedSearchProvider else { return nil }
@@ -180,7 +180,7 @@ extension MeetingStore {
                     }
                 ).value
             else { return nil }
-            source = (selected.localSearch ?? .init()).selectedModel.space + ":" + fingerprint
+            source = (selected.quickSearch ?? .init()).selectedModel.space + ":" + fingerprint
         }
         return await enqueueManagedTask(
             kind: .searchIndex, subject: .init(id: id, title: meetingTitle), providerID: selected.id,
@@ -235,7 +235,7 @@ extension MeetingStore {
             }
             // Finish cancellation before a replacement can use the same background-job key.
             // Completion requests a fresh scan, which admits the newest saved source.
-            localSearch.restartedIndexTasks.insert(active.id)
+            quickSearch.restartedIndexTasks.insert(active.id)
             await cancelManagedTaskCommand(id: active.id, userInitiated: false)
             scheduleSearchIndexing()
             return nil
@@ -580,8 +580,8 @@ extension MeetingStore {
             guard processingRecordingGeneration == generation, recordingID == nil,
                 !isStartingRecording, !isFinalizingRecording
             else { return }
-            if localSearch.deferredRecordingChanges || localSearch.scanRequested {
-                localSearch.deferredRecordingChanges = false
+            if quickSearch.deferredRecordingChanges || quickSearch.scanRequested {
+                quickSearch.deferredRecordingChanges = false
                 scheduleSearchIndexing()
             }
             await recoverUnfinishedManagedTasks()
@@ -600,7 +600,7 @@ extension MeetingStore {
         Task { [weak self] in
             for operation in operations { await operation.value }
             guard let self, self.processingRecordingGeneration == generation else { return }
-            await self.localSearch.pauseIndexingForRecording()
+            await self.quickSearch.pauseIndexingForRecording()
         }
     }
 
@@ -830,7 +830,7 @@ extension MeetingStore {
                     await completeManagedTask(
                         id, state: .cancelled, recovery: .manual,
                         message: task.kind == .searchIndex
-                            ? (localSearch.restartedIndexTasks.contains(id) && !managedTaskStopRequests.contains(id)
+                            ? (quickSearch.restartedIndexTasks.contains(id) && !managedTaskStopRequests.contains(id)
                                 ? ManagedTaskRecord.searchIndexRestartedMessage : "Search indexing stopped.")
                             : task.kind == .diarization
                                 ? "Speaker diarization cancelled. The current transcript was kept."
@@ -924,7 +924,7 @@ extension MeetingStore {
         let ownedOperation = managedTaskOperations.removeValue(forKey: id) != nil
         managedMaintenancePauseRequests.remove(id)
         if !task.state.isActive {
-            localSearch.restartedIndexTasks.remove(id)
+            quickSearch.restartedIndexTasks.remove(id)
             managedTaskAwakeTime.timedOut.remove(id)
         }
         if committed, task.state == .paused, task.recovery == .automatic,
@@ -969,7 +969,7 @@ extension MeetingStore {
             return
         }
         if task.state == .queued || task.state == .paused || task.isPreview {
-            let restarted = !userInitiated && localSearch.restartedIndexTasks.contains(id)
+            let restarted = !userInitiated && quickSearch.restartedIndexTasks.contains(id)
             await finishManagedTask(
                 id, state: .cancelled, recovery: .manual,
                 message: restarted
@@ -1193,7 +1193,7 @@ extension MeetingStore {
             }
             managedTasks.removeAll { $0.id == task.id }
             managedTaskStopRequests.remove(task.id)
-            updateSearchMaintenanceBatch(scanActive: localSearch.scanTask != nil)
+            updateSearchMaintenanceBatch(scanActive: quickSearch.scanTask != nil)
             invalidateTaskHistory(previous: task, current: nil)
             noteContentTaskTransition(previous: task, current: nil)
             managedTaskRevision += 1
@@ -1274,7 +1274,7 @@ extension MeetingStore {
         managedTaskAttentionCount = snapshot.attentionCount
         managedTaskScopeCounts = snapshot.scopeCounts
         managedMaintenanceStateCounts = snapshot.maintenanceCounts
-        updateSearchMaintenanceBatch(scanActive: localSearch.scanTask != nil)
+        updateSearchMaintenanceBatch(scanActive: quickSearch.scanTask != nil)
         managedTaskActiveCounts = snapshot.activeCounts
         for id in Array(managedTaskWaiters.keys)
         where !snapshot.activeIDs.contains(id) && managedTaskOperations[id] == nil {

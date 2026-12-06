@@ -176,7 +176,7 @@ final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
     }
 }
 
-/// A stand-in for Quick search: OpenAI embeddings (256 dimensions) fused with BM25 by
+/// A stand-in for Quick Search: OpenAI embeddings (256 dimensions) fused with BM25 by
 /// reciprocal rank, over 3-row transcript windows plus summaries and notes. The app's
 /// search fuses its local embeddings with BM25 the same way.
 actor EvalSearchIndex: AgentSearchBackend {

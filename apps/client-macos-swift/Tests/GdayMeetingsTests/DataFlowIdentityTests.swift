@@ -112,7 +112,7 @@ struct DataFlowIdentityTests {
         #expect(events.allSatisfy { $0.dataFlow.bodies == ["assets/image (draft).png"] })
     }
 
-    @MainActor @Test func summaryAndChatPathsExcludeLibraryScopedDescriptors() {
+    @MainActor @Test func summaryPathsExcludeLibraryScopedDescriptors() {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = MeetingStore(dataDirectory: root)
@@ -120,8 +120,6 @@ struct DataFlowIdentityTests {
         meeting.notes = "Synthetic note"
         meeting.summary = "Synthetic summary"
         #expect(store.summaryDataFilePaths(meeting, messages: []) == ["metadata.json", "content.json", "notes.md"])
-        #expect(store.chatDataFilePaths(meeting) == ["metadata.json", "content.json", "notes.md", "summary.md"])
-        #expect(store.chatDataFilePaths(meeting, contextual: true) == ["metadata.json", "notes.md", "summary.md"])
     }
 
     private func receipt(targetID: UUID, targetName: String) -> DataFlow {

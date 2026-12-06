@@ -224,7 +224,7 @@ extension TaskAttentionTimingTests {
         let store = MeetingStore(dataDirectory: root)
         await store.flushManagedTaskCommands()
         let meetingID = await store.createMeeting(title: "Synthetic meeting")
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         store.recordingID = UUID()

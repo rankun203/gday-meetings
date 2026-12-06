@@ -69,7 +69,7 @@ extension MeetingStore {
     }
 
     func isSearchRebuildActive(_ batchID: UUID) -> Bool {
-        localSearch.rebuildRequest?.id == batchID && localSearch.rebuildRequest?.isActive == true
+        quickSearch.rebuildRequest?.id == batchID && quickSearch.rebuildRequest?.isActive == true
     }
 
     func managedTasksForBatch(_ batchID: UUID) async throws -> [ManagedTaskRecord] {

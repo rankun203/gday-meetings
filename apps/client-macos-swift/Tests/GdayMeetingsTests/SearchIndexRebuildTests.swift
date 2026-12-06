@@ -18,18 +18,18 @@ private final class WrittenStates: @unchecked Sendable {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let controller = LocalSearchController(directory: root, indexDirectory: root)
+        let controller = QuickSearchController(directory: root, indexDirectory: root)
         var request = SearchIndexRebuild()
         let meeting = UUID()
         request.meetings = [meeting]
         request.children[meeting] = UUID()
         request.state = .running
         try await controller.saveRebuild(request)
-        let resumed = LocalSearchController(directory: root, indexDirectory: root)
+        let resumed = QuickSearchController(directory: root, indexDirectory: root)
         #expect(resumed.rebuildRequest == request)
         request.state = .cancelled
         try await resumed.saveRebuild(request)
-        let cancelled = LocalSearchController(directory: root, indexDirectory: root)
+        let cancelled = QuickSearchController(directory: root, indexDirectory: root)
         #expect(cancelled.rebuildRequest?.id == request.id)
         #expect(cancelled.rebuildRequest?.isActive == false)
         #expect(cancelled.rebuildRequest?.children == request.children)
@@ -44,7 +44,7 @@ private final class WrittenStates: @unchecked Sendable {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let controller = LocalSearchController(directory: root, indexDirectory: root)
+        let controller = QuickSearchController(directory: root, indexDirectory: root)
         let gate = DispatchSemaphore(value: 0)
         let written = WrittenStates()
         controller.rebuildWriter.setBeforeWrite { request in
@@ -65,14 +65,14 @@ private final class WrittenStates: @unchecked Sendable {
         try await cancelSave.value
         #expect(written.snapshot == [.running, .cancelled])
         #expect(controller.rebuildRequest?.state == .cancelled)
-        let reloaded = LocalSearchController(directory: root, indexDirectory: root)
+        let reloaded = QuickSearchController(directory: root, indexDirectory: root)
         #expect(reloaded.rebuildRequest?.state == .cancelled)
         #expect(reloaded.rebuildRequest?.meetings == running.meetings)
 
         // The rebuild request lives in the index folder; a file in its place makes it unwritable.
         let blocked = root.appendingPathComponent("blocked-index")
         try Data().write(to: blocked)
-        let unwritable = LocalSearchController(directory: root, indexDirectory: blocked)
+        let unwritable = QuickSearchController(directory: root, indexDirectory: blocked)
         await #expect(throws: (any Error).self) { try await unwritable.saveRebuild(running) }
         #expect(unwritable.rebuildRequest == nil)
     }
@@ -83,7 +83,7 @@ private final class WrittenStates: @unchecked Sendable {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let controller = LocalSearchController(directory: root, indexDirectory: root)
+        let controller = QuickSearchController(directory: root, indexDirectory: root)
         let gate = DispatchSemaphore(value: 0)
         controller.rebuildWriter.setBeforeWrite { _ in gate.wait() }
         var previous = SearchIndexRebuild()
@@ -111,7 +111,7 @@ private final class WrittenStates: @unchecked Sendable {
         // The rebuild request lives in the index folder; a file in its place makes it unwritable.
         let blocked = root.appendingPathComponent("blocked-index")
         try Data().write(to: blocked)
-        let unwritable = LocalSearchController(directory: root, indexDirectory: blocked)
+        let unwritable = QuickSearchController(directory: root, indexDirectory: blocked)
         unwritable.beginRebuild()
         await #expect(throws: (any Error).self) { try await unwritable.awaitRebuildCreation() }
         #expect(unwritable.rebuildRequest == nil)
@@ -127,7 +127,7 @@ private final class WrittenStates: @unchecked Sendable {
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         let first = await store.createMeeting(title: "Synthetic first meeting")
@@ -135,17 +135,17 @@ private final class WrittenStates: @unchecked Sendable {
         var request = SearchIndexRebuild()
         request.meetings = [first, second]
         request.state = .running
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         let child = try #require(
             await store.queueSearchIndex(id: first, revision: "source", force: true, batchID: request.id))
         let gate = DispatchSemaphore(value: 0)
-        store.localSearch.rebuildWriter.setBeforeWrite { written in
+        store.quickSearch.rebuildWriter.setBeforeWrite { written in
             guard written.state == .cancelled else { return }
             gate.wait()
             if !writeSucceeds { throw CocoaError(.fileWriteNoPermission) }
         }
         let cancellation = Task { await store.cancelSearchIndexRebuild() }
-        #expect(try await waitForMainActorTestCondition { store.localSearch.rebuildRequest?.state == .cancelled })
+        #expect(try await waitForMainActorTestCondition { store.quickSearch.rebuildRequest?.state == .cancelled })
 
         // While the write is pending: no new children, and a scheduling pass neither starts nor cancels.
         #expect(!store.isSearchRebuildActive(request.id))
@@ -160,18 +160,18 @@ private final class WrittenStates: @unchecked Sendable {
         gate.signal()
         await cancellation.value
         if writeSucceeds {
-            #expect(store.localSearch.durableRebuildRequest?.state == .cancelled)
+            #expect(store.quickSearch.durableRebuildRequest?.state == .cancelled)
             #expect(store.isSearchRebuildCancelled(request.id))
             #expect(store.managedTask(id: child)?.state == .cancelled)
             #expect(store.managedTask(id: child)?.userStopped == true)
         }
         else {
-            #expect(store.localSearch.rebuildRequest?.state == .running)
-            #expect(store.localSearch.error != nil)
+            #expect(store.quickSearch.rebuildRequest?.state == .running)
+            #expect(store.quickSearch.error != nil)
             #expect(store.isSearchRebuildActive(request.id))
             #expect(store.managedTask(id: child)?.state == .queued)
             #expect(store.managedTask(id: child)?.userStopped == false)
-            store.localSearch.rebuildWriter.setBeforeWrite(nil)
+            store.quickSearch.rebuildWriter.setBeforeWrite(nil)
             #expect(
                 await store.queueSearchIndex(id: second, revision: "source", force: true, batchID: request.id) != nil)
         }
@@ -184,7 +184,7 @@ private final class WrittenStates: @unchecked Sendable {
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         let id = await store.createMeeting(title: "Synthetic unindexed meeting")
@@ -221,9 +221,9 @@ private final class WrittenStates: @unchecked Sendable {
         var request = SearchIndexRebuild()
         request.meetings = [kept, unloaded, UUID()]
         request.state = .running
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         try await store.refreshSearchIndexRebuild()
-        #expect(store.localSearch.rebuildRequest?.meetings == [kept, unloaded])
+        #expect(store.quickSearch.rebuildRequest?.meetings == [kept, unloaded])
         #expect(!store.meetings.contains { $0.id == unloaded })
     }
 
@@ -235,7 +235,7 @@ private final class WrittenStates: @unchecked Sendable {
         let store = MeetingStore(dataDirectory: root)
         await store.managedTaskPreparation?.value
         store.isSchedulingManagedTasks = true
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         store.settings.serviceProviders = [provider]
         store.settings.searchProviderID = provider.id
         var ids: [UUID] = []
@@ -268,7 +268,7 @@ private final class WrittenStates: @unchecked Sendable {
         var request = SearchIndexRebuild()
         request.meetings = [id]
         request.state = .running
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         var child = ManagedTaskRecord(kind: .searchIndex, meetingID: id, meetingTitle: "Synthetic rebuild meeting")
         child.batchID = request.id
         child.state = .completed
@@ -276,9 +276,9 @@ private final class WrittenStates: @unchecked Sendable {
         let journal = store.managedTaskJournal
         try await store.managedTaskIO.perform { try journal.upsert(completed) }
         try await store.refreshSearchIndexRebuild()
-        #expect(store.localSearch.rebuildRequest?.state == .completed)
-        #expect(store.localSearch.rebuildRequest?.finished == 1)
-        #expect(store.localSearch.rebuildRequest?.children[id] == completed.id)
+        #expect(store.quickSearch.rebuildRequest?.state == .completed)
+        #expect(store.quickSearch.rebuildRequest?.finished == 1)
+        #expect(store.quickSearch.rebuildRequest?.children[id] == completed.id)
     }
     @Test func supersededChildWaitsForLatestRevisionInsteadOfCompletingRebuild() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -295,14 +295,14 @@ private final class WrittenStates: @unchecked Sendable {
         child.batchID = request.id
         child.state = .cancelled
         child.userStopped = false
-        try await store.localSearch.saveRebuild(request)
+        try await store.quickSearch.saveRebuild(request)
         let superseded = child
         let journal = store.managedTaskJournal
         try await store.managedTaskIO.perform { try journal.upsert(superseded) }
         try await store.refreshSearchIndexRebuild()
-        #expect(store.localSearch.rebuildRequest?.state == .running)
-        #expect(store.localSearch.rebuildRequest?.finished == 0)
-        #expect(store.localSearch.rebuildRequest?.children[id] == nil)
+        #expect(store.quickSearch.rebuildRequest?.state == .running)
+        #expect(store.quickSearch.rebuildRequest?.finished == 0)
+        #expect(store.quickSearch.rebuildRequest?.children[id] == nil)
     }
 
 }

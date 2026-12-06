@@ -968,7 +968,7 @@ extension MeetingStore {
     }
 
     var visibleSearchMaintenanceBatchActive: Bool {
-        searchMaintenanceBatchActive && (excludedTagIDs.isEmpty || localSearch.scanTask != nil)
+        searchMaintenanceBatchActive && (excludedTagIDs.isEmpty || quickSearch.scanTask != nil)
     }
 
     var showsTaskQueueStatus: Bool {

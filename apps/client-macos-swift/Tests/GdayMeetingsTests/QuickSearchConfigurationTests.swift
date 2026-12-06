@@ -4,7 +4,7 @@ import Testing
 
 @testable import GdayMeetings
 
-struct LocalSearchConfigurationTests {
+struct QuickSearchConfigurationTests {
     @Test func semanticInputShapesKeepDocumentsAndLongQueriesComplete() {
         for model in SemanticModelID.allCases {
             #expect(model.inputTokens(isQuery: true, tokenCount: 128) == 128)
@@ -17,10 +17,10 @@ struct LocalSearchConfigurationTests {
 
     @Test func providerAndSearchDefaultsRoundTripWithoutAffectingLegacySettings() throws {
         let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        #expect(legacy.serviceProviders.first?.kind == .localSearch)
+        #expect(legacy.serviceProviders.first?.kind == .quickSearch)
         #expect(legacy.searchProviderID == legacy.serviceProviders.first?.id)
-        var provider = ServiceProvider(kind: .localSearch)
-        provider.localSearch = .init(
+        var provider = ServiceProvider(kind: .quickSearch)
+        provider.quickSearch = .init(
             semanticModel: .granite311M, speakerMatchBoost: 0.15)
         var settings = legacy
         settings.serviceProviders = [provider]
@@ -34,16 +34,32 @@ struct LocalSearchConfigurationTests {
         #expect(provider.kind.capabilities == [.search])
     }
 
-    @Test func localSearchDefaultsMigrateOnceWithoutRestoringRemovedProviders() throws {
+    /// The shape settings_quick_search.py writes; earlier kinds are migrated by that script, not decoded.
+    @Test func migratedSettingsDecodeAndTextSearchSwitchRoundTrips() throws {
+        let json = #"""
+            {"searchDefaultsVersion":1,"isTextSearchEnabled":false,"serviceProviders":[{"id":"00000000-0000-0000-0000-000000000001","key":"quick-search","kind":"quickSearch","name":"Quick Search","endpoint":"","model":"","isEnabled":true,"enabledCapabilities":["search"],"quickSearch":{"semanticModel":"granite97M"}}]}
+            """#
+        let settings = try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8))
+        #expect(settings.serviceProviders.first?.kind == .quickSearch)
+        #expect(settings.serviceProviders.first?.quickSearch?.semanticModel == .granite97M)
+        #expect(!settings.isTextSearchEnabled)
+        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(!restored.isTextSearchEnabled)
+        #expect(!AppSettings().isTextSearchEnabled)
+        let old = Data(json.replacingOccurrences(of: #""kind":"quickSearch""#, with: #""kind":"localSearch""#).utf8)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(AppSettings.self, from: old) }
+    }
+
+    @Test func quickSearchDefaultsMigrateOnceWithoutRestoringRemovedProviders() throws {
         let fresh = AppSettings()
-        #expect(fresh.serviceProviders.first?.kind == .localSearch)
+        #expect(fresh.serviceProviders.first?.kind == .quickSearch)
         #expect(fresh.searchProviderID == fresh.serviceProviders.first?.id)
         var migrated = try JSONDecoder().decode(
             AppSettings.self, from: Data(#"{"defaultSearchMode":"text"}"#.utf8))
         let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(migrated))
-        #expect(restored.selectedSearchProvider?.kind == .localSearch)
+        #expect(restored.selectedSearchProvider?.kind == .quickSearch)
         #expect(restored.serviceProviders.count == 2)
-        #expect(Set(restored.serviceProviders.map(\.kind)) == [.localSearch, .speakerLabeling])
+        #expect(Set(restored.serviceProviders.map(\.kind)) == [.quickSearch, .speakerLabeling])
         #expect(restored.serviceProviders.first { $0.id == restored.diarizationProviderID }?.kind == .speakerLabeling)
         migrated.serviceProviders = []
         let removed = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(migrated))
@@ -52,8 +68,8 @@ struct LocalSearchConfigurationTests {
 
     @Test(arguments: ["text", "fusion", "semantic"])
     func obsoleteModeCannotOverrideGeneralProviderSelection(_ mode: String) throws {
-        let first = ServiceProvider(kind: .localSearch)
-        let selected = ServiceProvider(kind: .localSearch, among: [first])
+        let first = ServiceProvider(kind: .quickSearch)
+        let selected = ServiceProvider(kind: .quickSearch, among: [first])
         var settings = AppSettings()
         settings.serviceProviders = [first, selected]
         settings.selectProvider(selected.id, for: .search)
@@ -68,8 +84,8 @@ struct LocalSearchConfigurationTests {
     }
 
     @Test func unavailableSelectedProviderDoesNotFallBackToAnotherProvider() {
-        let first = ServiceProvider(kind: .localSearch)
-        var selected = ServiceProvider(kind: .localSearch)
+        let first = ServiceProvider(kind: .quickSearch)
+        var selected = ServiceProvider(kind: .quickSearch)
         selected.isEnabled = false
         var settings = AppSettings()
         settings.serviceProviders = [first, selected]
@@ -97,15 +113,15 @@ struct LocalSearchConfigurationTests {
                 Issue.record("Readiness must not load the model")
                 return [:]
             })
-        var provider = ServiceProvider(kind: .localSearch)
-        provider.localSearch = nil
+        var provider = ServiceProvider(kind: .quickSearch)
+        provider.quickSearch = nil
         #expect(ProviderConfigurationEligibility.canSelect(provider, for: .search, providers: [provider]))
         #expect(!(await provider.health(for: .search, settings: AppSettings(), models: manager)).isReady)
         let directory = manager.modelDirectory(for: .granite97M)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try bytes.write(to: directory.appendingPathComponent("data"))
         #expect(await provider.health(for: .search, settings: AppSettings(), models: manager) == .ready)
-        provider.localSearch = .init(semanticModel: .granite97M)
+        provider.quickSearch = .init(semanticModel: .granite97M)
         #expect(await provider.health(for: .search, settings: AppSettings(), models: manager) == .ready)
         try Data("changed".utf8).write(to: directory.appendingPathComponent("data"))
         #expect(!(await provider.health(for: .search, settings: AppSettings(), models: manager)).isReady)

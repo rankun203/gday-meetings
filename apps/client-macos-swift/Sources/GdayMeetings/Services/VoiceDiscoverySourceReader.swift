@@ -18,7 +18,6 @@ actor VoiceDiscoverySourceReader {
             })
         meeting.notes = ""
         meeting.summary = ""
-        meeting.chat = []
         meeting.todos = []
         for index in meeting.transcript.indices { meeting.transcript[index].text = "" }
         try Task.checkCancellation()

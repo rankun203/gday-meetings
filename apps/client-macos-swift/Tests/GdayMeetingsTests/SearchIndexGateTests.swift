@@ -53,7 +53,7 @@ private final class SummaryGate: @unchecked Sendable {
         try LibraryIndex(directory: root).rebuild()
         let store = MeetingStore(dataDirectory: root)
         let encoder = GateEncoder()
-        store.localSearch = LocalSearchController(
+        store.quickSearch = QuickSearchController(
             directory: root, indexDirectory: store.indexDirectory,
             makeEncoder: { _, _ in encoder }, modelReady: { _ in true })
         let loaded = try await waitForMainActorTestCondition(timeout: .seconds(5)) {
@@ -65,7 +65,7 @@ private final class SummaryGate: @unchecked Sendable {
     }
 
     private func enableSearch(_ store: MeetingStore) {
-        var provider = ServiceProvider(kind: .localSearch)
+        var provider = ServiceProvider(kind: .quickSearch)
         provider.enabledCapabilities = [.search]
         store.settings.serviceProviders.append(provider)
         store.settings.searchProviderID = provider.id
@@ -93,7 +93,7 @@ private final class SummaryGate: @unchecked Sendable {
     private func scan(_ store: MeetingStore) async throws {
         store.scheduleSearchIndexing()
         let finished = try await waitForMainActorTestCondition(timeout: .seconds(8)) {
-            store.localSearch.scanTask == nil
+            store.quickSearch.scanTask == nil
         }
         #expect(finished)
     }
@@ -157,7 +157,7 @@ private final class SummaryGate: @unchecked Sendable {
         // Each step's save requests a scan in the app; none may admit indexing yet.
         try await scan(store)
         #expect(try await journalRows(store, kind: .searchIndex).isEmpty)
-        #expect(store.localSearch.status == "1 meeting will be indexed after its processing finishes.")
+        #expect(store.quickSearch.status == "1 meeting will be indexed after its processing finishes.")
 
         gate.release()
         let indexed = try await waitForMainActorTestCondition(timeout: .seconds(15)) {
@@ -174,7 +174,7 @@ private final class SummaryGate: @unchecked Sendable {
         #expect(try await indexAttempts(store) == 1)
         #expect(try await journalRows(store, kind: .searchIndex).allSatisfy { $0.state == .completed })
         #expect(await fixture.encoder.passages.contains { $0.contains("Send the synthetic report") })
-        #expect(store.localSearch.status == "Search index is up to date.")
+        #expect(store.quickSearch.status == "Search index is up to date.")
         #expect(await store.finalizeForQuit())
     }
 
@@ -191,7 +191,7 @@ private final class SummaryGate: @unchecked Sendable {
         #expect(await store.queueSearchIndex(id: fixture.meetingID, revision: "synthetic") == nil)
         try await scan(store)
         #expect(try await journalRows(store, kind: .searchIndex).isEmpty)
-        #expect(store.localSearch.status.contains("after its processing finishes"))
+        #expect(store.quickSearch.status.contains("after its processing finishes"))
 
         // No explicit scan: settling the last content writer requests one.
         await store.cancelManagedTask(id: paused.id)
@@ -212,18 +212,18 @@ private final class SummaryGate: @unchecked Sendable {
         try await insert(store, [first, second])
         enableSearch(store)
         try await scan(store)
-        let requestedAt = store.localSearch.scanRequestedAt
+        let requestedAt = store.quickSearch.scanRequestedAt
 
         await store.cancelManagedTask(id: first.id)
         try await Task.sleep(for: .milliseconds(500))
-        #expect(store.localSearch.scanRequestedAt == requestedAt)
-        #expect(store.localSearch.scanTask == nil)
+        #expect(store.quickSearch.scanRequestedAt == requestedAt)
+        #expect(store.quickSearch.scanTask == nil)
 
         // Automatic recovery is still pending work; giving up on it settles the meeting.
         var gaveUp = try #require(store.managedTask(id: second.id))
         gaveUp.recovery = .manual
         #expect(await store.saveManagedTask(gaveUp))
-        let woke = try await waitForMainActorTestCondition { store.localSearch.scanRequestedAt != requestedAt }
+        let woke = try await waitForMainActorTestCondition { store.quickSearch.scanRequestedAt != requestedAt }
         #expect(woke)
         let indexed = try await waitForMainActorTestCondition(timeout: .seconds(10)) {
             store.managedTasks.contains { $0.kind == .searchIndex && $0.state == .completed }
@@ -357,7 +357,7 @@ private final class SummaryGate: @unchecked Sendable {
         #expect(await store.updateMeeting(meeting))
         try await scan(store)
         let second = try await waitForMainActorTestCondition(timeout: .seconds(10)) {
-            store.localSearch.scanTask == nil
+            store.quickSearch.scanTask == nil
                 && !store.managedTasks.contains { $0.kind == .searchIndex && $0.state.isActive }
         }
         #expect(second)
@@ -375,7 +375,7 @@ private final class SummaryGate: @unchecked Sendable {
         enableSearch(store)
         store.recordingID = UUID()
         #expect(await store.queueSearchIndex(id: fixture.meetingID, revision: "synthetic") == nil)
-        #expect(store.localSearch.deferredRecordingChanges)
+        #expect(store.quickSearch.deferredRecordingChanges)
         store.recordingID = nil
         store.notesStorage.beginEditing(fixture.meetingID)
         #expect(await store.queueSearchIndex(id: fixture.meetingID, revision: "synthetic") == nil)
@@ -395,7 +395,7 @@ private final class SummaryGate: @unchecked Sendable {
         enableSearch(store)
         // Hold the scan slot so only this test admits revisions; requests made meanwhile are kept.
         let placeholder = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
-        store.localSearch.scanTask = placeholder
+        store.quickSearch.scanTask = placeholder
         defer { placeholder.cancel() }
         // Queued attempt replaced by a newer revision.
         let queued = try #require(
@@ -424,7 +424,7 @@ private final class SummaryGate: @unchecked Sendable {
         #expect(store.managedTask(id: requeued)?.errorMessage == ManagedTaskRecord.searchIndexRestartedMessage)
         #expect(store.managedTask(id: requeued)?.timeline?.contains { $0.reason == "Retry requested" } == false)
         await fixture.encoder.hold(false)
-        store.localSearch.scanTask = nil
+        store.quickSearch.scanTask = nil
         #expect(await store.finalizeForQuit())
     }
 
@@ -446,7 +446,7 @@ private final class SummaryGate: @unchecked Sendable {
         let store = fixture.store
         enableSearch(store)
         let placeholder = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
-        store.localSearch.scanTask = placeholder
+        store.quickSearch.scanTask = placeholder
         defer { placeholder.cancel() }
         let indexID = try #require(
             await store.queueSearchIndex(id: fixture.meetingID, revision: "synthetic", startsTasks: false))
@@ -469,7 +469,7 @@ private final class SummaryGate: @unchecked Sendable {
             try journal.upsert(settled)
         }
         #expect(await store.saveManagedTask(running, requiringSettledContent: true) == .saved)
-        store.localSearch.scanTask = nil
+        store.quickSearch.scanTask = nil
         #expect(await store.finalizeForQuit())
     }
 }

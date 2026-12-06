@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct LocalSearchProviderView: View {
+struct QuickSearchProviderView: View {
     @EnvironmentObject private var store: MeetingStore
     @EnvironmentObject private var drafts: ProviderDraftCoordinator
     @ObservedObject private var health = ProviderHealthStore.shared
@@ -17,7 +17,7 @@ struct LocalSearchProviderView: View {
             Section {
                 Label(draft.kind.title, systemImage: draft.kind.systemImage).font(.title2.weight(.semibold))
                 TextField("Name", text: $draft.name)
-                Toggle("Enable This Provider", isOn: $draft.isEnabled)
+                Toggle("Enabled", isOn: $draft.isEnabled)
                 Text(
                     "Searches meeting titles, notes, summaries, and transcripts by meaning on this Mac."
                 )
@@ -72,14 +72,14 @@ struct LocalSearchProviderView: View {
         }
     }
 
-    private var configuration: LocalSearchConfiguration { draft.localSearch ?? .init() }
+    private var configuration: QuickSearchConfiguration { draft.quickSearch ?? .init() }
     private var modelBinding: Binding<SemanticModelID> {
         Binding(
             get: { configuration.selectedModel },
             set: { value in
                 var next = configuration
                 next.semanticModel = value
-                draft.localSearch = next
+                draft.quickSearch = next
             })
     }
     private var boostBinding: Binding<Double> {
@@ -88,7 +88,7 @@ struct LocalSearchProviderView: View {
             set: { value in
                 var next = configuration
                 next.speakerMatchBoost = value
-                draft.localSearch = next
+                draft.quickSearch = next
             })
     }
     private func save() {
@@ -104,25 +104,5 @@ struct LocalSearchProviderView: View {
         drafts.clear(draft.id)
         failure = nil
         Task { await store.refreshProviderHealth(providerID: draft.id) }
-    }
-}
-
-struct LibraryTextSearchProviderView: View {
-    @EnvironmentObject private var store: MeetingStore
-    @ObservedObject var status: LibraryDataStatus
-    var body: some View {
-        Form {
-            Section {
-                Label("Library Text Search", systemImage: "text.magnifyingglass").font(.title2.weight(.semibold))
-                Text(
-                    "Searches meeting titles, notes, summaries, and transcripts on this Mac. No model or service account is required."
-                )
-            }
-            Section("Index") {
-                Text("Text search updates as saved meeting content changes. Rebuilding reads the library files again.")
-                Button("Rebuild Text Index") { store.libraryMonitor?.rebuild() }
-                    .disabled(status.isBuilding || store.isChangingLibrary || !store.libraryWritable)
-            }
-        }.formStyle(.grouped)
     }
 }

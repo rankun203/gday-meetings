@@ -28,9 +28,10 @@ struct ServiceProvidersView: View {
                         Text("Live and Recorded Transcription").font(.caption).foregroundStyle(.secondary)
                     }.tag(ThisMacProvider.id).padding(.vertical, 4)
                     VStack(alignment: .leading, spacing: 3) {
-                        Label("Library Text Search", systemImage: "text.magnifyingglass")
-                        Text("Built In").font(.caption).foregroundStyle(.secondary)
-                    }.tag(LocalTextSearchProvider.id).padding(.vertical, 4)
+                        Label("Text Search", systemImage: "text.magnifyingglass")
+                        Text(store.settings.isTextSearchEnabled ? "Built In" : "Disabled").font(.caption)
+                            .foregroundStyle(.secondary)
+                    }.tag(TextSearchProvider.id).padding(.vertical, 4)
                     ForEach(store.settings.serviceProviders) { provider in
                         ProviderReadinessRow(
                             provider: provider,
@@ -71,7 +72,7 @@ struct ServiceProvidersView: View {
                         Image(systemName: "minus")
                     }
                     .buttonStyle(.borderless).disabled(
-                        selection == nil || selection == ThisMacProvider.id || selection == LocalTextSearchProvider.id
+                        selection == nil || selection == ThisMacProvider.id || selection == TextSearchProvider.id
                     )
                     .accessibilityLabel("Remove Provider").help("Remove Provider")
                     Spacer()
@@ -82,12 +83,12 @@ struct ServiceProvidersView: View {
             if selection == ThisMacProvider.id {
                 ThisMacProviderView()
             }
-            else if selection == LocalTextSearchProvider.id {
-                LibraryTextSearchProviderView(status: store.libraryDataStatus)
+            else if selection == TextSearchProvider.id {
+                TextSearchProviderView(status: store.libraryDataStatus)
             }
             else if let provider = store.settings.serviceProviders.first(where: { $0.id == selection }) {
-                if provider.kind == .localSearch {
-                    LocalSearchProviderView(draft: draftBinding(provider)).id(
+                if provider.kind == .quickSearch {
+                    QuickSearchProviderView(draft: draftBinding(provider)).id(
                         provider.id)
                 }
                 else if provider.kind.isLocalSpeaker {
@@ -248,7 +249,7 @@ private struct ServiceProviderPanel: View {
                 Label(draft.kind.title, systemImage: draft.kind.systemImage)
                     .font(.title2.weight(.semibold))
                 TextField("Name", text: $draft.name)
-                Toggle("Enable This Provider", isOn: $draft.isEnabled)
+                Toggle("Enabled", isOn: $draft.isEnabled)
             }
             Section("Connection") {
                 TextField(draft.kind == .gdayWebsite ? "Website URL" : "Endpoint URL", text: $draft.endpoint)
@@ -522,7 +523,7 @@ private struct ServiceProviderPanel: View {
     private var languageStatus: (text: String, icon: String) {
         if hasChanges { return ("Save to load languages.", "pencil.circle") }
         guard let saved, saved.isEnabled else {
-            return ("Turn on Enable This Provider to load languages.", "circle.slash")
+            return ("Enable this provider to load languages.", "circle.slash")
         }
         guard saved.supports(.transcription) else {
             return ("Turn on Transcription to load languages.", "circle.slash")
@@ -550,7 +551,7 @@ private struct ServiceProviderPanel: View {
             "Enter the address of the Gday Meetings website that hosts this account."
         case .filedrop:
             "Enter the Filedrop service base URL supplied by the service administrator."
-        case .speakerLabeling, .localSearch, .appleSpeech:
+        case .speakerLabeling, .quickSearch, .appleSpeech:
             "This provider processes audio on this Mac."
         }
     }

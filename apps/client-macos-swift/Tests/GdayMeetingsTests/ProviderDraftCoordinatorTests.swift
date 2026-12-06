@@ -5,15 +5,15 @@ import Testing
 
 @MainActor
 struct ProviderDraftCoordinatorTests {
-    @Test(arguments: [ServiceProviderKind.runpod, .openAICompatible, .speakerLabeling, .localSearch])
+    @Test(arguments: [ServiceProviderKind.runpod, .openAICompatible, .speakerLabeling, .quickSearch])
     func cancelAndFailedSaveRetainDraft(kind: ServiceProviderKind) {
         let coordinator = ProviderDraftCoordinator()
         let saved = ServiceProvider(kind: kind)
         var edited = saved
         edited.name = "Synthetic edited provider"
         edited.apiKey = "synthetic-secret"
-        if kind == .localSearch {
-            edited.localSearch = .init(
+        if kind == .quickSearch {
+            edited.quickSearch = .init(
                 semanticModel: .granite311M, speakerMatchBoost: 0.15)
         }
         coordinator.update(edited)

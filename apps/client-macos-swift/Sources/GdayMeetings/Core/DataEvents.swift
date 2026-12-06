@@ -250,33 +250,12 @@ extension MeetingStore {
         paths += messages.flatMap { $0.images ?? [] }.map(\.path)
         return paths
     }
-    func chatDataFilePaths(_ meeting: Meeting, contextual: Bool = false) -> [String] {
-        var paths = ["metadata.json"]
-        // Context chat history belongs to the library, not this meeting folder.
-        if !contextual { paths.append("content.json") }
-        if !meeting.notes.isEmpty { paths.append("notes.md") }
-        if !meeting.transcript.isEmpty { paths.append("transcript.jsonl") }
-        if !meeting.summary.isEmpty { paths.append("summary.md") }
-        return paths
-    }
     func summaryDataBodies(_ meeting: Meeting, messages: [LLMMessage]) -> [String] {
         var bodies = ["metadata.json (title, date, duration)", "content.json (language)", "Summary Prompt"]
         if !meeting.notes.isEmpty { bodies.append("notes.md") }
         if !meeting.transcript.isEmpty { bodies.append("transcript.jsonl") }
         if !meeting.personIDs.isEmpty || !meeting.speakers.isEmpty { bodies.append("participant names and notes") }
         bodies += messages.flatMap { $0.images ?? [] }.map { $0.path + " (converted JPEG for summary)" }
-        return bodies
-    }
-    func chatDataBodies(_ meeting: Meeting, contextual: Bool = false) -> [String] {
-        var bodies = [
-            "metadata.json (title)",
-            contextual ? "context-chats.json (library folder)" : "content.json (chat)",
-            "chat instructions",
-        ]
-        if !meeting.notes.isEmpty { bodies.append("notes.md") }
-        if !meeting.transcript.isEmpty { bodies.append("transcript.jsonl") }
-        if !meeting.summary.isEmpty { bodies.append("summary.md") }
-        if !meeting.speakers.isEmpty { bodies.append("speaker names") }
         return bodies
     }
 }

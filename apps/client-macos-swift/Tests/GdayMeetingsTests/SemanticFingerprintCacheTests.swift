@@ -16,7 +16,7 @@ struct SemanticFingerprintCacheTests {
         #expect(try await cache.fingerprint(folder: folder) == original)
         #expect(await cache.canonicalReads == 1)
         meeting.summary = "- [x] Send report"
-        meeting.chat.append(.init(content: "Separate chat text"))
+        meeting.todos.append(.init(title: "Separate to-do"))
         try MeetingFolderStorage.write(meeting, directory: root)
         #expect(try await cache.fingerprint(folder: folder) == original)
         #expect(await cache.canonicalReads == 2)

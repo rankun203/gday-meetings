@@ -93,7 +93,7 @@ private struct DataSettingsContent: View {
                         text: "Couldn’t update the index. \(error)", systemImage: "exclamationmark.circle", tint: .red)
                 }
             }
-            SearchIndexSettings(controller: store.localSearch)
+            SearchIndexSettings(controller: store.quickSearch)
             Section("Library") {
                 LabeledContent("Meetings", value: status.meetingCount.formatted())
                 LabeledContent("People", value: store.people.count.formatted())
@@ -143,11 +143,11 @@ private struct DataSettingsContent: View {
 
 private struct SearchIndexSettings: View {
     @EnvironmentObject private var store: MeetingStore
-    @ObservedObject var controller: LocalSearchController
+    @ObservedObject var controller: QuickSearchController
     var body: some View {
         Section("Search Index") {
             if let provider = store.selectedSearchProvider {
-                LabeledContent("Model", value: (provider.localSearch ?? .init()).selectedModel.title)
+                LabeledContent("Model", value: (provider.quickSearch ?? .init()).selectedModel.title)
                 Text(controller.status).font(.callout)
                 if let progress = controller.progress {
                     ProgressView(value: Double(progress.completed), total: Double(max(1, progress.total)))
@@ -174,7 +174,7 @@ private struct SearchIndexSettings: View {
                 }
             }
             else {
-                Text("Add Local Search in Service Providers to search by meaning.")
+                Text("Add Quick Search in Service Providers to search by meaning.")
             }
         }
     }

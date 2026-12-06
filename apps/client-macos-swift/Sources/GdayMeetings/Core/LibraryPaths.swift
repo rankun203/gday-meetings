@@ -13,7 +13,6 @@ struct LibraryPaths: Sendable {
     var agentsGuide: URL { root.appendingPathComponent(Self.agentsGuideName) }
     var settings: URL { root.appendingPathComponent("settings.json") }
     var tasks: URL { root.appendingPathComponent("tasks.jsonl") }
-    var contextChats: URL { root.appendingPathComponent("context-chats.json") }
     var meetings: URL { root.appendingPathComponent("meetings", isDirectory: true) }
     var people: URL { root.appendingPathComponent("people", isDirectory: true) }
     var tags: URL { root.appendingPathComponent("tags", isDirectory: true) }

@@ -167,12 +167,12 @@ struct ModelCapabilityLifecycleTests {
             calls += 1
             return await withCheckedContinuation { continuation = $0 }
         }
-        let provider = ServiceProvider(kind: .localSearch)
+        let provider = ServiceProvider(kind: .quickSearch)
         var settings = AppSettings()
         settings.serviceProviders = [provider]
         health.seed(providerID: provider.id, capability: .search, health: .ready)
         // A separate nonseeded provider exercises real validation publication.
-        let other = ServiceProvider(kind: .localSearch)
+        let other = ServiceProvider(kind: .quickSearch)
         settings.serviceProviders.append(other)
         let snapshot = settings
         let first = Task { await health.checkProvider(providerID: other.id, settings: snapshot) }
@@ -186,32 +186,5 @@ struct ModelCapabilityLifecycleTests {
         #expect(await second.value[.search] == .ready)
         #expect(calls == 1)
         #expect(health.validationState(providerID: other.id, capability: .search) == .ready)
-    }
-
-    @Test func semanticConfigurationSurvivesLeftoverRetiredWorkerFields() throws {
-        var provider = ServiceProvider(kind: .localSearch)
-        provider.localSearch = .init(semanticModel: .granite97M, speakerMatchBoost: 0.2)
-        provider.model = "CLSP"
-        var value = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(provider)) as? [String: Any])
-        var configuration = try #require(value["localSearch"] as? [String: Any])
-        configuration["executableURL"] = "file:///synthetic/retired-worker"
-        value["localSearch"] = configuration
-        let decoded = try JSONDecoder().decode(
-            ServiceProvider.self, from: JSONSerialization.data(withJSONObject: value))
-        #expect(decoded.supports(.search))
-        #expect(decoded.localSearch?.semanticModel == .granite97M)
-        #expect(decoded.localSearch?.speakerMatchBoost == 0.2)
-    }
-
-    @Test func oldWorkerConfigurationCannotReactivateRetiredCapability() throws {
-        let data = Data(
-            #"{"id":"00000000-0000-0000-0000-000000000001","key":"quick-search","kind":"localSearch","name":"Local Voice Search","endpoint":"","model":"CLSP","isEnabled":true,"enabledCapabilities":["search"],"localSearch":{"executableURL":"file:///synthetic/worker","modelCacheURL":"file:///synthetic/cache"}}"#
-                .utf8)
-        let provider = try JSONDecoder().decode(ServiceProvider.self, from: data)
-        #expect(!provider.supports(.search))
-        #expect(provider.model.isEmpty)
-        let encoded = String(decoding: try JSONEncoder().encode(provider), as: UTF8.self)
-        #expect(!encoded.contains("executableURL"))
-        #expect(!encoded.contains("modelCacheURL"))
     }
 }

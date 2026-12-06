@@ -63,7 +63,7 @@ Recorded verbatim from the request (`tmp/agent-core/request.md`) and follow-up m
 | Search model, Speaker Match Boost | Local Search provider (`localSearch`) | Local Search pane | Per provider | Granite 97M, 0.1 |
 | Favor accuracy (live) | `AppSettings.thisMacFavorAccuracy` | This Mac pane | App | Off |
 | Enabled capabilities | Provider (`enabledCapabilities`); This Mac in `AppSettings` | Provider pane, Capabilities | Per provider | All supported |
-| Enable This Provider | Provider (`isEnabled`) | Provider pane | Per provider | On |
+| Enabled | Provider (`isEnabled`) | Provider pane | Per provider | On |
 | Default provider per capability | `liveTranscriptionProviderID`, `transcriptionProviderID`, `diarizationProviderID` (key `speakerDiarizationProviderID`), `summaryProviderID`, `searchProviderID` | General, Capability Providers | App | This Mac; none; Speaker Diarization; none; Local Search |
 | Automatic steps | `showLiveTranscript`, `autoTranscribe`, `autoTranscribeEvenWithLiveTranscript`, `autoDiarize`/`autoDiarizeOnBattery`, `recognizeSpeakers`, `autoSummarize`, `autoExtractTodos` | General, Recording and After Recording | App | Mixed |
 | First-provider bookkeeping | `initializedProviderCapabilities`, `explicitlyDisabledFeatures` | Implicit | App | — |
@@ -135,7 +135,7 @@ Every provider pane uses the same sections, in this order. Sections without cont
 ┌ Provider pane ─────────────────────────────────────────────┐
 │ [symbol] Summarization                                      │
 │ Name            [Summarization                ]             │
-│ Enable This Provider                              [on]      │
+│ Enabled                                           [on]      │
 ├ Connection ─────────────────────────────────────────────────┤
 │ Connection      [Automatic (Office LLM)       ▾]            │
 │ Endpoint URL    (•) Use Connection  ( ) Custom [         ]  │

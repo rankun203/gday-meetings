@@ -28,14 +28,6 @@ struct MeetingTodo: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey { case id, title, isCompleted }
 
 }
-struct ChatMessage: Codable, Identifiable, Equatable {
-    var id = UUID()
-    var role = "user"
-    var content = ""
-    var createdAt = Date()
-    enum CodingKeys: String, CodingKey { case id, role, content, createdAt }
-
-}
 struct Meeting: Codable, Identifiable, Equatable {
     var id = MeetingIdentity.newID()
     var title = "Untitled Meeting"
@@ -52,14 +44,12 @@ struct Meeting: Codable, Identifiable, Equatable {
     var personIDs: [UUID] = []
     var tagIDs: [UUID] = []
     var audioFiles: [String] = []
-    var chat: [ChatMessage] = []
     var todos: [MeetingTodo] = []
     var recordingProfile: RecordingProfile?
     var transcriptionAttempt: ProviderTranscriptionAttempt?
     var completedTaskIDs: [String: UUID] = [:]
     enum CodingKeys: String, CodingKey {
-        case id, title, language, createdAt, duration, notes, summary, transcript, personIDs, tagIDs, audioFiles, chat,
-            todos,
+        case id, title, language, createdAt, duration, notes, summary, transcript, personIDs, tagIDs, audioFiles, todos,
             recordingProfile, transcriptionAttempt, speakers, liveTranscriptAdopted, completedTaskIDs, transcriptSource,
             speakerLabelSource
     }
@@ -95,7 +85,7 @@ struct MicrophoneDeviceChoice: Codable, Equatable {
 }
 
 struct AppSettings: Codable, Equatable {
-    private static let defaultSearchProvider = ServiceProvider(kind: .localSearch)
+    private static let defaultSearchProvider = ServiceProvider(kind: .quickSearch)
     private static let defaultSpeakerProvider = ServiceProvider(kind: .speakerLabeling)
     var serviceProviders: [ServiceProvider] = [Self.defaultSearchProvider, Self.defaultSpeakerProvider] {
         didSet { retireRemovedKeys(oldValue) }
@@ -106,6 +96,8 @@ struct AppSettings: Codable, Equatable {
     var transcriptionProviderID: UUID?
     var summaryProviderID: UUID?
     var searchProviderID: UUID? = Self.defaultSearchProvider.id
+    /// Text Search is built in and not stored with the providers; this switch decides whether search offers it.
+    var isTextSearchEnabled = false
     var diarizationProviderID: UUID? = Self.defaultSpeakerProvider.id
     /// Automatic diarization runs a local model, so battery use has its own switch.
     var autoDiarizeOnPowerAdapter = true
@@ -169,6 +161,7 @@ struct AppSettings: Codable, Equatable {
         case autoDiarizeOnBattery
         case diarizationProviderID = "speakerDiarizationProviderID"
         case serviceProviders, retiredProviderKeys, transcriptionProviderID, summaryProviderID, searchProviderID,
+            isTextSearchEnabled,
             searchDefaultsVersion,
             recognizeSpeakers,
             initializedProviderCapabilities, explicitlyDisabledFeatures,
@@ -183,7 +176,6 @@ struct AppSettings: Codable, Equatable {
 }
 /// In-memory baseline for dirty checking and rollback; never serialized as a library.
 struct LibrarySnapshot {
-    var contextualChats: [String: [ChatMessage]] = [:]
     var meetings: [Meeting] = []
     var people: [Person] = []
     var tags: [MeetingTag] = []
@@ -228,17 +220,6 @@ extension MeetingTodo {
     }
 }
 
-extension ChatMessage {
-    init(from decoder: Decoder) throws {
-        self.init()
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
-        role = try values.decodeIfPresent(String.self, forKey: .role) ?? "user"
-        content = try values.decodeIfPresent(String.self, forKey: .content) ?? ""
-        createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-    }
-}
-
 extension Meeting {
     init(from decoder: Decoder) throws {
         self.init()
@@ -259,7 +240,6 @@ extension Meeting {
         personIDs = try values.decodeIfPresent([UUID].self, forKey: .personIDs) ?? []
         tagIDs = try values.decodeIfPresent([UUID].self, forKey: .tagIDs) ?? []
         audioFiles = try values.decodeIfPresent([String].self, forKey: .audioFiles) ?? []
-        chat = try values.decodeIfPresent([ChatMessage].self, forKey: .chat) ?? []
         todos = try values.decodeIfPresent([MeetingTodo].self, forKey: .todos) ?? []
         recordingProfile = try values.decodeIfPresent(RecordingProfile.self, forKey: .recordingProfile)
         transcriptionAttempt = try values.decodeIfPresent(
@@ -317,10 +297,11 @@ extension AppSettings {
         transcriptionProviderID = try values.decodeIfPresent(UUID.self, forKey: .transcriptionProviderID)
         summaryProviderID = try values.decodeIfPresent(UUID.self, forKey: .summaryProviderID)
         searchProviderID = try values.decodeIfPresent(UUID.self, forKey: .searchProviderID)
+        isTextSearchEnabled = try values.decodeIfPresent(Bool.self, forKey: .isTextSearchEnabled) ?? false
         searchDefaultsVersion = try values.decodeIfPresent(Int.self, forKey: .searchDefaultsVersion) ?? 0
         if searchDefaultsVersion < 1 {
-            if !serviceProviders.contains(where: { $0.kind == .localSearch }) {
-                serviceProviders.append(newProvider(kind: .localSearch))
+            if !serviceProviders.contains(where: { $0.kind == .quickSearch }) {
+                serviceProviders.append(newProvider(kind: .quickSearch))
             }
             searchDefaultsVersion = 1
         }
@@ -422,7 +403,6 @@ extension Meeting {
         try values.encode(personIDs, forKey: .personIDs)
         try values.encode(tagIDs, forKey: .tagIDs)
         try values.encode(audioFiles, forKey: .audioFiles)
-        try values.encode(chat, forKey: .chat)
         try values.encode(todos, forKey: .todos)
         try values.encodeIfPresent(recordingProfile, forKey: .recordingProfile)
         try values.encodeIfPresent(transcriptionAttempt, forKey: .transcriptionAttempt)

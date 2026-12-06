@@ -262,10 +262,10 @@ extension MeetingStore {
         else { return }
         let meetingID = previous.meetingID
         // One check per meeting covers a burst of settlements, such as a batch of timeouts.
-        guard localSearch.contentSettlementChecks.insert(meetingID).inserted else { return }
+        guard quickSearch.contentSettlementChecks.insert(meetingID).inserted else { return }
         Task { [weak self] in
             guard let self else { return }
-            self.localSearch.contentSettlementChecks.remove(meetingID)
+            self.quickSearch.contentSettlementChecks.remove(meetingID)
             guard !self.isChangingLibrary, !self.isPreparingToQuit,
                 (try? await self.meetingsAwaitingContent([meetingID]).isEmpty) == true
             else { return }

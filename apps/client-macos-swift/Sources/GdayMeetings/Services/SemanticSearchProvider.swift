@@ -2,7 +2,7 @@ import Foundation
 
 struct SemanticSearchProvider: SearchIndexProvider {
     let id: UUID
-    let configuration: LocalSearchConfiguration
+    let configuration: QuickSearchConfiguration
     let directory: URL
     let index: SemanticSearchIndex
     let encoder: any SemanticEmbedding
@@ -10,7 +10,7 @@ struct SemanticSearchProvider: SearchIndexProvider {
     var searchLog: SearchLog? {
         logsSearch ? .init(directory: directory, providerKey: index.providerKey, providerID: id) : nil
     }
-    var descriptor: SearchProviderDescriptor { .init(id: id, name: "Local Search", modes: [.semantic]) }
+    var descriptor: SearchProviderDescriptor { .init(id: id, name: "Quick Search", modes: [.semantic]) }
     func prepare() async throws {
         try await index.prepare(model: configuration.selectedModel)
         try await encoder.prepare()
@@ -167,7 +167,7 @@ struct SemanticSearchProvider: SearchIndexProvider {
                         .init(
                             value: snapshot,
                             dataFlow: .init(
-                                location: .local, targetID: id, targetName: "Local Search", startedAt: started,
+                                location: .local, targetID: id, targetName: "Quick Search", startedAt: started,
                                 endedAt: Date(), bodies: ["Search query"], purpose: "Search meeting content by meaning")
                         ))
                     continuation.finish()

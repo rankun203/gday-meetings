@@ -13,7 +13,6 @@ enum TaskHistoryType: String, CaseIterable, Identifiable, Sendable {
     case searchIndex = "Search Index"
     case maintenance = "Search Index Maintenance"
     case libraryIndex = "Updating Library"
-    case chat = "Chat"
     case archive = "Archive"
     case importAudio = "Audio Import"
     case other = "Other Tasks"
@@ -26,7 +25,7 @@ enum TaskHistoryType: String, CaseIterable, Identifiable, Sendable {
     }
     private static let knownKinds = [
         "recordingFinalization", "transcription", "diarization", "speakerAssociation", "summary",
-        "todoExtraction", "searchIndex", "libraryIndex", "chat", "contextChat", "archive", "importAudio",
+        "todoExtraction", "searchIndex", "libraryIndex", "archive", "importAudio",
     ]
     var predicate: String {
         switch self {
@@ -34,7 +33,6 @@ enum TaskHistoryType: String, CaseIterable, Identifiable, Sendable {
         case .findVoices, .prepareVoices: "0"
         case .searchIndex: "kind='searchIndex' AND automatic=0"
         case .maintenance: "kind='searchIndex' AND automatic=1"
-        case .chat: "kind IN ('chat','contextChat')"
         case .other:
             "kind NOT IN (\(Self.knownKinds.map(ManagedTaskIndex.literal).joined(separator: ",")))"
         default: "kind=\(ManagedTaskIndex.literal(String(describing: self)))"
@@ -46,7 +44,6 @@ enum TaskHistoryType: String, CaseIterable, Identifiable, Sendable {
         case .findVoices, .prepareVoices: false
         case .searchIndex: record.kind == .searchIndex && !record.isAutomatic
         case .maintenance: record.isMaintenance
-        case .chat: record.kind == .chat || record.kind == .contextChat
         case .other: !Self.knownKinds.contains(record.kind.rawValue)
         default: record.kind.rawValue == String(describing: self)
         }

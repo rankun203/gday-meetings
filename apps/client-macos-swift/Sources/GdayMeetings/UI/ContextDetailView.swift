@@ -8,14 +8,12 @@ struct ContextDetailView: View {
     let personID: UUID?
     let tagID: UUID?
     var reviewingLibrary = false
-    @ViewState private var draft = ""
     @ViewState private var selectedMeeting: VoiceExampleRecordingTarget?
     @ViewState private var listSelection: UUID?
     @ViewState private var deleting: Meeting?
     @ViewState private var reviewingVoices = false
     @ViewState private var viewingSamples = false
     @ViewState private var editingProfile = false
-    @ViewState private var showsConversation = false
     @StateObject private var loader = AssociatedMeetingLoader()
     private var recordingActive: Bool {
         store.recordingID != nil || store.isStartingRecording || store.isFinalizingRecording
@@ -23,9 +21,6 @@ struct ContextDetailView: View {
     private var person: Person? { store.people.first { $0.id == personID } }
     private var tag: MeetingTag? { store.tags.first { $0.id == tagID } }
     private var displayTitle: String { person?.name ?? tag?.name ?? title }
-    private var messages: [ChatMessage] {
-        store.contextualChats[MeetingStore.contextChatKey(personID: personID, tagID: tagID)] ?? []
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -53,8 +48,6 @@ struct ContextDetailView: View {
                     }.disabled(loader.loading)
                 }.padding(.horizontal, AppTheme.contentInset).padding(.vertical, 8)
             }
-            Divider()
-            conversation
         }
         .modifier(
             PersonMatchReviewAvailability(
@@ -234,39 +227,6 @@ struct ContextDetailView: View {
         }
     }
 
-    private var conversation: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button {
-                    showsConversation.toggle()
-                } label: {
-                    Label("Ask About Meetings", systemImage: showsConversation ? "chevron.down" : "chevron.right")
-                }.buttonStyle(.borderless)
-                    .accessibilityValue(showsConversation ? "Expanded" : "Collapsed")
-                Spacer()
-                Text("20 most recent meetings").font(.caption).foregroundStyle(.secondary)
-            }
-            if showsConversation {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(messages) { message in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(message.role == "user" ? "You" : "Gday").font(.headline)
-                                Text(message.content).textSelection(.enabled)
-                            }.frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }.frame(height: 130)
-            }
-            HStack(alignment: .bottom) {
-                TextField("Ask a Question", text: $draft, axis: .vertical).lineLimit(1...3).onSubmit(send)
-                    .accessibilityLabel("Ask About Recent Meetings")
-                Button("Send", systemImage: "arrow.up", action: send)
-                    .disabled(!canSend)
-            }.textFieldStyle(.roundedBorder)
-        }.padding(.horizontal, AppTheme.contentInset).padding(.vertical, 12)
-    }
-
     private func open(_ id: UUID) {
         selectedMeeting = VoiceExampleRecordingTarget(meetingID: id)
     }
@@ -278,18 +238,6 @@ struct ContextDetailView: View {
             updated[keyPath: path] = value
             await store.updatePerson(updated)
         }
-    }
-    private var canSend: Bool {
-        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && loader.window.page.total > 0
-            && !store.isJobRunning(
-                .contextChat, .context(MeetingStore.contextChatKey(personID: personID, tagID: tagID)))
-    }
-    private func send() {
-        guard canSend else { return }
-        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        draft = ""
-        showsConversation = true
-        Task { _ = await store.sendContextChat(personID: personID, tagID: tagID, message: question) }
     }
 }
 

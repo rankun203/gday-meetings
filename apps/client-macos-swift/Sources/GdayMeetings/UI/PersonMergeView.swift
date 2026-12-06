@@ -49,7 +49,7 @@ struct PersonMergeView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             Text(
-                "Meetings, tags, notes, chat history, and voice samples will be combined. Other names and email addresses will be kept in Notes."
+                "Meetings, tags, notes, and voice samples will be combined. Other names and email addresses will be kept in Notes."
             )
             .fixedSize(horizontal: false, vertical: true)
             Text(

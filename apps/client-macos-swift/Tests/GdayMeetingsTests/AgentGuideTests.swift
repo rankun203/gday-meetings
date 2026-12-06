@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -42,6 +43,36 @@ struct AgentGuideTests {
         try Data(edited.utf8).write(to: file)
         #expect(try AgentGuides.read(directory: folder) == edited)
         #expect(try Data(contentsOf: file) == Data(edited.utf8))
+    }
+
+    @Test func uneditedGeneratedGuideFollowsTheAppAndEditedGuideIsKept() throws {
+        let folder = temporaryDirectory()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("AGENTS.md")
+        #expect(try AgentGuides.ensure(directory: folder))
+        #expect(try AgentGuides.read(directory: folder) == AgentGuides.generated(directory: folder))
+        // An older app wrote a different, unedited guide: it is replaced with the current one.
+        let olderBody = "---\ntitle: Agents\n---\n\nAn earlier guide.\n"
+        // A marker whose hash belongs to another body counts as edited.
+        let mismatched = olderBody + AgentGuides.generatedMarkerPrefix + String(repeating: "0", count: 64) + " -->\n"
+        #expect(AgentGuides.uneditedBody(mismatched) == nil)
+        try Data(Self.generatedGuide(olderBody).utf8).write(to: file)
+        #expect(try AgentGuides.ensure(directory: folder))
+        #expect(try AgentGuides.read(directory: folder) == AgentGuides.generated(directory: folder))
+        #expect(try !AgentGuides.ensure(directory: folder))
+        // An edit breaks the hash, so the guide is kept as written.
+        let edited = try AgentGuides.read(directory: folder).replacingOccurrences(
+            of: "title: Agents", with: "title: My agents")
+        try Data(edited.utf8).write(to: file)
+        #expect(AgentGuides.uneditedBody(edited) == nil)
+        _ = try AgentGuides.ensure(directory: folder)
+        #expect(try AgentGuides.read(directory: folder).hasPrefix(edited))
+    }
+
+    private static func generatedGuide(_ body: String) -> String {
+        let hash = SHA256.hash(data: Data(body.utf8)).map { String(format: "%02x", $0) }.joined()
+        return body + AgentGuides.generatedMarkerPrefix + hash + " -->\n"
     }
 
     @Test func savedRowGuidanceExtendsExistingGuideOnce() throws {
@@ -123,11 +154,11 @@ struct AgentGuideTests {
         #expect(try AgentGuides.read(directory: folder).contains(AgentGuides.command(directory: folder, claude: false)))
         let id = await store.createMeeting(title: "Synthetic meeting")
         var meeting = try #require(store.meeting(id: id))
-        meeting.chat = [.init(role: "user", content: "Synthetic earlier question")]
+        meeting.todos = [.init(title: "Synthetic follow-up")]
         #expect(await store.updateMeeting(meeting))
         #expect(
             !FileManager.default.fileExists(atPath: store.directory(for: id).appendingPathComponent("AGENTS.md").path))
-        #expect(store.meeting(id: id)?.chat == meeting.chat)
+        #expect(store.meeting(id: id)?.todos == meeting.todos)
         let custom = "---\ntitle: Existing guide\n---\n\nPreserve this guide.\n"
         try Data(custom.utf8).write(to: root)
         _ = MeetingStore(dataDirectory: folder)

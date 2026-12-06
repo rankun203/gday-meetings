@@ -24,7 +24,7 @@ struct SearchProviderTests {
         let session = LibrarySearchSession()
         #expect(
             session.submit(
-                "parcel", mode: .text, providers: [LocalTextSearchProvider(index: index)],
+                "parcel", mode: .text, providers: [TextSearchProvider(index: index)],
                 excludingTagIDs: [excluded]))
         #expect(try await waitForMainActorTestCondition(timeout: .seconds(5)) { !session.isLoading })
         #expect(session.displayResults.count == 100)
@@ -47,7 +47,7 @@ struct SearchProviderTests {
         try MeetingFolderStorage.write(other, directory: root)
         let index = try LibraryIndex(directory: root)
         try index.rebuild()
-        let provider = LocalTextSearchProvider(index: index)
+        let provider = TextSearchProvider(index: index)
         var request = ProviderSearchRequest(query: "parcel", limit: 1, ranked: true)
         var first: ProviderSearchSnapshot?
         for try await event in provider.search(request) { first = event.value }
@@ -68,12 +68,12 @@ struct SearchProviderTests {
         try MeetingFolderStorage.write(meeting, directory: root)
         let index = try LibraryIndex(directory: root)
         try index.rebuild()
-        let provider = LocalTextSearchProvider(index: index)
+        let provider = TextSearchProvider(index: index)
         let request = ProviderSearchRequest(query: "Planning")
         var events: [ProviderSearchSnapshot] = []
         for try await event in provider.search(request) {
             #expect(event.dataFlow.location == .local)
-            #expect(event.dataFlow.targetID == LocalTextSearchProvider.id)
+            #expect(event.dataFlow.targetID == TextSearchProvider.id)
             events.append(event.value)
         }
         #expect(events.count == 1)
@@ -312,7 +312,7 @@ extension SearchProviderTests {
         #expect(Set(results.map { $0.evidence[0].id }) == ["shared", "first-only", "second-only"])
     }
 
-    /// Search logs written while Fast search used keyword matching must still decode.
+    /// Search logs written while Quick Search used keyword matching must still decode.
     @Test func searchLogDecodesRetiredKeywordFields() throws {
         let line = """
             {"kind":"search_completed","requestID":"\(UUID().uuidString)","schemaVersion":1,\

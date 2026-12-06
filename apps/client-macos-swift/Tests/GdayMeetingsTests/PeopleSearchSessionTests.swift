@@ -115,7 +115,7 @@ extension PeopleSearchSessionTests {
 }
 
 extension PeopleSearchSessionTests {
-    @Test func providerRefreshCanUpdatePeopleWithoutStartingLocalSearch() async throws {
+    @Test func providerRefreshCanUpdatePeopleWithoutStartingQuickSearch() async throws {
         let session = LibrarySearchSession()
         let person = PeopleNameRecord(id: UUID(), name: "Zora Vale")
         session.updatePeople([person])

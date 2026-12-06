@@ -74,7 +74,7 @@ struct DataPrivacyTests {
         #expect(row(rows, .audio).note?.contains("Filedrop link") == true)
         #expect(texts(rows, .meetingDetails) == ["Sent to RunPod (api.runpod.ai) when you transcribe a meeting"])
         #expect(row(rows, .meetingDetails).note == "RunPod receives only the meeting language.")
-        for type in [PrivacyDataType.notes, .transcripts, .summaries, .todos, .chat, .peopleAndTags, .settings, .logs] {
+        for type in [PrivacyDataType.notes, .transcripts, .summaries, .todos, .peopleAndTags, .settings, .logs] {
             #expect(!row(rows, type).sendsToProvider)
         }
         #expect(
@@ -164,14 +164,12 @@ struct DataPrivacyTests {
         settings.serviceProviders = [llm]
         settings.summaryProviderID = llm.id
         let rows = DataPrivacy.rows(PrivacyContext(settings: settings))
-        let expected = "Sent to Team LLM (localhost:11434) when you generate a summary or send a chat message"
-        for type in [
-            PrivacyDataType.meetingDetails, .notes, .transcripts, .summaries, .chat, .peopleAndTags, .settings,
-        ] {
+        let expected = "Sent to Team LLM (localhost:11434) when you generate a summary"
+        for type in [PrivacyDataType.meetingDetails, .notes, .transcripts, .peopleAndTags, .settings] {
             #expect(texts(rows, type) == [expected])
         }
         #expect(row(rows, .settings).note == "Only the Summary Prompt is sent.")
-        for type in [PrivacyDataType.audio, .todos, .credentials, .logs] {
+        for type in [PrivacyDataType.audio, .summaries, .todos, .credentials, .logs] {
             #expect(!row(rows, type).sendsToProvider)
         }
 
@@ -188,7 +186,7 @@ struct DataPrivacyTests {
         let rows = DataPrivacy.rows(context)
         let archive = "Sent to Office Website (meet.example.com) when you choose Archive to Server"
         for type in [
-            PrivacyDataType.audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .chat, .peopleAndTags,
+            PrivacyDataType.audio, .meetingDetails, .notes, .transcripts, .summaries, .todos, .peopleAndTags,
         ] {
             #expect(texts(rows, type) == [archive])
         }
@@ -216,7 +214,7 @@ struct DataPrivacyTests {
         settings.summaryProviderID = llm.id
         #expect(
             texts(DataPrivacy.rows(PrivacyContext(settings: settings)), .credentials) == [
-                "Sent to OpenRouter (openrouter.ai) to authenticate when you generate a summary or send a chat message, or open the provider in Settings"
+                "Sent to OpenRouter (openrouter.ai) to authenticate when you generate a summary or open the provider in Settings"
             ])
         settings.serviceProviders[2].isEnabled = false
         #expect(
@@ -238,8 +236,8 @@ struct DataPrivacyTests {
     @Test func triggerPhrasesJoinActions() {
         #expect(PrivacyDestination.phrase([.transcribe]) == "when you transcribe a meeting")
         #expect(
-            PrivacyDestination.phrase([.afterRecording, .transcribe, .summarizeOrChat, .archive])
-                == "after recording when automatic transcription applies and when you transcribe a meeting, generate a summary or send a chat message, or choose Archive to Server"
+            PrivacyDestination.phrase([.afterRecording, .transcribe, .summarize, .archive])
+                == "after recording when automatic transcription applies and when you transcribe a meeting, generate a summary, or choose Archive to Server"
         )
     }
 
