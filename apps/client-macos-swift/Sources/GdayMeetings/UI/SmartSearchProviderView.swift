@@ -34,21 +34,19 @@ struct SmartSearchProviderView: View {
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Section("Limits") {
-                Stepper(value: limits.maxTurns, in: SmartSearchLimits.turnRange) {
-                    LabeledContent("Turns", value: "\(draft.searchLimits.maxTurns)")
-                }
-                Stepper(value: limits.maxToolCalls, in: SmartSearchLimits.toolCallRange, step: 4) {
-                    LabeledContent("Tool Calls", value: "\(draft.searchLimits.maxToolCalls)")
-                }
-                Stepper(value: limits.timeLimitSeconds, in: SmartSearchLimits.secondsRange, step: 15) {
-                    LabeledContent("Time Limit", value: "\(draft.searchLimits.timeLimitSeconds) seconds")
-                }
-                Stepper(
-                    value: limits.maxTotalTokens, in: SmartSearchLimits.tokenRange, step: SmartSearchLimits.tokenStep
-                ) {
-                    LabeledContent("Max Tokens", value: draft.searchLimits.maxTotalTokens.formatted())
-                }
-                .help("Input and output tokens across the whole search")
+                SmartSearchLimitField(
+                    title: "Context Limit", unit: "tokens", value: limits.maxTotalTokens,
+                    range: SmartSearchLimits.tokenRange, step: SmartSearchLimits.tokenStep,
+                    help: "The most tokens in one request to the model")
+                SmartSearchLimitField(
+                    title: "Time Limit", unit: "seconds", value: limits.timeLimitSeconds,
+                    range: SmartSearchLimits.secondsRange, step: 15)
+                SmartSearchLimitField(
+                    title: "Turns", unit: nil, value: limits.maxTurns, range: SmartSearchLimits.turnRange, step: 1,
+                    help: "A safety limit on requests to the model")
+                SmartSearchLimitField(
+                    title: "Tool Calls", unit: nil, value: limits.maxToolCalls, range: SmartSearchLimits.toolCallRange,
+                    step: 4, help: "A safety limit on searches, reads and other tool calls")
                 Text("A search stops at the first limit it reaches and shows the results found so far.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Restore Defaults") { draft.smartSearchLimits = nil }
@@ -77,5 +75,46 @@ struct SmartSearchProviderView: View {
         drafts.clear(draft.id)
         failure = nil
         Task { await store.refreshProviderHealth(providerID: draft.id) }
+    }
+}
+
+/// A limit typed as a number or stepped; values outside the range are clamped when the field commits.
+struct SmartSearchLimitField: View {
+    let title: String
+    let unit: String?
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    let step: Int
+    var help: String? = nil
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack(spacing: 6) {
+                TextField(title, value: clamped, format: .number)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .monospacedDigit()
+                    .frame(width: 90)
+                // A fixed unit column keeps every field and stepper in line, with or without a unit.
+                Text(unit ?? "").foregroundStyle(.secondary)
+                    .frame(width: 64, alignment: .leading)
+                    .accessibilityHidden(unit == nil)
+                Stepper(title, value: $value, in: range, step: step).labelsHidden()
+            }
+        }
+        .help(rangeHelp)
+        .accessibilityElement(children: .contain)
+        .accessibilityHint(rangeHelp)
+    }
+
+    /// Typed values commit on Return or focus loss and snap into the range.
+    private var clamped: Binding<Int> {
+        Binding(get: { value }, set: { value = min(max($0, range.lowerBound), range.upperBound) })
+    }
+
+    private var rangeHelp: String {
+        let span = "\(range.lowerBound.formatted())–\(range.upperBound.formatted())\(unit.map { " " + $0 } ?? "")"
+        return [help, span].compactMap { $0 }.joined(separator: ". ")
     }
 }

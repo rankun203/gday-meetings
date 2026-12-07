@@ -344,6 +344,83 @@ struct AgentLibraryToolTests {
         #expect(middle.text.count <= AgentPiece.maximumSize + 400)
     }
 
+    @Test func aRowReadInPartsKeepsEveryPartUnderItsLabel() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let words = (0..<3_000).map { "w\($0 % 10)" }.joined(separator: " ")
+        let rows = [
+            #"{"start":0,"end":5,"text":"Opening row end","speaker":"S"}"#,
+            #"{"start":5,"end":900,"text":"First part marker \#(words) last part marker","speaker":"S"}"#,
+        ]
+        let path = fixture.meeting + "/transcript.jsonl"
+        try fixture.write(path, rows.joined(separator: "\n"))
+        let evidence = AgentEvidence(commitsRequired: true)
+        try await AgentRunContext.$evidence.withValue(evidence) {
+            // The later part first: parts are kept in row order, whatever order they're read in.
+            for offset in [9_000, 0] {
+                let piece = try await fixture.run(
+                    "read",
+                    [
+                        "path": .string(path),
+                        "selector": ["around": ["line": 2, "offset": .number(Double(offset)), "after": 3_000]],
+                    ])
+                #expect(!piece.isError)
+            }
+        }
+        let row = try #require(evidence.all.first { $0.start == 5 })
+        let text = try #require(evidence.text(row.label))
+        let first = try #require(text.range(of: "First part marker"))
+        let last = try #require(text.range(of: "last part marker"))
+        #expect(first.lowerBound < last.lowerBound)
+    }
+
+    @Test func aLongerRereadOfASectionIsWhatKeepingItRestores() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let lines = (0..<100).map { "Line \($0) " + String(repeating: "synthetic ", count: 7) }
+        let path = fixture.meeting + "/summary.md"
+        try fixture.write(path, "## Long section\n" + lines.joined(separator: "\n"))
+        let evidence = AgentEvidence(commitsRequired: true)
+        try await AgentRunContext.$evidence.withValue(evidence) {
+            for after in [1_500, 6_000] {
+                let piece = try await fixture.run(
+                    "read",
+                    ["path": .string(path), "selector": ["around": ["line": 1, "after": .number(Double(after))]]])
+                #expect(!piece.isError)
+            }
+            let section = try #require(evidence.all.first { $0.section == "Long section" })
+            let kept = try await AgentCommitTool().execute([
+                "passages": [["label": .string(section.label), "reason": "Synthetic"]]
+            ])
+            // The longer read replaced the shorter one: its text comes back once.
+            #expect(kept.text.contains("Line 60 "))
+            #expect(kept.text.components(separatedBy: "## Long section").count == 2)
+        }
+    }
+
+    @Test func aCompleteLineIsKeptOverACappedReadOfIt() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let path = fixture.meeting + "/summary.md"
+        try fixture.write(
+            path, "## Long line\n" + String(repeating: "synthetic ", count: 600) + "line end marker")
+        let one: AgentJSON = ["path": .string(path), "selector": ["around": ["line": 2, "after": 100]]]
+        // Twelve items cap each at 3,000 characters, which cuts the 6,000-character line.
+        let batch: AgentJSON = ["items": .array([one] + Array(repeating: ["path": .string(path)], count: 11))]
+        for reads in [[batch, one], [one, batch]] {
+            let evidence = AgentEvidence(commitsRequired: true)
+            try await AgentRunContext.$evidence.withValue(evidence) {
+                for arguments in reads { #expect(!(try await fixture.run("read", arguments)).isError) }
+                let section = try #require(evidence.all.first { $0.section == "Long line" })
+                let kept = try await AgentCommitTool().execute([
+                    "passages": [["label": .string(section.label), "reason": "Synthetic"]]
+                ])
+                #expect(kept.text.contains("line end marker"))
+                #expect(!kept.text.contains("[Line continues"))
+            }
+        }
+    }
+
     @Test func readSizesAreBoundedAndAnchorsResolve() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }

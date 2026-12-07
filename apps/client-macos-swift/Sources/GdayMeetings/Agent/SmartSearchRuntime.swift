@@ -157,6 +157,8 @@ actor SmartSearchReducer {
     private var returnedThisTurn = 0
     /// Passages per search query, in the order queries finished.
     private var searches: [[AgentSearchPassage]] = []
+    /// The first query that returned each passage, for choosing the part a result shows.
+    private var firstQuery: [String: String] = [:]
     private var meetings: [String: SmartSearchMeetingInfo?] = [:]
     private var evidence: AgentEvidence?
     /// The glance or finish arguments streaming now; parsed into the draft when a snapshot publishes.
@@ -195,8 +197,11 @@ actor SmartSearchReducer {
         case .modelWriting(_, let tool, let arguments):
             streaming = (tool, arguments)
             streamingChanged = true
-        case .modelReplied:
+        case .modelReplied(let turn, _, let usage):
             markTurnDone()
+            if let usage, usage.inputTokens > 0, let index = index("turn.\(turn)") {
+                progress.steps[index].detail = SmartSearchStep.contextText(usage.inputTokens)
+            }
         case .toolStarted(let activity):
             started(activity, evidence: evidence)
         case .toolFinished(let activity, let result):
@@ -204,8 +209,7 @@ actor SmartSearchReducer {
         case .finished, .cancelled, .failed:
             break
         }
-        progress.passagesRead = evidence?.count ?? 0
-        foldEarlyTurns()
+        progress.passagesRead = Self.passageCount(evidence)
         publish(immediately: immediate)
     }
 
@@ -221,7 +225,7 @@ actor SmartSearchReducer {
 
     private func startWriting(turn: Int, evidence: AgentEvidence?) {
         progress.writing = true
-        let passages = evidence?.count ?? 0
+        let passages = Self.passageCount(evidence)
         progress.steps.append(
             SmartSearchStep(
                 id: "write.\(turn)", turn: turn, kind: .write,
@@ -243,8 +247,13 @@ actor SmartSearchReducer {
             progress.searches += queries.count
         case "grep":
             let pattern = arguments["pattern"]?.stringValue ?? ""
+            let scope = arguments["path"]?.stringValue.flatMap { $0.isEmpty ? nil : "in " + folderName($0) }
             progress.steps.append(
-                SmartSearchStep(id: activity.id, turn: activity.turn, kind: .text, title: "Exact text “\(pattern)”"))
+                SmartSearchStep(
+                    id: activity.id, turn: activity.turn, kind: .text, title: "Exact text “\(pattern)”", detail: scope))
+        case "commit":
+            progress.steps.append(
+                SmartSearchStep(id: activity.id, turn: activity.turn, kind: .keep, title: "Keeping passages"))
         case "read":
             progress.steps.append(
                 SmartSearchStep(id: activity.id, turn: activity.turn, kind: .read, title: readTitle(arguments)))
@@ -290,9 +299,24 @@ actor SmartSearchReducer {
                     progress.steps[index].state = .done
                     progress.steps[index].count = passages.count
                     searches.append(passages)
+                    for passage in passages where firstQuery[passage.evidenceKey] == nil {
+                        firstQuery[passage.evidenceKey] = query
+                    }
                     returnedThisTurn += passages.count
                 }
             }
+            if evidence?.commitsRequired != true { publishProvisionalResults() }
+        case "commit":
+            guard let index = index(activity.id) else { break }
+            if result.isError {
+                progress.steps[index].state = .failed(Self.shortReason(result.summary))
+                break
+            }
+            let labels = (result.payload?["kept"]?.arrayValue ?? []).compactMap { $0["label"]?.stringValue }
+            progress.steps[index].state = .done
+            progress.steps[index].title = keptTitle(labels)
+            progress.steps[index].count = labels.count
+            progress.steps[index].countsPassages = true
             publishProvisionalResults()
         case "glance":
             if let index = index(activity.id) {
@@ -331,30 +355,6 @@ actor SmartSearchReducer {
                 progress.steps[index].countsPassages = true
             }
             returnedThisTurn += result.count ?? 0
-        }
-    }
-
-    /// At most six rows show; the earliest completed turn folds into one summary row.
-    private func foldEarlyTurns() {
-        while progress.steps.count > SmartSearchProgress.visibleRows {
-            let turns = Set(progress.steps.filter { $0.kind != .summary }.map(\.turn)).sorted()
-            guard
-                let turn = turns.first(where: { turn in
-                    turn < progress.turns
-                        && progress.steps.allSatisfy { $0.turn != turn || $0.kind == .summary || $0.state != .running }
-                })
-            else { return }
-            let rows = progress.steps.filter { $0.turn == turn && $0.kind != .summary }
-            let searches = rows.filter { $0.kind == .search }.count
-            let results = rows.filter { $0.kind == .search || $0.kind == .text }.compactMap(\.count).reduce(0, +)
-            let summary = SmartSearchStep(
-                id: "turn.\(turn).summary", turn: turn, kind: .summary,
-                title:
-                    "Turn \(turn) · \(searches) \(searches == 1 ? "search" : "searches") · \(results.formatted()) \(results == 1 ? "result" : "results")",
-                state: .done)
-            let position = progress.steps.firstIndex { $0.turn == turn && $0.kind != .summary } ?? 0
-            progress.steps.removeAll { $0.turn == turn && $0.kind != .summary }
-            progress.steps.insert(summary, at: min(position, progress.steps.count))
         }
     }
 
@@ -401,8 +401,14 @@ actor SmartSearchReducer {
         progress.draft = draft
     }
 
+    /// Passages the answer can draw on: kept ones in runs that stage passages, otherwise all labelled.
+    static func passageCount(_ evidence: AgentEvidence?) -> Int {
+        guard let evidence else { return 0 }
+        return evidence.commitsRequired ? evidence.commits.count : evidence.count
+    }
+
     private func publishProvisionalResults() {
-        var results = gatheredResults()
+        var results = evidence?.commitsRequired == true ? committedResults(order: nil) : gatheredResults()
         if !excludedTags.isEmpty {
             results.removeAll { result in
                 info(meetingID: result.meetingID).map { !$0.tagIDs.isDisjoint(with: excludedTags) } ?? false
@@ -435,7 +441,7 @@ actor SmartSearchReducer {
             rowEnd = .failed(Self.shortReason(message))
         case .limit(let kind):
             progress.phase = .limit
-            rowEnd = .failed(kind == .time ? "Timed out" : "Search limit reached")
+            rowEnd = .failed(kind.title + " reached")
         }
         let running = progress.steps.indices.filter { progress.steps[$0].state == .running }
         for index in running { progress.steps[index].state = rowEnd }
@@ -451,22 +457,23 @@ actor SmartSearchReducer {
         }
         progress.writing = false
         progress.turns = outcome.turns
-        progress.passagesRead = evidence?.count ?? 0
-        foldEarlyTurns()
+        progress.passagesRead = Self.passageCount(evidence)
 
         var results: [FusedSearchResult]
         var answer: SmartSearchAnswerPhase
+        let kept = evidence?.commitsRequired == true && !(evidence?.commits.isEmpty ?? true)
         if case .finished = outcome.ending, let payload = outcome.result {
-            results = finishedResults(payload)
+            results = kept ? committedResults(order: payload) : finishedResults(payload)
             answer = resolveAnswer(payload).map(SmartSearchAnswerPhase.ready) ?? .noAnswer
         }
         else {
-            results = gatheredResults()
+            // Stop and limits keep what was kept; a run that kept nothing shows what it found.
+            results = kept ? committedResults(order: nil) : gatheredResults()
             switch ending {
             case .finished: answer = .noAnswer
             case .stopped: answer = .stopped
             case .failed: answer = .failed
-            case .limit: answer = .limit
+            case .limit(let kind): answer = .limit(kind)
             }
             // What was already shown stays, marked incomplete.
             updateDraft()
@@ -528,8 +535,91 @@ actor SmartSearchReducer {
             else {
                 evidence = matches.map { passage in
                     sequence += 1
-                    return Self.result(passage, sequence: sequence, date: info.date)
+                    return self.result(passage, sequence: sequence, date: info.date)
                 }
+            }
+            let score = 1 / Double(rank + 1)
+            results += evidence.map { FusedSearchResult(meetingID: info.id, score: score, evidence: [$0]) }
+        }
+        return results
+    }
+
+    /// Kept passages with their reasons. With finish arguments, meetings follow the finish items
+    /// and others drop out; each meeting's passages start nearest the item's start, then in
+    /// commit order. Without them, commit order.
+    private func committedResults(order payload: AgentJSON?) -> [FusedSearchResult] {
+        guard let evidence else { return [] }
+        let found = Dictionary(
+            uniquePassages().compactMap { passage in
+                evidence.existingLabel(key: passage.evidenceKey).map { ($0, passage) }
+            }, uniquingKeysWith: { first, _ in first })
+        var speakers = SmartSearchSpeakers(library: library)
+        var sequence: Int64 = 0
+        func make(_ entry: AgentEvidenceEntry, reason: String) -> ProviderSearchResult? {
+            guard let folder = entry.meetingFolder, let info = info(folder: folder) else { return nil }
+            sequence += 1
+            var result: ProviderSearchResult
+            if let passage = found[entry.label] {
+                result = self.result(passage, sequence: sequence, date: info.date)
+            }
+            else {
+                let kind: LibrarySearchKind =
+                    switch entry.kind {
+                    case .notes: .notes
+                    case .summary: .summary
+                    case .transcript: .transcript
+                    case .other: .title
+                    }
+                let text = entry.kind == .transcript ? speakers.rowText(for: entry, folder: folder) ?? "" : ""
+                let created = info.date ?? .distantPast
+                result = ProviderSearchResult(
+                    id: "smart:\(entry.path)#\(entry.label)", meetingID: info.id, title: info.title, excerpt: text,
+                    sourceRevision: nil,
+                    passage: LibrarySearchResult(
+                        id: sequence, meetingID: info.id, title: info.title, createdAt: created, kind: kind,
+                        segmentID: entry.segmentID, start: entry.start, excerpt: text, end: entry.end),
+                    createdAt: created)
+            }
+            result.reason = reason
+            return result
+        }
+        let commits = evidence.commits
+        guard let payload else {
+            return commits.prefix(SearchCoordinator.maximumResults).enumerated().compactMap { offset, commit in
+                make(commit.entry, reason: commit.reason).map {
+                    FusedSearchResult(meetingID: $0.meetingID, score: 1 / Double(offset + 1), evidence: [$0])
+                }
+            }
+        }
+        var results: [FusedSearchResult] = []
+        var listed: Set<String> = []
+        for (rank, item) in (payload["items"]?.arrayValue ?? []).enumerated() {
+            guard let folder = item["meeting"]?.stringValue.map(SmartSearchTask.normalizedFolder),
+                listed.insert(folder).inserted, let info = info(folder: folder)
+            else { continue }
+            let start = item["start"]?.doubleValue
+            let matches = commits.enumerated().filter { $0.element.entry.meetingFolder == folder }.sorted {
+                left, right in
+                if let start {
+                    let leftDistance = left.element.entry.start.map { abs($0 - start) } ?? .infinity
+                    let rightDistance = right.element.entry.start.map { abs($0 - start) } ?? .infinity
+                    if leftDistance != rightDistance { return leftDistance < rightDistance }
+                }
+                return left.offset < right.offset
+            }.map(\.element)
+            var evidence = matches.compactMap { make($0.entry, reason: $0.reason) }
+            if evidence.isEmpty {
+                // Listed without a kept passage, such as a meeting found by its date: the meeting itself.
+                sequence += 1
+                let reason = item["reason"]?.stringValue ?? ""
+                evidence = [
+                    ProviderSearchResult(
+                        id: "smart:\(folder)", meetingID: info.id, title: info.title, excerpt: "", sourceRevision: nil,
+                        passage: LibrarySearchResult(
+                            id: sequence, meetingID: info.id, title: info.title, createdAt: info.date ?? .distantPast,
+                            kind: .title, segmentID: nil, start: nil, excerpt: ""),
+                        createdAt: info.date, reason: reason)
+                ]
             }
             let score = 1 / Double(rank + 1)
             results += evidence.map { FusedSearchResult(meetingID: info.id, score: score, evidence: [$0]) }
@@ -549,7 +639,7 @@ actor SmartSearchReducer {
         return passages.prefix(SearchCoordinator.maximumResults).enumerated().map { offset, passage in
             FusedSearchResult(
                 meetingID: passage.meetingID, score: scores[passage.evidenceKey] ?? 0,
-                evidence: [Self.result(passage, sequence: Int64(offset + 1), date: passage.createdAt)])
+                evidence: [self.result(passage, sequence: Int64(offset + 1), date: passage.createdAt)])
         }
     }
 
@@ -568,7 +658,8 @@ actor SmartSearchReducer {
         return searches.flatMap { $0 }.filter { seen.insert($0.evidenceKey).inserted }
     }
 
-    private static func result(_ passage: AgentSearchPassage, sequence: Int64, date: Date?) -> ProviderSearchResult {
+    /// A search passage as a result, showing the part the agent saw: it starts and ends at words.
+    private func result(_ passage: AgentSearchPassage, sequence: Int64, date: Date?) -> ProviderSearchResult {
         let kind: LibrarySearchKind =
             switch AgentEvidenceEntry.kind(path: passage.path) {
             case .notes: .notes
@@ -577,12 +668,13 @@ actor SmartSearchReducer {
             case .other: .title
             }
         let created = passage.createdAt ?? date ?? .distantPast
+        let text = AgentSearchTool.excerpt(passage, query: firstQuery[passage.evidenceKey] ?? "").text
         return ProviderSearchResult(
             id: "smart:" + passage.evidenceKey, meetingID: passage.meetingID, title: passage.title,
-            excerpt: passage.text, sourceRevision: nil,
+            excerpt: text, sourceRevision: nil,
             passage: LibrarySearchResult(
                 id: sequence, meetingID: passage.meetingID, title: passage.title, createdAt: created, kind: kind,
-                segmentID: passage.segmentID, start: passage.start, excerpt: passage.text, end: passage.end),
+                segmentID: passage.segmentID, start: passage.start, excerpt: text, end: passage.end),
             createdAt: created)
     }
 
@@ -615,6 +707,8 @@ actor SmartSearchReducer {
             let citations = labels.prefix(SmartSearchTask.maxCitations).compactMap { label in
                 evidence?.entry(label).flatMap { entry -> SmartSearchAnswer.Citation? in
                     guard entry.meetingFolder == folder else { return nil }
+                    // Only kept passages count as evidence where the run stages them.
+                    if evidence?.commitsRequired == true, evidence?.isCommitted(label) != true { return nil }
                     let kind: LibrarySearchKind =
                         switch entry.kind {
                         case .notes: .notes
@@ -636,7 +730,7 @@ actor SmartSearchReducer {
         }
         return SmartSearchAnswer(
             lead: AgentPartialJSON.text(answer["lead"])?.text ?? "", points: points,
-            passagesRead: evidence?.count ?? 0)
+            passagesRead: Self.passageCount(evidence))
     }
 
     // MARK: Library lookups
@@ -666,32 +760,73 @@ actor SmartSearchReducer {
         }
     }
 
+    /// The meetings of kept passages, such as `Kept from Budget Review and Design Sync`.
+    private func keptTitle(_ labels: [String]) -> String {
+        var titles: [String] = []
+        for label in labels {
+            guard let folder = evidence?.entry(label)?.meetingFolder, let title = info(folder: folder)?.title,
+                !titles.contains(title)
+            else { continue }
+            titles.append(title)
+        }
+        guard !titles.isEmpty else { return "Kept passages" }
+        let shown = titles.count > 2 ? [titles[0], "\(titles.count - 1) more"] : titles
+        return "Kept from " + shown.formatted(.list(type: .and))
+    }
+
+    /// A read item's file and position; a passage label resolves to the passage's file and place.
+    private func target(_ item: AgentJSON) -> (path: String, selector: AgentSelector?) {
+        let selector = try? AgentSelector.parse(item["selector"])
+        if case .around(.label(let label), _, _)? = selector, let entry = evidence?.entry(label) {
+            if let start = entry.start { return (entry.path, .time(start, entry.end ?? start)) }
+            return (entry.path, entry.section.map { .heading($0) })
+        }
+        return (item["path"]?.stringValue ?? "", selector)
+    }
+
+    /// What a read shows, such as `Reading Budget Review, 01:20–03:05` or `…, rows 40–80`.
     private func readTitle(_ arguments: AgentJSON) -> String {
         let items = arguments["items"]?.arrayValue.flatMap { $0.isEmpty ? nil : $0 } ?? [arguments]
-        guard items.count == 1, let path = items[0]["path"]?.stringValue else {
-            return "Reading \(items.count) files"
-        }
+        let described = items.map { describe(target($0)) }
+        guard let first = described.first else { return "Reading" }
+        return "Reading " + first + (described.count > 1 ? " and \(described.count - 1) more" : "")
+    }
+
+    private func describe(_ target: (path: String, selector: AgentSelector?)) -> String {
+        let path = target.path
         let parts = path.split(separator: "/").map(String.init)
-        if parts.first == AgentLibrary.peopleFolder { return "Reading People" }
-        if parts.first == AgentLibrary.tagsFolder { return "Reading Tags" }
+        if parts.first == AgentLibrary.peopleFolder { return "People" }
+        if parts.first == AgentLibrary.tagsFolder { return "Tags" }
         guard let folder = AgentText.meetingFolder(path), let info = info(folder: folder) else {
-            return "Reading " + ((path as NSString).lastPathComponent)
+            return (path as NSString).lastPathComponent
         }
-        if case .time(let start, let end)? = try? AgentSelector.parse(items[0]["selector"]) {
-            let range = end.isFinite ? "\(AgentText.time(start))–\(AgentText.time(end))" : AgentText.time(start)
-            return "Reading \(info.title), \(range)"
-        }
-        switch AgentEvidenceEntry.kind(path: path) {
-        case .notes: return "Reading \(info.title), notes"
-        case .summary: return "Reading \(info.title), summary"
-        default: return "Reading \(info.title)"
+        let kind = AgentEvidenceEntry.kind(path: path)
+        switch target.selector {
+        case .time(let start, let end)?:
+            let range =
+                end.isFinite && end > start ? "\(AgentText.time(start))–\(AgentText.time(end))" : AgentText.time(start)
+            return "\(info.title), \(range)"
+        case .lines(let start, let end)?:
+            return "\(info.title), \(kind == .transcript ? "rows" : "lines") \(start)–\(end)"
+        case .heading(let heading)?, .around(.heading(let heading), _, _)?:
+            return "\(info.title), \(heading)"
+        case .around(.time(let time), _, _)?:
+            return "\(info.title), around \(AgentText.time(time))"
+        case .around(.line(let line), _, _)?, .around(.rowPart(let line, _), _, _)?:
+            return "\(info.title), \(kind == .transcript ? "row" : "line") \(line)"
+        default:
+            switch kind {
+            case .notes: return "\(info.title), notes"
+            case .summary: return "\(info.title), summary"
+            default: return info.title
+            }
         }
     }
 
     private func isTranscriptRead(_ arguments: AgentJSON) -> Bool {
         let items = arguments["items"]?.arrayValue.flatMap { $0.isEmpty ? nil : $0 } ?? [arguments]
         return items.allSatisfy { item in
-            let path = item["path"]?.stringValue ?? ""
+            let path = target(item).path
             return AgentEvidenceEntry.kind(path: path) == .transcript
                 || AgentAudioReader().matches(AgentEntry(path: path, url: library.root, isDirectory: false, size: 0))
         }
@@ -775,6 +910,15 @@ struct SmartSearchSpeakers {
             name: name,
             colorKey: TranscriptSpeakerPalette.displayKey(
                 personID: personID, track: known?.track ?? "", label: speakerLabel))
+    }
+
+    /// The text of a cited transcript row, for a kept passage that came from a read.
+    mutating func rowText(for entry: AgentEvidenceEntry, folder: String) -> String? {
+        let rows = transcriptRows(folder)
+        let row =
+            entry.segmentID.flatMap { id in rows.first { $0.id == id } }
+            ?? entry.start.flatMap { start in rows.first { $0.start <= start + 0.5 && $0.end > start } }
+        return row?.text
     }
 
     private mutating func transcriptRows(_ folder: String) -> [AgentTranscriptReader.Row] {

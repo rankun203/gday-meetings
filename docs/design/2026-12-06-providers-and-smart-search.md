@@ -397,13 +397,16 @@ One row per agent event that a person can understand. Rows keep stable identitie
 | Later turn started | ✦ "Reviewing *N* results" (results returned since the last turn) | Spinner only | — |
 | Quick Search tool call | 🔍 query in quotes, followed by constraints such as a person or a date range | "Searching…" | "*N* results" |
 | Exact text tool call | ❝❞ "Exact text “…”" | "Searching…" | "*N* results" |
-| Read tool call (passages, transcript range, notes, people, tags) | 📄 "Reading *meeting title*, 12:30–14:10" or "Reading People" | — | "*N* passages" when counted |
+| Read tool call (passages, transcript range, notes, people, tags) | 📄 "Reading *meeting title*, 12:30–14:10", "…, rows 40–80", "…, summary" or "Reading People"; a label read names the passage's meeting and time | — | "*N* passages" when counted |
+| Commit tool call | ✓ "Kept from *meeting* and *meeting*" | — | "*N* passages" |
 | Finished | Status line changes; no row | | |
 | Failed | The running row shows ⚠︎ and a short reason | | "Timed out", "Couldn’t connect" |
 
 Query text and titles truncate to one line in the middle (`truncationMode(.middle)`) with the full text in help. Symbols are SF Symbols: `sparkles` for model turns, `magnifyingglass` for Quick Search, `text.quote` for exact text, `doc.text` for reads. Status uses `checkmark.circle.fill`, a small native progress indicator, `exclamationmark.circle.fill` and `minus.circle`.
 
-At most six rows are visible. When a seventh arrives, the earliest completed turn folds into one summary row, "Turn 1 · 3 searches · 42 results". The list never scrolls on its own.
+At most six rows are visible. When a seventh arrives, the earliest completed turn folds into one summary row that names what the turn did across its calls, such as "Turn 1 · 3 searches, 42 results", "Turn 2 · read 3 passages · kept 2" or "Turn 3 · exact text, 4 matches". A turn without searches never reads "0 searches". When summaries alone would pass six rows, the earliest ones combine into one, such as "Turns 1–19 · 40 searches, 400 results · kept 9". A wide current turn shows its first calls and then one "+N more" row. **Show Steps** still lists every row. The list never scrolls on its own.
+
+**Show Steps** lists every row: each finished turn row carries that summary and its context size, followed by one row per call (each search query, each read with its meeting and range, each exact-text pattern with its scope, each commit).
 
 ### Status line
 
@@ -634,7 +637,17 @@ A transcript is summarized once; the agent reads pieces of it, never the whole f
 - Each read starts with its position: rows (or lines), times and length of the whole file, how much lies before and after, and ready-to-use `Earlier` and `Later` selectors that continue without gaps or overlap.
 - `search` shows at most 500 characters per passage. Notes and summary passages show the part that matches most of the query's words. A passage already shown in the run is named without its text. The default is 10 passages per query.
 - `grep` matches files as stored with a byte search, redacts only the lines it shows, and stops after 20 seconds with the matches found and the number of files searched.
+- `list`, `read` and `grep` share the 36,000-character per-call cap; past it, `list` gives a cursor and suggests narrowing.
+- Excerpts start and end at words: a window never begins or ends inside a word, and index text that itself starts mid-word skips to the next word.
 
+### Staged and kept passages
+
+User intention (round 9): "many of the search results were removed later, if we use commit results, they appear in search results list slightly later, but much more accurate." Modelled on the TREC-RAG agent's `commit_context`.
+
+- **Commit tool.** `commit` takes passage labels, each with a few words on what it adds, and runs alongside other tools in a turn. A call is all or nothing: an unknown label or a missing reason returns an error and keeps nothing. Any label the run has shown can be kept, including one reduced to its label (round 10). Repeating a kept label is accepted and changes nothing; the first reason stays.
+- **Staging.** Passages a search or read returns are staged. They stay in full for the next turn; before the turn after that, the loop replaces passages that weren't kept with one line per run of them, such as `[p51, p52 not kept; commit or read a label to restore]`. Kept passages keep their text. Committing a label the conversation no longer holds restores it: `AgentEvidence` keeps each passage's text from the moment a tool creates the label (a search hit, a transcript row, a notes section), as parts: a part is a range within the passage (characters of a search excerpt or of an oversized transcript row, lines of a Markdown section). A longer reread replaces the parts it contains, and for the same range the longer text stays, so a complete line replaces a capped read of it. Visibility and in-turn repeats key by part: a part counts as shown only when a retained segment covers its range, a covered part shown again in the same turn is named as `(text shown before)`, and commit restores only the parts the conversation doesn't hold. Visibility is separate: after each turn's results are fitted and after compaction, the loop tells `AgentEvidence` which labels the retained results show in full. A mention such as `p1 (text shown before)` doesn't count, and neither does a restored passage that fitting cut, so the next commit restores it again. Reading a label, or a search that returns the passage again, also shows its text again. Tool results carry their text in labelled segments (`AgentToolResult.segments`) so the loop can rebuild them; only tasks with `stagesPassages` do this.
+- **Results.** The list shows only kept passages, in commit order, each with its reason above the excerpt. Raw search hits never show. When the answer arrives, its finish items order the list; meetings the answer left out drop out, and a listed meeting without a kept passage shows as the meeting itself. Stop and limits keep the kept passages. A run that kept nothing falls back to the passages it found, so Stop never shows an empty list after searching.
+- **Citations.** An answer may cite only kept passages: the finish check rejects others with "Passage p2 wasn't kept…", the last turn drops them, and streamed drafts never show their chips. Instructions stay on v7; the commit tool's description carries the rule.
 The table lives in the Smart Search task (a `SmartSearchEvidence` value built from `toolFinished` payloads), so the agent core needs only a way for tools to emit labels. Labels are short to keep output tokens low; IDs never repeat within a run.
 
 ### Finish arguments
@@ -663,7 +676,10 @@ Instructions added to `v2.md` (subtractive; three lines):
 
 ### Budget, parallel search and time
 
-- **Budget.** Each turn ends its newest message with the remaining budget, such as `[Budget: turn 3 of 6; 20 tool calls, 61 seconds and 72000 tokens left.]`. Earlier messages keep their bytes, so the cached prefix holds; the system prompt never carries it. The run stops before a request that would exceed `maxTotalTokens` (default 100,000), with a final finish-only turn.
+- **Budget.** Context size and time are the working limits; turns and tool calls are safety nets (defaults 24 and 128, settable up to 50 and 256). Each turn ends its newest message with what remains, such as `[Budget: context 8200 of 100000 tokens; 61 seconds left. Safety limits: turn 3 of 24, 120 tool calls left.]`. Earlier messages keep their bytes, so the cached prefix holds; the system prompt never carries it.
+- **Context limit.** `maxTotalTokens` (default 100,000, shown as **Context Limit**) bounds each request: the last reported input, plus what was appended since, plus the output cap. It is never summed across turns, as in the TREC-RAG harness. An ordinary turn leaves a quarter of the limit for its results, and a turn's results together, cut notes included, never take the room a finish turn needs (the output cap plus a small margin). Commit results are fitted first, so kept passages survive a full context, then the rest in call order, keeping room for each later call's short note; the first cut result says how to narrow the request, later ones read "[Cut to fit the context limit.]", or are empty when even that doesn't fit; when less remains, or when less than 15 seconds (a sixth of a short time limit) remain, the next turn offers only finish, so a run that reaches a limit still answers from its kept passages. The ending names the limit: "Context limit reached", "Time limit reached", "Turn limit reached" or "Tool call limit reached".
+- **Settings.** Each limit is a number field with its unit and a stepper; typed values clamp into the range when the field commits, and help states the range. Context Limit and Time Limit come first; Turns and Tool Calls follow as safety limits.
+- **Context profile.** Each request records its reported input, cached and output tokens and its bytes by part (`instructions`, `tools`, `input`, `calls`, `results.<tool>`, `notes`) in `AgentOutcome.contexts` and the trace. Show Steps adds each turn's context after its title, such as "8.2k tokens".
 - **Parallel and batched search.** Instructions ask for independent tool calls in one turn. `search` takes `queries`; the Quick Search backend embeds them in one batch (`embedQueries`) and searches each vector, returning grouped results with shared passage labels.
 - **Time.** The task input states the current local date and time with weekday and time zone (`Now: 2026-12-06 Sun 14:05 (Australia/Sydney).`). Dates in listings and search hits carry a relative phrase computed locally, such as `2026-12-04 Fri 10:00, last Friday morning`. One instruction line asks the model to mind the current time.
 
@@ -674,6 +690,7 @@ The existing finish `validate` hook checks the answer before the run ends:
 | Check | On failure, turns remain | On failure, last turn |
 | --- | --- | --- |
 | Every label exists in the passage table | Error back to the model: "Unknown passage p40." | Drop the label; drop a point left with none |
+| Every label was kept with `commit` | Error back: "Passage p2 wasn't kept." | Drop the label |
 | A point's labels belong to its meeting | Error back | Drop mismatched labels |
 | At most 5 points, at most 3 labels each, lead present | Error back | Keep the first 5 points and 3 labels |
 | Each point's meeting is in `items` | Add it to `items` after the last item | Same |
@@ -701,7 +718,7 @@ User decision (2026-12-06): "anything new things that would help user answer sho
 
 ### Progressive results
 
-Results appear when the first search returns, ranked provisionally by reciprocal-rank fusion across the run's searches. Each search that finishes re-ranks them. The final ranking (finish items) replaces them when the run ends. Provisional results are carried in the snapshot with a revision number, so snapshot comparison stays cheap and the step list doesn't re-evaluate for result changes.
+Results appear as the agent keeps passages (see Staged and kept passages), in commit order with their reasons. The final ranking (finish items) reorders them when the run ends. Provisional results are carried in the snapshot with a revision number, so snapshot comparison stays cheap and the step list doesn't re-evaluate for result changes.
 
 ### Results and answer together
 

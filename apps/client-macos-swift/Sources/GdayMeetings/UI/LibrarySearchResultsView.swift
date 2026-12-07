@@ -23,6 +23,8 @@ struct LibrarySearchResultsView: View {
     /// Wide enough for the answer inspector beside the results.
     @ViewState private var fitsAnswer = true
     @ViewState private var missingMeetings: Set<UUID> = []
+    /// Titles extracted from cited meetings' summaries, for citation tooltips.
+    @ViewState private var answerTitles: [UUID: String] = [:]
     @ViewState private var summaries: [UUID: String] = [:]
     @ViewState private var playableMeetings: Set<UUID> = []
     @ViewState private var timelines: [String: SearchResultTimeline] = [:]
@@ -46,7 +48,8 @@ struct LibrarySearchResultsView: View {
         results
             .inspector(isPresented: isSmart ? answerPresented : .constant(false)) {
                 SmartSearchAnswerView(
-                    model: session.smart, missingMeetings: missingMeetings, open: open, play: selectMatch,
+                    model: session.smart, missingMeetings: missingMeetings, summaryTitles: answerTitles, open: open,
+                    play: selectMatch,
                     navigate: navigate, retry: retry, searchWithQuickSearch: searchWithQuickSearch
                 )
                 .inspectorColumnWidth(min: 280, ideal: 340, max: 440)
@@ -205,12 +208,17 @@ struct LibrarySearchResultsView: View {
             let ids = answerMeetings
             guard !ids.isEmpty, let index else {
                 missingMeetings = []
+                answerTitles = [:]
                 return
             }
-            let missing = await Task.detached(priority: .utility) {
-                ids.filter { (try? index.entry(id: $0)) == nil }
+            let entries = await Task.detached(priority: .utility) {
+                Dictionary(uniqueKeysWithValues: ids.map { ($0, try? index.entry(id: $0)) })
             }.value
-            if !Task.isCancelled { missingMeetings = missing }
+            if !Task.isCancelled {
+                missingMeetings = Set(entries.filter { $0.value == nil }.keys)
+                answerTitles = entries.compactMapValues { $0.map { MeetingSummaryPreview.text($0.summary) } }
+                    .filter { !$0.value.isEmpty }
+            }
         }
     }
 
@@ -236,7 +244,7 @@ struct LibrarySearchResultsView: View {
                         .background(
                             Color(nsColor: TranscriptSpeakerPalette.fill(for: tint)),
                             in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain)
+                }.buttonStyle(ActionButtonStyle(cornerRadius: 9, overContent: true))
                     .help(
                         "Matched “\(candidate.matchedPhrase)”. "
                             + (session.peopleResolution.unambiguousPeople.contains(candidate.personID)
@@ -533,12 +541,14 @@ private final class SearchResultCell: NSTableCellView {
     private var compactConstraints: [NSLayoutConstraint] = []
     private var usesWideLayout = false
     let summary = NSTextField(labelWithString: "")
+    /// Why Smart Search kept the passage.
+    let reason = NSTextField(wrappingLabelWithString: "")
     let excerpt = NSTextField(wrappingLabelWithString: "")
     let score = NSTextField(labelWithString: "")
     let rank = NSTextField(labelWithString: "")
     let timeline = SearchTimelineView()
     let playButton = NSButton(title: "", target: nil, action: nil)
-    let navigateButton = NSButton(title: "", target: nil, action: nil)
+    let navigateButton = HoverActionButton(title: "", target: nil, action: nil)
     var play: (() -> Void)?
     var navigate: (() -> Void)?
     var selectMatch: ((String) -> Void)?
@@ -561,9 +571,12 @@ private final class SearchResultCell: NSTableCellView {
         source.alignment = .center
         rank.alignment = .center
         excerpt.font = .systemFont(ofSize: NSFont.systemFontSize)
-        for field in [title, metadata, source, summary, excerpt, score, rank] {
-            field.lineBreakMode = [title, metadata, excerpt].contains(field) ? .byWordWrapping : .byTruncatingTail
-            field.maximumNumberOfLines = field === excerpt ? 4 : (field === title || field === metadata ? 2 : 1)
+        reason.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        for field in [title, metadata, source, summary, reason, excerpt, score, rank] {
+            field.lineBreakMode =
+                [title, metadata, reason, excerpt].contains(field) ? .byWordWrapping : .byTruncatingTail
+            field.maximumNumberOfLines =
+                field === excerpt ? 4 : ([title, metadata, reason].contains(field) ? 2 : 1)
             field.translatesAutoresizingMaskIntoConstraints = false
         }
         sourceBadge.translatesAutoresizingMaskIntoConstraints = false
@@ -586,13 +599,15 @@ private final class SearchResultCell: NSTableCellView {
             field.widthAnchor.constraint(equalTo: meetingColumn.widthAnchor).isActive = true
         }
 
-        let passageColumn = NSStackView(views: [timeline, excerpt])
+        let passageColumn = NSStackView(views: [timeline, reason, excerpt])
         passageColumn.orientation = .vertical
         passageColumn.alignment = .leading
         passageColumn.spacing = 6
         timeline.heightAnchor.constraint(equalToConstant: 28).isActive = true
         timeline.widthAnchor.constraint(equalTo: passageColumn.widthAnchor).isActive = true
         excerpt.widthAnchor.constraint(equalTo: passageColumn.widthAnchor).isActive = true
+        reason.widthAnchor.constraint(equalTo: passageColumn.widthAnchor).isActive = true
+        passageColumn.setCustomSpacing(2, after: reason)
         timeline.selectMatch = { [weak self] in self?.selectMatch?($0) }
 
         columns.addArrangedSubview(meetingColumn)
@@ -619,7 +634,7 @@ private final class SearchResultCell: NSTableCellView {
         for view in [columns, score] {
             view.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
         }
-        for field in [title, summary, metadata, excerpt, score, rank] {
+        for field in [title, summary, metadata, reason, excerpt, score, rank] {
             field.setContentHuggingPriority(.required, for: .vertical)
             field.setContentCompressionResistancePriority(.required, for: .vertical)
         }
@@ -722,6 +737,8 @@ private final class SearchResultCell: NSTableCellView {
             ? ""
             : result.excerpt.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
         excerpt.isHidden = excerpt.stringValue.isEmpty
+        reason.stringValue = result.reason ?? ""
+        reason.isHidden = reason.stringValue.isEmpty
         timeline.isHidden = !group.matches.contains { timelines[$0.id] != nil || $0.playbackStart != nil }
         timeline.configure(matches: group.matches, selected: result, timelines: timelines)
         // A reused cell can need fresh backing contents even when its interval is unchanged.

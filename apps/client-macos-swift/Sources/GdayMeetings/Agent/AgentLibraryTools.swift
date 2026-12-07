@@ -62,6 +62,9 @@ struct AgentListTool: AgentTool {
         }
         var lines: [String] = []
         var sources: [String] = []
+        // Output is bounded in characters like read and grep; the cursor continues from there.
+        var characters = 0
+        var shown = 0
         for (entry, level) in page {
             let indent = String(repeating: "  ", count: level - 1)
             var line = indent + (level == 1 ? entry.name : entry.path)
@@ -71,18 +74,22 @@ struct AgentListTool: AgentTool {
             else {
                 line += "  \(formats.reader(for: entry).kind)  \(AgentLibraryTools.size(entry.size))"
             }
-            if let description = formats.describe(entry, library: library) {
-                line += "  " + description.text
-                sources.append(description.source)
-            }
+            let description = formats.describe(entry, library: library)
+            if let description { line += "  " + description.text }
+            if shown > 0, characters + line.count + 1 > AgentReadTool.totalLimit { break }
+            if let description { sources.append(description.source) }
+            characters += line.count + 1
             lines.append(line)
+            shown += 1
         }
-        let next = offset + page.count
+        let next = offset + shown
         var header = "\(start.path.isEmpty ? "Library" : start.path + "/"): entries \(offset + 1)-\(next) of \(total)"
         if page.isEmpty { header = "\(start.path.isEmpty ? "Library" : start.path + "/"): no entries" }
-        if next < total { header += ". More: cursor \"\(next)\"" }
+        if next < total {
+            header += ". More: cursor \"\(next)\"; or narrow with search filters, grep, or a deeper path"
+        }
         return AgentToolResult(
-            text: header + "\n" + lines.joined(separator: "\n"), summary: "\(page.count) entries", count: page.count,
+            text: header + "\n" + lines.joined(separator: "\n"), summary: "\(shown) entries", count: shown,
             counts: ["total": total], paths: sources)
     }
 }
@@ -104,7 +111,11 @@ struct AgentReadTool: AgentTool {
                 "selector": selector,
                 "items": [
                     "type": "array", "description": "Several reads at once, up to 12.",
-                    "items": AgentSchema.object(["path": AgentSchema.string("File."), "selector": selector]),
+                    // The full selector description is sent once, above; repeating it costs every request.
+                    "items": AgentSchema.object([
+                        "path": AgentSchema.string("File."),
+                        "selector": ["type": "object", "description": "Same as selector above."],
+                    ]),
                 ],
             ]))
     }
@@ -135,12 +146,14 @@ struct AgentReadTool: AgentTool {
             library: library, formats: formats,
             limit: min(AgentPiece.maximumSize, max(AgentPiece.defaultSize, Self.totalLimit / max(1, items.count))))
         var sections: [String] = []
+        var segments: [AgentTextSegment] = []
         var paths: [String] = []
         var payloads: [AgentJSON] = []
         var count = 0
         var failures = 0
         for item in items {
             try Task.checkCancellation()
+            if !segments.isEmpty { segments.append(AgentTextSegment(label: nil, text: "\n\n")) }
             do {
                 var selector = try AgentSelector.parse(item["selector"])
                 var path = item["path"]?.stringValue
@@ -157,6 +170,7 @@ struct AgentReadTool: AgentTool {
                 guard !entry.isDirectory else { throw AgentToolError("\(entry.path) is a folder. Use list.") }
                 let output = try formats.reader(for: entry).read(entry, selector: selector, context: context)
                 sections.append(output.text)
+                segments += output.segments ?? [AgentTextSegment(label: nil, text: output.text)]
                 paths += output.paths
                 count += output.count ?? 0
                 if let payload = output.payload { payloads.append(payload) }
@@ -167,14 +181,19 @@ struct AgentReadTool: AgentTool {
             catch {
                 failures += 1
                 sections.append("Error: " + error.localizedDescription)
+                segments.append(AgentTextSegment(label: nil, text: "Error: " + error.localizedDescription))
             }
         }
         let allFailed = failures == items.count
-        return AgentToolResult(
+        let result = AgentToolResult(
             text: sections.joined(separator: "\n\n"),
             summary: allFailed ? "Couldn’t read" : items.count == 1 ? "\(count) lines" : "\(items.count) files",
             count: count, counts: ["files": items.count - failures], paths: Array(Set(paths)).sorted(),
-            payload: payloads.isEmpty ? nil : .array(payloads), isError: allFailed)
+            payload: payloads.isEmpty ? nil : .array(payloads), isError: allFailed,
+            segments: segments.contains { $0.label != nil } ? segments : nil)
+        // Joined segments must equal the text the model sees.
+        assert(result.segments.map { $0.map(\.text).joined() == result.text } ?? true)
+        return result
     }
 }
 

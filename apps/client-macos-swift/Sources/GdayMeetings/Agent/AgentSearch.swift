@@ -112,35 +112,49 @@ struct AgentSearchTool: AgentTool {
         let limit = arguments.optionalInt("limit", default: 10, range: 1...50)
         let filters = try Self.filters(arguments)
         let results = try await backend.searchBatch(queries, limit: limit, filters: filters)
-        var sections: [String] = []
+        var segments: [AgentTextSegment] = []
         var payload: [AgentJSON] = []
         var paths: Set<String> = []
         var total = 0
         var failures = 0
         // Labelled passages can be cited by the finish arguments; otherwise number them per query.
         let evidence = AgentRunContext.evidence
-        // A passage's text is shown once per run; a repeat names it without the text.
+        // A passage's text is shown once while the model can see it; a repeat names it without text.
         var shown: Set<String> = []
         for (query, result) in zip(queries, results) {
+            if !segments.isEmpty { segments.append(AgentTextSegment(label: nil, text: "\n")) }
             switch result {
             case .failure(let error):
                 failures += 1
-                sections.append("search \(AgentLibraryTools.quoted(query)): Error: \(error.localizedDescription)")
+                segments.append(
+                    AgentTextSegment(
+                        label: nil,
+                        text: "search \(AgentLibraryTools.quoted(query)): Error: \(error.localizedDescription)\n"))
                 payload.append(["query": .string(query), "error": .string(error.localizedDescription)])
             case .success(let passages):
                 total += passages.count
                 paths.formUnion(passages.map(\.path))
-                let lines = passages.enumerated().map { index, passage in
+                segments.append(
+                    AgentTextSegment(
+                        label: nil, text: "search \(AgentLibraryTools.quoted(query)): \(passages.count) passages\n"))
+                for (index, passage) in passages.enumerated() {
                     let excerpt = Self.excerpt(passage, query: query)
-                    let labelsBefore = evidence?.count ?? 0
-                    let number =
-                        evidence.map {
-                            $0.label(key: passage.evidenceKey) { passage.evidence(label: $0, excerpt: excerpt.anchor) }
-                        } ?? String(index + 1)
-                    let firstInCall = shown.insert(passage.evidenceKey).inserted
-                    // With labels, a new label means the run hasn't shown this passage before.
-                    let isNew = evidence.map { $0.count > labelsBefore } ?? firstInCall
-                    var line = "\(number). \(passage.path)"
+                    // Another query's excerpt of the same passage is a different part of it.
+                    let firstInCall = shown.insert("\(passage.evidenceKey)@\(excerpt.range)").inserted
+                    var label: String? = nil
+                    var showText = firstInCall
+                    if let evidence {
+                        // Text shows again when the conversation no longer holds it.
+                        let existing = evidence.existingLabel(key: passage.evidenceKey)
+                        showText =
+                            firstInCall
+                            && (existing.map { !evidence.isVisible($0, range: excerpt.range, text: excerpt.text) }
+                                ?? true)
+                        label = evidence.label(key: passage.evidenceKey) {
+                            passage.evidence(label: $0, excerpt: excerpt.anchor)
+                        }
+                    }
+                    var line = "\(label ?? String(index + 1)). \(passage.path)"
                     if let start = passage.start {
                         line += " [\(AgentText.time(start))-\(AgentText.time(passage.end ?? start))]"
                     }
@@ -149,11 +163,14 @@ struct AgentSearchTool: AgentTool {
                         line += " · " + AgentText.shown(created)
                     }
                     if let score = passage.score { line += String(format: " (%.3f)", score) }
-                    return isNew ? line + "\n   " + excerpt.text : line + " (text shown before)"
+                    let text = line + "\n   " + excerpt.text + "\n"
+                    if let label { evidence?.record(label, text: text, range: excerpt.range) }
+                    segments.append(
+                        showText
+                            ? AgentTextSegment(label: label, text: text, range: excerpt.range)
+                            : AgentTextSegment(
+                                label: label, text: line + " (text shown before)\n", full: false, range: excerpt.range))
                 }
-                sections.append(
-                    "search \(AgentLibraryTools.quoted(query)): \(passages.count) passages\n"
-                        + lines.joined(separator: "\n"))
                 let encoded = (try? JSONEncoder().encode(passages)).flatMap {
                     try? JSONDecoder().decode(AgentJSON.self, from: $0)
                 }
@@ -161,9 +178,9 @@ struct AgentSearchTool: AgentTool {
             }
         }
         return AgentToolResult(
-            text: sections.joined(separator: "\n\n"), summary: "\(total) passages", count: total,
+            text: segments.map(\.text).joined(), summary: "\(total) passages", count: total,
             counts: ["searches": queries.count, "failed": failures], paths: paths.sorted(),
-            payload: ["searches": .array(payload)], isError: failures == queries.count)
+            payload: ["searches": .array(payload)], isError: failures == queries.count, segments: segments)
     }
 
     /// Characters of passage text shown per result.
@@ -172,15 +189,17 @@ struct AgentSearchTool: AgentTool {
     /// The part of a passage to show: transcript windows from their start, and longer notes or
     /// summary passages around the place that matches most of the query's words. `anchor` is
     /// text a read can find to continue from there.
-    static func excerpt(_ passage: AgentSearchPassage, query: String) -> (text: String, anchor: String?) {
+    /// The excerpt, the text a read can find it by, and its characters within the passage.
+    static func excerpt(_ passage: AgentSearchPassage, query: String) -> (
+        text: String, anchor: String?, range: Range<Int>
+    ) {
         let characters = Array(passage.text)
         let limit = excerptLimit
         func flatten(_ part: ArraySlice<Character>) -> String {
             String(part).replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
         }
-        guard characters.count > limit else { return (flatten(characters[...]), nil) }
         var start = 0
-        if passage.start == nil {
+        if characters.count > limit, passage.start == nil {
             start = bestStart(characters, terms: terms(query), width: limit)
             // Begin at a sentence or line when one is near.
             let floor = max(0, start - 80)
@@ -188,11 +207,26 @@ struct AgentSearchTool: AgentTool {
                 start = boundary + 1
             }
         }
-        let end = min(characters.count, start + limit)
+        var end = min(characters.count, start + limit)
+        func inWord(_ index: Int) -> Bool {
+            index > 0 && index < characters.count && characters[index - 1].isLetter && characters[index].isLetter
+                && characters[index].isASCII
+        }
+        // Never cut inside a word: move only when the cut provably splits one (a letter on both
+        // sides). Text that begins at the passage start is never trimmed; its first word is real.
+        if inWord(start),
+            let space = characters[start..<min(end, start + 20)].firstIndex(where: \.isWhitespace)
+        {
+            start = space + 1
+        }
+        if inWord(end), let space = characters[max(start, end - 40)..<end].lastIndex(where: \.isWhitespace) {
+            end = space
+        }
         let text = flatten(characters[start..<end])
         return (
             (start > 0 ? "…" : "") + text + (end < characters.count ? "…" : ""),
-            start > 0 ? String(text.prefix(24)) : nil
+            start > 0 ? String(text.prefix(24)) : nil,
+            start..<max(end, start + 1)
         )
     }
 

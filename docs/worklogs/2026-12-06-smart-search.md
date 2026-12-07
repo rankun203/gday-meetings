@@ -210,6 +210,80 @@ User decisions, quoted where available:
 - **Oversized transcript rows.** A row longer than a default piece (3,000 characters) is read in parts at fixed character offsets, each marked "(characters a-b of n)". Continuations carry an `offset`, so caps hold and seeking stays gap-free inside a 200,000-character row.
 - **Phrases across parts (follow-up).** An `around` text anchor is found in the whole row text (and speaker name), then mapped to the part holding the phrase's first character, so a phrase crossing a 3,000-character part boundary still resolves.
 
+### Round 9: kept passages, limits and context
+
+- **User intention.**
+  - Commit step: "right now I can see many of the search results were removed later, if we use commit results, they appear in search results list slightly later, but much more accurate."
+  - Steps: "some turns have 0 results, what are they doing? btw for search turns I should see their search queries when expanding that show steps." Excerpts must not start mid-word.
+  - Citation chips: "hover effect, also when hovering, native tooltip should show the meeting extracted title (from summary)".
+  - Limits: "what limit was reached? please relax it if it wasn't the context, I primarily care about only context and time limit, the other limits can go higher, just acting as a safe net." Then: "the context calculate is wrong, we should correct it. 100,000 is pretty enormous, we should check our context usage at each step, don't waste tokens."
+  - Settings: "these can't be easily set to an arbitrary value, is it intentional? if yes keep it, if not, follow best practices."
+  - Deeper research without case-by-case rules (a topic renamed partway through its meetings): fix the limits first; one general line goes into an evaluation-only instruction file.
+- **Commit and staging** (`Agent/AgentCommit.swift`, `AgentEvidence`, `AgentLoop`, `AgentTools`, search and read tools). `commit` keeps labelled passages with a reason, all or nothing; unknown or reasonless labels are errors; repeats are idempotent. *Superseded in round 10: compacted labels were errors too.* Search and read results carry labelled segments. Passages stay in full for one more turn; then the loop replaces those not kept with `[p2, p3 not kept; commit or read a label to restore]` (round 10 wording). Reading a label, or a search returning it, shows the text again. Only Smart Search sets `stagesPassages`.
+- **Results and citations** (`SmartSearchRuntime`, `SmartSearchTask.check`, `LibrarySearchResultsView`). The list shows kept passages in commit order with the reason above the excerpt; raw hits never show. Finish items reorder them and drop meetings the answer left out. Stop and limits keep them; a run that kept nothing falls back to the passages it found. Citations must be kept (check, last-turn repair and streamed drafts). The app stays on v7 instructions; the commit tool description carries the rule.
+- **Steps** (`SmartSearchProgress`). `steps` now keeps every row; `visibleSteps` folds earlier turns while running, and `expandedSteps` (Show Steps) retitles each finished turn with what it did, such as "Turn 2 · read 3 passages · kept 2", followed by one row per call. Reads name the meeting and the time, rows, section or label target; exact text names its scope; commits name the meetings kept from. Turn rows show the context of their request ("8.2k tokens", matching the budget wording).
+- **Excerpts.** Windows start and end at word boundaries, and index text that starts mid-word skips to the next word. Results show the same excerpt the agent saw, chosen for the query that found the passage.
+- **Citation chips.** Chips use the app-wide `ActionButtonStyle(cornerRadius: 12, overContent: true)`, which draws hover and press feedback over the chip's own fill and handles Increase Contrast; Copy Answer uses `ActionHover(cornerRadius: 4)`. *Superseded: a local `SmartSearchChipHover` modifier, removed once the shared style landed.* Help and VoiceOver lead with the title extracted from the meeting's summary, then the action: "Budget review moves to Friday — Play from 01:05, Alex Sample speaking"; the meeting title is the fallback.
+- **Limits** (`AgentLoop`, `ServiceProviders.SmartSearchLimits`, `SmartSearchProviderView`). The token limit is now a per-request context limit, never summed: the last reported input plus appended text (compaction lowers the estimate, counted at 4 bytes per token so it still errs high) plus the output cap. A turn whose context leaves less than a quarter of the limit, or that starts with under 15 seconds left, offers only finish. Defaults: 24 turns (up to 50) and 128 tool calls (up to 256). Endings name the limit ("Context limit reached"). The budget line states context used and the limit, seconds left, then the safety limits. `list` shares the 36,000-character cap with a cursor and a hint to narrow.
+- **Context profile.** `AgentOutcome.contexts` records each request's reported input, cached and output tokens and bytes per part; the trace gets one `context` line per turn.
+- **Settings.** Each limit is a right-aligned number field of one width, a fixed unit column (blank for Turns and Tool Calls) and a stepper, so fields, units and steppers line up (`SmartSearchLimitField`); typed values clamp into the range on commit, and the help states the range. **Max Tokens** is now **Context Limit**, listed first with Time Limit; Turns and Tool Calls follow as safety limits.
+- **Instructions.** `experiments/agent-search/instructions/v10.md` is v7 plus one line: "Treat names, renames, and related terms you find while reading as leads, and search for them too." Only the evaluation uses it.
+- **Stored settings.** No migration: `smartSearchLimits` keeps its fields and names; a library without saved limits gets the new defaults, and saved custom limits keep their values (Restore Defaults applies the new ones).
+
+### Round 10: commit restores compacted passages
+
+- **Problem (Phase 3 real-library evaluation).** In 27–33 of 105 searches the model committed passages already reduced to labels, got "Not in the current results", and reread them. Those searches took 13.9 turns against 5.6 and 41 s against 15 s (medians), and the first kept passage, the first result shown, arrived at 13 s median against 2.4 s before staging.
+- **Implemented.** `commit` accepts any label the run has shown, compacted or not; unknown labels still fail the whole call. When the loop compacts a result it stores each dropped passage's shown text in `AgentEvidence`; committing such a label returns that text after "Kept p2." and makes the passage visible again, so the model can cite it without a read. Results and citations use the run's passage store as before, so the kept passage shows its original source, time and excerpt with the reason. The tombstone now reads `[p2, p3 not kept; commit or read a label to restore]`, and the tool description says that committing a label restores it. The results list still shows only kept passages.
+- **Validation.** Targeted tests: 121 passed (32 s), including `committingACompactedLabelKeepsItsTextSourceAndReasonWithoutARead` (original source, time, excerpt and reason; no error; the answer cites it) and the updated all-or-nothing unit test (unknown labels still fail). `swift-format lint --strict` clean. Release build (`make build-macos`): passed in 7 min 25 s including waits for other agents' builds, no Swift warnings. The turn and time effect needs the evaluation rerun on the clone.
+- **Reasoning.** The error taught the model nothing it could use except a reread, which cost a full turn per passage; the store already holds everything needed. Returning the text keeps the model's view consistent with what it keeps.
+
+### Round 11: Codex review fixes
+
+Codex (`tmp/integration-review/codex-r9.md`) reported four issues, each with a synthetic probe. All four were valid on reading the code; each now has a regression test.
+
+- **Excerpts dropped a real first word (P2).** A rule treated any untimed passage starting with a lowercase letter as cut mid-word, so "not approved for launch" became "…approved for launch". The excerpt now moves its start only when the cut provably splits a word (a letter on both sides of a start past the passage start). Test: `excerptsKeepAPassageThatStartsAtARealWord`. Tradeoff: index text that itself begins mid-word, such as "ency [90:44]. Flight tracking…", now keeps that fragment, because the source can't prove it was cut; `excerptsStartAndEndAtWords` was updated to expect it. A stray fragment is cosmetic, while a dropped "not" reverses meaning.
+- **A mention blocked restoring a passage (P2).** `compactStaged` treated `p1 (text shown before)` as the text still being visible, so it dropped the original without marking it compacted; committing then returned only "Kept p1.". Segments now carry `full` (false for mentions and label-read markers); only full segments keep a passage visible. The loop records each passage's last full text in `AgentEvidence.remember` when a result shows it, independent of later compaction. Test: `aPassageMentionedAgainIsStillRestoredWhenKept` (shown, mentioned, then kept: the commit result carries the text).
+- **Several large results could skip finish (P2).** The quarter-context reservation checked the request before a turn, not what the turn's tools returned. Results are now fitted in call order to the remaining context minus the finish room (output cap plus 300 tokens), cut at whole segments or lines with "[Cut to fit the context limit: N characters left out. Narrow the request: …]". Test: `aTurnsCombinedResultsLeaveRoomForFinish` (20,000-token limit, two 36,000-character results: the next turn offers only finish and the run finishes).
+- **Folded steps passed the row cap (P3).** Folding kept one summary per turn. The earliest summaries now combine ("Turns 1–19 · …") until the view fits six rows; `expandedSteps` is unchanged. Test: `longRunsFoldWithinTheRowCap` (24 turns).
+- **Validation.** Targeted tests: 125 passed (the first run didn't compile because one test still used the removed `compact(_:texts:)`; the second had two expectation fixes in tests: the "ency" case above and a request index). `swift-format lint --strict` clean. Release build (`make build-macos`): passed in 4 min 27 s, no Swift warnings.
+
+### Round 12: one owner for passage text
+
+Codex follow-up (`tmp/integration-review/codex-r11-followup.md`) found three P2 issues and one P3 in the round 11 staging and fitting. The P2 issues had one cause: text and visibility were inferred from where a result showed a passage, and restaging happened inside tools before fitting.
+
+- **Ownership.** `AgentEvidence.record` stores each passage's text when a tool creates the label: search hits, transcript rows, notes and summary sections. Commit returns the stored text for any kept label the conversation doesn't hold. Visibility is set only by the loop (`setVisible`), from the retained results: labels shown in full in results not yet compacted, plus kept labels whose text stayed in compacted results. The loop updates it after fitting each turn's results and after compaction.
+- **Removed.** `compact`, `compactedPassage`, `restage`, `remember`, the per-label "shown text", the empty label marker a read around a label added, and `compacted`'s `dropped` list. Tools no longer restage.
+- **Order in a turn.** Tools run, results are fitted to the remaining context minus the finish room, then the loop stages them and updates visibility. A restored passage that fitting cut stays not visible, so the next commit restores it.
+- **Cut notes.** Fitting is strict: each result gets the room left minus a short note's room for every later call. The first cut result says how to narrow; later ones read "[Cut to fit the context limit.]", or are empty when even that doesn't fit.
+- **Wide turns (P3).** After folding and combining, a current turn that still passes six rows shows its first calls and one "+N more" row (`Kind.more`, ellipsis symbol). Show Steps lists every row.
+- **Tests.** `aTurnsCombinedResultsLeaveRoomForFinish` runs with 2 and 16 results of 36,000 characters at a 20,000-token limit: the run finishes on a finish-only turn with one detailed note. `aPassageReadAroundAndKeptKeepsItsOwnText`: search, compaction, read around p1, commit p1 (its text returns), compaction, finish citing p1 with its text still in context. `aKeptPassageCutToFitShowsAgainWhenKeptAgain`: a large result and a commit in one turn; the restored text is cut, so p1 is kept, not visible, and its text stays in evidence. `aWideCurrentTurnStaysWithinTheRowCap`: two turns of history and an eight-query turn show six rows, ending "+5 more".
+- **Validation.** Targeted tests: 128 passed. `swift-format lint --strict` clean. Release build (`make build-macos`): passed in 4 min 13 s, no Swift warnings.
+
+### Round 13: final review fixes
+
+Codex (`tmp/integration-review/codex-r12-followup.md`) confirmed the round 12 fixes for the earlier findings 1, 3 and 4 and reported three P2 issues. All three were valid.
+
+- **Kept text cut before a finish-only turn.** Commit results now have `fitsFirst`, and the loop fits them before the turn's other results; tool messages keep call order. The strict note bound is unchanged. `aKeptPassageSurvivesAFullContext` (renamed from `aKeptPassageCutToFitShowsAgainWhenKeptAgain`) checks a 60,000-character result and a commit in one turn at a 20,000-token limit: the large result is cut, and the finish-only turn has p1's restored text, with p1 visible. Limit: this generic test checks that the text is in context; it doesn't run Smart Search's citation check.
+- **Parts sharing a label.** `record(_:text:offset:)` stores each part at its offset: a transcript part's character offset, or a Markdown segment's file line. `text(_:)` joins all parts in order. Test `aRowReadInPartsKeepsEveryPartUnderItsLabel` reads the last part, then the first, and gets both in row order.
+- **Duplicate passages across one turn's searches.** Before fitting, `namingRepeats` changes a labelled passage already shown in full earlier in the turn into a mention: its first line plus "(text shown before)", or its label when the text is one line. Results are checked in fitting order, so a passage restored by a commit keeps its text and a later search names it. Test `overlappingSearchesInOneTurnShowEachPassageOnce`.
+- **Validation.** Targeted tests: 129 passed. The first run failed in the new row test, which read the wrong part. `swift-format lint --strict` clean. Release build (`make build-macos`): passed in 4 min 27 s, no Swift warnings.
+
+### Round 14: passage parts
+
+Codex (`tmp/integration-review/codex-r13-followup.md`) found two P2 issues with one cause: several parts of a passage share a label, while dedupe, visibility and storage keyed by label alone. Two reads of different parts of one row in a turn named the second as "text shown before". A longer Markdown reread from the same line was dropped in favour of the shorter first one.
+
+- **Implemented.** `AgentTextSegment.range` gives the part: characters of a transcript row part, lines of a Markdown section, or `wholePassage` for search hits and whole rows. `AgentEvidence` stores `AgentPassagePart`s per label. A part inside a recorded one adds nothing; a longer part replaces the parts it contains. Partly overlapping parts are both kept, since fixed row parts and Markdown pieces don't produce them in practice. Visibility is a set of ranges per label. `namingRepeats` replaces only covered parts, and commit restores `unseenParts`. The per-offset dictionary is gone.
+- **Tests.** Two new tests. `partsOfOneRowReadInOneTurnKeepTheirTextAndKeepingRestoresTheUnseenOne`: two parts of one row read in one turn both keep their text; after part 0 is read again, commit restores only part 3000. `aLongerRereadOfASectionIsWhatKeepingItRestores`: reads with after 1500 and 6000 from the same line, and commit returns the longer text once.
+- **Validation.** Targeted tests: 131 passed on the first run. `swift-format lint --strict` clean. Release build (`make build-macos`): passed in 4 min 27 s, no Swift warnings.
+
+### Round 15: precise part ranges
+
+Codex (`tmp/integration-review/codex-r14-followup.md`) found two P2 cases where a part's range was less precise than its text. Fixed:
+- Search excerpts carry their character range within the passage, so a different query's excerpt is a different part. The per-call dedupe keys by passage and range.
+- One rule now decides when a part already covers another (storage, visibility, dedupe): its range contains the other's, and for the same range its text contains the other's text. Storage keeps the longer text for the same range, so a complete line replaces a capped read of it in either order.
+
+Tests: `anotherQuerysExcerptOfAPassageIsShownAndKept` (the omega excerpt shows in full after the alpha excerpt compacts, and commit restores both) and `aCompleteLineIsKeptOverACappedReadOfIt` (both read orders). Targeted tests: 133 passed; the first run didn't compile because one test still used the old `setVisible` form. Lint is clean. Release build skipped at the coordinator's request; `make install-macos` after the commit runs it. Remaining edge cases are listed under Technical debt.
+
 ## Reasoning
 
 - **Labels in tool output, with a task-local table.** The model cites what it saw by short label. Validation stays exact (label → meeting) without asking the model to copy long IDs. The tools stay generic: they label only when the run asks, so the registry and its descriptions remain one stable, cacheable prefix.
@@ -224,6 +298,9 @@ User decisions, quoted where available:
 - **Responses API with remembered fallback.** gpt-6 allows tools with reasoning only on the Responses API. Statelessness (`store: false` with encrypted reasoning) keeps the privacy model and caching unchanged. The fallback is learned per session; persisting it on the connection would save one failed request per launch on Chat-only endpoints and could be added with the providers work.
 - **Injected clock.** Reproducible evaluation and the `timeContext` ablation need the agent to read time only from its context.
 - **Markdown in a text field.** The summary renderer keeps typography identical to summaries; a non-scrolling field per text block keeps citation chips as SwiftUI buttons. The full `NativeMarkdownReadingView` is a scrolling document view and can't interleave chips.
+- **Commit with a one-turn lag (round 9).** As in the TREC-RAG ledger, the model judges a batch while it can still read it, so staged passages stay for exactly one more turn. Compacting in history (not in the tool) keeps the tools generic and lets reads restore text. Rebuilding text from segments keeps tool output byte-identical until compaction, so the cached prefix is unchanged up to the compacted message.
+- **Kept-nothing fallback (round 9).** Showing nothing after Stop would hide everything a search found; the fallback applies only when no passage was kept.
+- **Per-request context (round 9).** The provider bills and limits each request by its own input; summing across turns ended runs after 4 turns on a 100,000 budget. A quarter of the limit as headroom covers one turn of results (the per-call caps keep a turn's output near that size at default concurrency).
 - **Rejected:** answer streaming in round 1 (superseded), a new full-text tool for Smart Search (grep already finds exact text), and persisting the switch (explicit decision).
 
 ## Technical debt
@@ -233,6 +310,9 @@ User decisions, quoted where available:
 - **Temporary Quick Search provider lookup.** Smart Search's meaning search uses `store.selectedSearchProvider`, which the settings work now defines as the single Quick Search provider. If the settings work renames this, LibraryView needs a one-line change. No other debt was added.
 - **Passage read positions (round 5).** A notes or summary passage records the first 24 characters of its shown excerpt, and a label read searches for them in the file. The index's passage text can differ from the stored Markdown (formatting), so such a read may start at the top of the file. Accepted to keep the index unchanged. Remediation: store passage character offsets in the index and carry them in search results.
 - Rounds 3 and 4 added no debt.
+- **Context estimate after compaction (round 9).** Removed text is counted at 4 bytes per token, so after compaction the estimate errs high until the next reply reports usage. Accepted: one turn of conservative estimate. Remediation: none needed unless evaluation shows early finish-only turns.
+- **Tool result text kept twice (round 9).** A staged result holds its text and its segments until compaction. Accepted: at most two turns of results. No other debt was added; settings needed no migration.
+- **Part identity edge cases (round 15).** A part counts as shown when a retained part's range strictly contains its range, whatever that text was. So a capped read whose range contains a complete line read elsewhere still hides that line from a commit. Partly overlapping parts are both stored, and a commit can repeat their shared text. Markdown parts are line ranges; a capped line is told apart only by its shorter text. Accepted because these need a capped read that spans more lines than the complete one, or reads with offset windows; neither appears in tests or evaluations so far. Remediation: give Markdown parts character ranges within the file, so a capped line has a shorter range, and merge overlapping parts by offset.
 
 ## Notes
 
@@ -275,6 +355,30 @@ User decisions, quoted where available:
   | Automatic, provider default effort | 27.8, 26.5 | 22.2, 20.6 | 25.6, 25.5 | 736, 892 |
 
   The automatic row ran before the harness defaulted to the app's `low` effort, so it used the provider's default effort; it shows that effort, not the API, drives latency. No run called glance; whether and when the model should is for the evaluation. One Responses run sent finish twice in one turn and was asked to repair "Cite at most 3 passages per point."
+
+### Round 9 validation
+
+- **Targeted tests:** 120 tests in 10 suites passed (`SmartSearchTests`, `SmartSearchProgressiveTests`, the new `SmartSearchCommitTests`, `AgentResponsesTests`, `AgentCoreTests`, `AgentLibraryToolTests`, `AgentModelClientTests`, `AgentGuideTests`). New coverage:
+  - Commit: unknown, compacted and reasonless labels fail and keep nothing; repeats keep the first reason; a restaged label can be kept.
+  - Compaction text and a full run: turn 2 sees every passage, turn 3 only the kept one with a tombstone; a label read shows the text again and it can be kept.
+  - Results show only kept passages, in commit order with reasons; finish items reorder and drop unlisted meetings.
+  - Citations of passages that weren't kept are rejected, then the corrected answer is shown.
+  - Stop and a turn limit keep kept passages; the limit turn offers only finish and the row reads "Turn limit reached".
+  - Expanded steps: queries, read ranges, exact-text scope, label reads, "kept 1", never "0 searches".
+  - Context limit: 12 turns at a constant 1,000-token context never trip a 6,000 limit (summed usage exceeds it); a growing context gets a finish-only turn 6; without a finish tool the run stops after 5.
+  - Word-boundary excerpts, the `list` character cap with a working cursor, and a synthetic context profile.
+- **Renders** (offscreen, synthetic, `tmp/smart-search/renders/round9-*.png`, ignored): the results list with Show Steps expanded and a kept passage with its reason (light and dark), the answer panel at rest and with hover forced through `showsActionHover` (light and dark), folded running steps with context sizes, and the Limits section with number fields. The chip `.fixedSize()` keeps chips whole; hover darkens the capsule without changing its size. Not rendered: native tooltips, live pointer hover, Increase Contrast, focus and commit of a typed limit value.
+- **Context profile** (synthetic five-turn run: 3 searches, then commit + 2 searches, commit + summary read, grep, finish; bytes per request part from `AgentOutcome.contexts`):
+
+| Turn | Before: no staging, old read schema | After: staging, trimmed read schema | Biggest change |
+| --- | --- | --- | --- |
+| 1 | 8,815 | 8,442 | Tool schemas 6,873 → 6,500 |
+| 2 | 25,150 | 24,777 | Search results 16,275 (still in full for the commit turn) |
+| 3 | 36,174 | 21,008 | Search results 27,149 → 12,356 |
+| 4 | 36,661 | 10,964 | Search results 27,149 → 1,737 |
+| 5 | 37,028 | 11,136 | Read 347 → 152 (its summary sections not kept) |
+
+  Instructions (1,812 bytes) and input (130) are fixed. Tool schemas are now the largest fixed part (6,500 bytes, cached after the first request); the read tool repeated its selector description for `items`, now sent once (1,445 → 1,072 bytes). Remaining candidates, left for the evaluation to judge because they change what the model sees: the full meeting path and score on every search line, and the answer schema shared by glance and finish.
 
 ### Live evaluation
 
@@ -384,6 +488,64 @@ All times are local (AWST) on 2026-12-06. Round boundaries and foreground comman
 | --- | --- |
 | Targeted tests, 108 tests passed | 1 min 46 s |
 | Release build (`make build-macos`) | 4 min 16 s; passed, no Swift warnings |
+
+### Round 9: 04:56 to 05:52 (Dec 7)
+
+| Phase | Wall clock | Work |
+| --- | --- | --- |
+| Planning | 04:56–05:05 | TREC-RAG ledger, loop history, runtime results, step model |
+| Coding | 05:05–05:35 | Commit and staging, results and citations, steps and excerpts, chip hover and help, context limit and profile, list cap, limit fields, tests |
+| Reviewing | 05:20–05:51 (interleaved) | Four targeted test runs, renders, waste audit, release build |
+| Cleanup | 05:40–05:52 | Worklog, design document |
+
+| Run | Duration |
+| --- | --- |
+| Debug builds, 3 | about 1–3 min each, mostly waiting for other agents' builds |
+| Targeted tests with renders, 5 runs (first failed to compile; next three had expectation fixes) | 1 min 47 s, 2 min 21 s, 35 s, 2 min 24 s; final 120 passed |
+| Release build (`make build-macos`) | 6 min 50 s, including waits for other agents' builds; passed, no Swift warnings |
+| Polish (aligned limit fields, "8.2k tokens", shared hover style, lint): targeted tests | 1 min 54 s; 121 passed. `swift-format lint --strict` clean. Release not rerun (view-only changes) |
+
+### Round 15: about 08:03 to 08:15 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Coding | Excerpt ranges, one covering rule, keep the longer text, two tests |
+| Reviewing | Targeted tests, 2 runs (first didn't compile, second 133 passed); release build skipped |
+| Cleanup | Worklog, design document |
+
+### Round 14: about 07:47 to 08:01 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Coding | Part ranges on segments, part storage and visibility, dedupe by part, two tests |
+| Reviewing | Targeted tests, 1 run, 131 passed; release build 4 min 27 s |
+| Cleanup | Worklog, design document |
+
+### Round 13: about 07:32 to 07:45 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Coding | Commit-first fitting, per-offset parts, turn dedupe, three tests |
+| Reviewing | Targeted tests, 2 runs: first had 1 failure (the test read the wrong part), second 129 passed; release build 4 min 27 s |
+| Cleanup | Worklog, design document |
+
+### Round 12: about 07:12 to 07:31 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Planning | Read the follow-up; traced text, visibility and restaging across tools and the loop |
+| Coding | Evidence ownership, loop visibility and strict fitting, commit segments, "+N more" row, five tests |
+| Reviewing | Targeted tests, 3 runs: 32 s (3 failures: two test expectations, one fixture too short to be cut), 1 targeted debug run, final 128 passed; release build 4 min 13 s |
+| Cleanup | Worklog, design document |
+
+### Round 11: about 06:40 to 07:10 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Planning | Read the Codex review; checked each finding against the code |
+| Coding | Excerpt boundary, `full` segments and `remember`, result fitting, combined summaries, four tests |
+| Reviewing | Targeted tests, 3 runs: 1 min 46 s (compile error), 2 min 38 s (2 failures), 24 s (125 passed); release build 4 min 27 s |
+| Cleanup | Worklog, design document |
 
 ### Round 7 follow-up: 03:26 to 03:45 (Dec 7)
 

@@ -183,6 +183,8 @@ struct SearchDisplayResult: Identifiable, Equatable, Codable, Sendable {
     let passage: LibrarySearchResult?
     let audio: ProviderSearchAudioRange?
     var scoreBreakdown: SpeakerMatchScore? = nil
+    /// Why Smart Search kept this passage.
+    var reason: String? = nil
     var segmentID: UUID? { passage?.segmentID }
 }
 
@@ -599,7 +601,8 @@ final class LibrarySearchSession: ObservableObject {
                     id: first.id, meetingID: fused.meetingID,
                     title: first.title, excerpt: passage?.excerpt ?? first.excerpt,
                     createdAt: passage?.createdAt ?? first.createdAt, passage: passage,
-                    audio: fused.evidence.compactMap(\.audio).first, scoreBreakdown: first.scoreBreakdown)
+                    audio: fused.evidence.compactMap(\.audio).first, scoreBreakdown: first.scoreBreakdown,
+                    reason: first.reason)
             }
         }
         return results.map {

@@ -38,13 +38,13 @@ enum SmartSearchTask {
     static func task(input: String, context: AgentContext, limits: AgentLimits, time: AgentTimeContext) -> AgentTask {
         AgentTask(
             name: name, context: context, instructions: instructions, input: input, limits: limits,
-            labelsPassages: true, time: time)
+            labelsPassages: true, stagesPassages: true, time: time)
     }
 
     /// Shared library tools first, finish last: the order is part of the cached request prefix.
     static func tools(library: AgentLibrary, search: (any AgentSearchBackend)?) -> [any AgentTool] {
         AgentLibraryTools.standard(library: library, search: search) + [
-            SmartSearchGlanceTool(library: library), finish(library: library),
+            AgentCommitTool(), SmartSearchGlanceTool(library: library), finish(library: library),
         ]
     }
 
@@ -52,7 +52,7 @@ enum SmartSearchTask {
         [
             "meeting": AgentSchema.string("Meeting folder of this point."),
             "text": AgentSchema.string("One or two sentences."),
-            "cite": AgentSchema.strings("Labels of passages you read that support the point, such as p3."),
+            "cite": AgentSchema.strings("Labels of kept passages that support the point, such as p3."),
         ], required: ["meeting", "text", "cite"])
 
     static let answerSchema = AgentSchema.object(
@@ -149,6 +149,13 @@ enum SmartSearchTask {
                     }
                     guard entry.meetingFolder == folder else {
                         problems.append("Passage \(label) is from another meeting than \(folder).")
+                        dropped += 1
+                        continue
+                    }
+                    // In a run that stages passages, only kept passages count as evidence.
+                    guard !evidence.commitsRequired || evidence.isCommitted(label) else {
+                        problems.append(
+                            "Passage \(label) wasn't kept. Keep it with commit first, or cite a kept passage.")
                         dropped += 1
                         continue
                     }

@@ -63,6 +63,7 @@ struct SmartSearchProgressiveTests {
         defer { fixture.remove() }
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            SmartSearchCommitTests.keep([("p1", "Gives the new date")]),
             Self.streaming("finish", Self.partials(fixture), final: SmartSearchTests.answer(fixture)),
         ])
         let run = SmartSearchRuntime.start(
@@ -93,6 +94,7 @@ struct SmartSearchProgressiveTests {
         ]
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            SmartSearchCommitTests.keep([("p1", "Gives the new date")]),
             ScriptedAgentModel.calls([("glance", glance), ("search", ["query": "budget owner"])]),
             ScriptedAgentModel.calls([("finish", SmartSearchTests.answer(fixture))]),
         ])
@@ -102,7 +104,7 @@ struct SmartSearchProgressiveTests {
         let glanced = try #require(snapshots.compactMap(\.draft).first { $0.lead == "Early: the review moved." })
         #expect(glanced.points.first?.citations.map(\.id) == ["p1"])
         // The model learns which citation wasn't shown.
-        #expect(model.requests[2].messages.contains { $0.content.contains("Not shown: Unknown passage p40.") })
+        #expect(model.requests[3].messages.contains { $0.content.contains("Not shown: Unknown passage p40.") })
         #expect(result.progress.steps.contains { $0.title == "Showing a first answer" && $0.state == .done })
         guard case .ready(let answer) = result.answer else {
             Issue.record("Expected the final answer")
@@ -116,6 +118,7 @@ struct SmartSearchProgressiveTests {
         defer { fixture.remove() }
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            SmartSearchCommitTests.keep([("p1", "Gives the new date")]),
             { request in
                 request.onToolCall?("finish")
                 request.onToolArguments?(0, "finish", Self.partials(fixture)[2])
@@ -135,11 +138,12 @@ struct SmartSearchProgressiveTests {
         #expect(answer.points.first?.citations.map(\.id) == ["p1"])
     }
 
-    @Test func resultsArriveWithTheFirstSearchBeforeTheAnswer() async throws {
+    @Test func resultsArriveWhenPassagesAreKeptBeforeTheAnswer() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            SmartSearchCommitTests.keep([("p1", "Gives the new date"), ("p2", "Owner"), ("p3", "Follow-up")]),
             { request in
                 try await Task.sleep(for: .milliseconds(300))
                 return try await ScriptedAgentModel.calls([("finish", SmartSearchTests.answer(fixture))])(request)
@@ -148,7 +152,12 @@ struct SmartSearchProgressiveTests {
         let run = SmartSearchRuntime.start(
             query: "budget", people: [], environment: SmartSearchTests.environment(fixture, model: model))
         let (snapshots, result) = await collectSmartSearch(run)
-        let early = try #require(snapshots.first { $0.results.revision > 0 })
+        // Raw search hits never show; kept passages do, before the answer.
+        #expect(
+            !snapshots.contains {
+                $0.turns < 3 && !$0.results.results.isEmpty && $0.steps.allSatisfy { $0.kind != .keep }
+            })
+        let early = try #require(snapshots.first { !$0.results.results.isEmpty })
         #expect(early.phase == .running && !early.writing)
         #expect(early.results.results.count == 3)
         #expect(result.results.first?.meetingID == fixture.meetingID)

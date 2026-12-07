@@ -236,6 +236,8 @@ struct AgentReadOutput: Sendable, Equatable {
     var payload: AgentJSON? = nil
     /// The first file line shown, for text pieces.
     var firstLine: Int? = nil
+    /// `text` in parts when it holds labelled passages; see `AgentToolResult.segments`.
+    var segments: [AgentTextSegment]? = nil
 }
 
 /// Reads one format. Register a reader to support a new format; no new tool is needed.
@@ -544,6 +546,8 @@ struct AgentMarkdownReader: AgentContentReader {
     ) -> AgentReadOutput {
         var lines = output.text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var labelled = false
+        // Each labelled section is one segment, from its first line to the next labelled line.
+        var labelAt: [Int: String] = [:]
         for index in lines.indices.dropFirst() {
             let line = lines[index]
             let hashes = line.prefix { $0 == "#" }.count
@@ -556,10 +560,37 @@ struct AgentMarkdownReader: AgentContentReader {
                     section: section)
             }
             lines[index] = "[\(label)] " + line
+            labelAt[index] = label
             labelled = true
         }
         var labelledOutput = output
         labelledOutput.text = lines.joined(separator: "\n")
+        var segments: [AgentTextSegment] = []
+        for (index, line) in lines.enumerated() {
+            let text = line + (index < lines.count - 1 ? "\n" : "")
+            if let label = labelAt[index] {
+                segments.append(AgentTextSegment(label: label, text: text))
+            }
+            else if let last = segments.indices.last {
+                segments[last].text += text
+            }
+            else {
+                segments.append(AgentTextSegment(label: nil, text: text))
+            }
+        }
+        // Each section's part is its file lines (the header is line 0), so pages and longer
+        // rereads of one section are told apart.
+        var line = (output.firstLine ?? 1) - 1
+        for index in segments.indices {
+            let newlines = segments[index].text.count { $0 == "\n" }
+            let lines = newlines + (segments[index].text.hasSuffix("\n") ? 0 : 1)
+            segments[index].range = line..<(line + max(1, lines))
+            line += newlines
+            if let label = segments[index].label {
+                evidence.record(label, text: segments[index].text, range: segments[index].range)
+            }
+        }
+        labelledOutput.segments = segments
         return labelledOutput
     }
 
@@ -723,6 +754,7 @@ struct AgentTranscriptReader: AgentContentReader {
         struct Unit {
             let row: Int
             let offset: Int
+            var end = 1
             let text: String
         }
         var units: [Unit] = []
@@ -740,7 +772,7 @@ struct AgentTranscriptReader: AgentContentReader {
                 let end = min(characters.count, offset + AgentPiece.defaultSize)
                 let part = String(characters[offset..<end])
                 let note = "(characters \(offset)-\(end) of \(characters.count)) "
-                units.append(Unit(row: index, offset: offset, text: stamp + note + part + "\n"))
+                units.append(Unit(row: index, offset: offset, end: end, text: stamp + note + part + "\n"))
             }
         }
         let rendered = units.map(\.text)
@@ -831,18 +863,26 @@ struct AgentTranscriptReader: AgentContentReader {
             return AgentReadOutput(text: "\(entry.path) has no rows before that point.", count: 0, paths: [entry.path])
         }
         var body = ""
+        var rowSegments: [AgentTextSegment] = []
         for index in window {
             let row = rows[units[index].row]
             var line = rendered[index]
+            var label: String? = nil
             if let evidence {
-                let label = evidence.label(key: "\(entry.path)#L\(row.line)") {
+                let made = evidence.label(key: "\(entry.path)#L\(row.line)") {
                     AgentEvidenceEntry(
                         label: $0, meetingID: meetingID, path: entry.path, kind: .transcript, start: row.start,
                         end: row.end, segmentID: row.id, speakerID: row.speakerID)
                 }
-                line = label + " " + line
+                line = made + " " + line
+                label = made
             }
             body += line
+            // A part of an oversized row is its characters; a whole row is the whole passage.
+            let unit = units[index]
+            let range = unit.offset..<max(unit.end, unit.offset + 1)
+            if let label { evidence?.record(label, text: line, range: range) }
+            rowSegments.append(AgentTextSegment(label: label, text: line, range: range))
         }
         // Where the piece sits in the whole transcript, so the model can decide to read on.
         let first = units[window.lowerBound]
@@ -858,7 +898,7 @@ struct AgentTranscriptReader: AgentContentReader {
             nextOffset: next?.offset ?? 0)
         return AgentReadOutput(
             text: header + "\n" + body, count: window.count, paths: [entry.path] + speakers.paths,
-            firstLine: firstRow.line)
+            firstLine: firstRow.line, segments: [AgentTextSegment(label: nil, text: header + "\n")] + rowSegments)
     }
 
     /// The unit index just past row `row`.
@@ -929,6 +969,7 @@ struct AgentAudioReader: AgentContentReader {
             }
             var output = try AgentTranscriptReader().read(transcript, selector: selector, context: context)
             output.text = header + "\n" + output.text
+            output.segments = output.segments.map { [AgentTextSegment(label: nil, text: header + "\n")] + $0 }
             output.payload = reference
             return output
         case nil:

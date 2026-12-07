@@ -29,9 +29,56 @@ struct AgentToolResult: Sendable, Equatable {
     /// Structured data for the task consumer, such as search passages. Never sent to the model.
     var payload: AgentJSON? = nil
     var isError = false
+    /// `text` in parts, when some parts are labelled passages. A run that stages passages
+    /// later replaces the parts it didn't commit with their labels. Joined, the parts equal `text`.
+    var segments: [AgentTextSegment]? = nil
+    /// Fitted before the turn's other results, so kept passages survive a full context.
+    var fitsFirst = false
 
     static func failure(_ message: String) -> AgentToolResult {
         AgentToolResult(text: "Error: " + message, summary: message, isError: true)
+    }
+}
+
+/// A part of a tool result: a labelled passage, or other text when `label` is nil.
+struct AgentTextSegment: Sendable, Equatable {
+    var label: String?
+    var text: String
+    /// False for a mention of a passage without its text, such as "p1 (text shown before)".
+    var full = true
+    /// The part of the passage this segment shows: characters of a transcript row, or lines of
+    /// a Markdown file. Passages shown whole use `wholePassage`.
+    var range = Self.wholePassage
+
+    static let wholePassage = 0..<1
+
+    /// Whether `parts` cover this segment's part of its passage.
+    func isCovered(by parts: [String: [AgentPassagePart]]) -> Bool {
+        guard let label else { return false }
+        return (parts[label] ?? []).contains { $0.covers(range, text: text) }
+    }
+
+    var part: AgentPassagePart { AgentPassagePart(range: range, text: text) }
+
+    /// The text with uncommitted passages replaced by one short line per run of them.
+    static func compacted(_ segments: [AgentTextSegment], keeping kept: (String) -> Bool) -> String {
+        var text = ""
+        var run: [String] = []
+        func close() {
+            guard !run.isEmpty else { return }
+            text += "[\(run.joined(separator: ", ")) not kept; commit or read a label to restore]\n"
+            run = []
+        }
+        for segment in segments {
+            if let label = segment.label, !kept(label) {
+                if !run.contains(label) { run.append(label) }
+                continue
+            }
+            close()
+            text += segment.text
+        }
+        close()
+        return text
     }
 }
 

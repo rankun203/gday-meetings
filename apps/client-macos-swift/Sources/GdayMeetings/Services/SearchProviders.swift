@@ -39,6 +39,8 @@ struct ProviderSearchResult: Identifiable, Equatable, Codable, Sendable {
     var audio: ProviderSearchAudioRange? = nil
     var createdAt: Date? = nil
     var scoreBreakdown: SpeakerMatchScore? = nil
+    /// Why Smart Search kept this passage, in the model's words.
+    var reason: String? = nil
 }
 
 struct ProviderSearchSnapshot: Codable, Sendable {

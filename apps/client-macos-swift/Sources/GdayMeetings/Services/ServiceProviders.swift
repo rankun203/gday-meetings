@@ -265,10 +265,11 @@ enum ProviderKey {
 
 /// Smart Search stops at whichever limit it reaches first. Defaults come from `AgentLimits`.
 struct SmartSearchLimits: Codable, Equatable, Sendable {
-    static let turnRange = 1...12
-    static let toolCallRange = 4...64
+    /// Turns and tool calls are safety nets, so their ranges are wide.
+    static let turnRange = 1...50
+    static let toolCallRange = 4...256
     static let secondsRange = 30...300
-    /// Input plus output tokens across a run. The lower bound leaves room for a few passages.
+    /// Context size of each request. The lower bound leaves room for a few passages.
     static let tokenRange = 20_000...500_000
     static let tokenStep = 10_000
     static let `default` = SmartSearchLimits(AgentLimits())

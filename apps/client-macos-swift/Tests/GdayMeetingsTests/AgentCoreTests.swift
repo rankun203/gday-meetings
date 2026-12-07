@@ -72,6 +72,21 @@ struct AgentProbeTool: AgentTool {
     }
 }
 
+/// Returns `size` characters of synthetic lines.
+struct AgentBigTool: AgentTool {
+    var spec: AgentToolSpec {
+        AgentToolSpec(
+            name: "big", description: "Test tool.",
+            parameters: AgentSchema.object(["size": AgentSchema.integer("Characters.")]))
+    }
+    var capability: AgentToolCapability { .read }
+    func execute(_ arguments: AgentJSON) async throws -> AgentToolResult {
+        let line = String(repeating: "synthetic ", count: 9) + "\n"
+        let size = arguments["size"]?.intValue ?? 100
+        return AgentToolResult(text: String(repeating: line, count: max(1, size / line.count)), summary: "big")
+    }
+}
+
 struct AgentCoreTests {
     static let finish = AgentFinishTool(
         description: "Return the answer.",
@@ -474,19 +489,20 @@ struct AgentCoreTests {
         let run = try await Self.runner(model).start(Self.task(limits: limits))
         _ = await run.outcome.value
         let first = try #require(model.requests[0].messages.last?.content)
-        #expect(first.hasSuffix("tokens left.]"))
-        #expect(first.contains("[Budget: turn 1 of 6; 10 tool calls, "))
-        #expect(first.contains(" seconds and 5000 tokens left.]"))
-        // The second turn counts the first reply's 110 tokens and its one call.
+        #expect(first.contains("[Budget: context "))
+        #expect(first.contains(" of 5000 tokens; "))
+        #expect(first.hasSuffix("Safety limits: turn 1 of 6, 10 tool calls left.]"))
+        // The second turn's context starts from the first reply's reported 100 input tokens,
+        // plus what was appended and the 1,500-token output cap.
         let second = try #require(model.requests[1].messages.last?.content)
-        #expect(second.contains("[Budget: turn 2 of 6; 9 tool calls, "))
-        #expect(second.contains(" seconds and 4890 tokens left.]"))
+        #expect(second.contains("[Budget: context 16"))
+        #expect(second.hasSuffix("Safety limits: turn 2 of 6, 9 tool calls left.]"))
         // The budget never enters the system prompt, which stays cacheable.
         #expect(!model.requests[1].messages[0].content.contains("[Budget:"))
     }
 
-    @Test func tokenBudgetReservesAFinishTurnAndNeverOverspends() async throws {
-        // Each turn reports 1,000 input tokens, as a growing conversation would.
+    @Test func contextLimitBoundsEachRequestAndIsNeverSummedAcrossTurns() async throws {
+        // Every turn reports the same 1,000 input tokens: the context stays small however long the run.
         let step: ScriptedAgentModel.Step = { _ in
             AgentModelReply(
                 content: "", toolCalls: [AgentToolCall(id: "c0", name: "probe", arguments: "{}")],
@@ -500,21 +516,71 @@ struct AgentCoreTests {
         let model = ScriptedAgentModel([], fallback: step)
         let run = try await Self.runner(model).start(Self.task(limits: limits))
         let outcome = await run.outcome.value
-        #expect(outcome.ending == .limit(.tokens))
-        // A turn costs about 1,250 (1,000 input, a little appended text, 200 output). After 4 turns
-        // 1,960 remain: enough for one more turn but not that plus a finish turn, so turn 5 may only finish.
-        #expect(outcome.turns == 5)
-        #expect(model.requests[4].tools.map(\.name) == ["finish"])
-        #expect(outcome.usage.inputTokens + outcome.usage.outputTokens <= limits.maxTotalTokens)
+        // The run reaches its turn safety net; the last turn offers only finish.
+        #expect(outcome.ending == .limit(.turns))
+        #expect(outcome.turns == 12)
+        #expect(model.requests[11].tools.map(\.name) == ["finish"])
+        #expect(outcome.usage.inputTokens > limits.maxTotalTokens)
+        // Each turn's context is recorded with its parts.
+        #expect(outcome.contexts.count == 12)
+        #expect(outcome.contexts.allSatisfy { $0.inputTokens == 1000 && $0.bytes["instructions", default: 0] > 0 })
+        #expect(outcome.contexts[1].bytes["results.probe", default: 0] > 0)
+    }
 
-        // Without a finish tool, the run stops before the turn it couldn't follow with an answer.
-        let plain = ScriptedAgentModel([], fallback: step)
+    @Test func aFillingContextOffersFinishBeforeTheLimit() async throws {
+        // Turn n reports n × 1,000 input tokens, as a conversation that keeps everything would.
+        let growing: ScriptedAgentModel.Step = { request in
+            let turn = request.messages.filter { $0.role == .assistant }.count + 1
+            return AgentModelReply(
+                content: "", toolCalls: [AgentToolCall(id: "c\(turn)", name: "probe", arguments: "{}")],
+                finishReason: "tool_calls", usage: AgentUsage(inputTokens: turn * 1000, outputTokens: 10),
+                dataFlow: nil)
+        }
+        let model = ScriptedAgentModel([], fallback: growing)
+        var limits = AgentLimits()
+        limits.maxTurns = 20
+        limits.maxToolCalls = 50
+        limits.maxTotalTokens = 6000
+        limits.maxOutputTokens = 200
+        let run = try await Self.runner(model).start(Self.task(limits: limits))
+        let outcome = await run.outcome.value
+        #expect(outcome.ending == .limit(.tokens))
+        // After turn 5 the next request (about 5,200) leaves less than a quarter of the limit for
+        // results, so turn 6 may only finish.
+        #expect(outcome.turns == 6)
+        #expect(model.requests[5].tools.map(\.name) == ["finish"])
+
+        // Without a finish tool, the run stops instead of sending a turn it couldn't follow.
+        let plain = ScriptedAgentModel([], fallback: growing)
         let tools = try AgentToolRegistry([AgentProbeTool(state: AgentProbeState())])
         // Holding the run keeps its event stream alive; dropping it cancels the run.
         let plainRun = await AgentRunner(model: plain, tools: tools).start(Self.task(limits: limits))
         let ended = await plainRun.outcome.value
         #expect(ended.ending == .limit(.tokens))
-        #expect(plain.requests.count == 4)
+        #expect(plain.requests.count == 5)
+    }
+
+    @Test(arguments: [2, 16])
+    func aTurnsCombinedResultsLeaveRoomForFinish(calls: Int) async throws {
+        // Each 36,000-character result alone fits; together they'd overflow a 20,000-token context.
+        let model = ScriptedAgentModel([
+            ScriptedAgentModel.calls(Array(repeating: ("big", ["size": 36_000]), count: calls)),
+            ScriptedAgentModel.calls([("finish", ["answer": "Done."])]),
+        ])
+        var limits = AgentLimits()
+        limits.maxTotalTokens = 20_000
+        let tools = try AgentToolRegistry([AgentBigTool(), Self.finish])
+        let run = await AgentRunner(model: model, tools: tools).start(Self.task(limits: limits))
+        let outcome = await run.outcome.value
+        #expect(outcome.ending == .finished)
+        #expect(model.requests.count == 2)
+        // The second turn may only finish; the first cut result says how to narrow, later ones briefly.
+        #expect(model.requests[1].tools.map(\.name) == ["finish"])
+        let results = model.requests[1].messages.filter { $0.role == .tool }.map(\.content)
+        #expect(results.count == calls)
+        #expect(results.filter { $0.contains("Narrow the request") }.count == 1)
+        let firstCut = try #require(results.firstIndex { $0.contains("Narrow the request") })
+        #expect(results[(firstCut + 1)...].allSatisfy { $0.isEmpty || $0.hasSuffix(AgentLoop.shortCutNote) })
     }
 
     @Test func repliesWithoutUsageCountTowardTheBudget() async throws {

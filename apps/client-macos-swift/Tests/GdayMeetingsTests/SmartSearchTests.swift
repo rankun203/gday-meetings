@@ -211,6 +211,17 @@ struct SmartSearchTests {
             ScriptedAgentModel.calls([
                 ("search", ["queries": ["budget review", "review date"]]), ("grep", ["pattern": "Friday"]),
             ]),
+            ScriptedAgentModel.calls([
+                (
+                    "commit",
+                    [
+                        "passages": [
+                            ["label": "p2", "reason": "Says who sends notes"],
+                            ["label": "p1", "reason": "Gives the new date"],
+                        ]
+                    ]
+                )
+            ]),
             ScriptedAgentModel.calls([("finish", Self.answer(fixture, cite: ["p2"]))]),
         ])
         let run = SmartSearchRuntime.start(
@@ -218,7 +229,7 @@ struct SmartSearchTests {
         let (snapshots, result) = await collectSmartSearch(run)
         #expect(result.ending == .finished)
         #expect(result.progress.phase == .finished)
-        #expect(result.progress.turns == 2)
+        #expect(result.progress.turns == 3)
         #expect(result.progress.searches == 2)
         let steps = result.progress.steps
         #expect(steps.first?.title == "Planning searches")
@@ -231,9 +242,10 @@ struct SmartSearchTests {
         #expect(model.requests[0].messages[0].content.contains("cites 1-3 passage labels"))
         #expect(model.requests[1].messages.contains { $0.content.contains("p1. " + fixture.meeting) })
 
-        // Results follow the finish items: the item's meeting with its passages, nearest the start first.
+        // Results are the kept passages, following the finish items, nearest the item's start first.
         #expect(result.results.map(\.meetingID) == [fixture.meetingID, fixture.meetingID])
         #expect(result.results.first?.evidence.first?.passage?.start == 30)
+        #expect(result.results.first?.evidence.first?.reason == "Gives the new date")
         guard case .ready(let answer) = result.answer else {
             Issue.record("Expected an answer")
             return
@@ -246,7 +258,7 @@ struct SmartSearchTests {
         // The speaker comes from the saved association, with the person's color key.
         #expect(citation.speaker?.name == "Alex Sample")
         #expect(citation.speaker?.colorKey == fixture.personID.uuidString)
-        #expect(answer.passagesRead == 3)
+        #expect(answer.passagesRead == 2)
         #expect(answer.markdown.contains("[Synthetic planning sync 01:05]"))
     }
 
@@ -255,6 +267,7 @@ struct SmartSearchTests {
         defer { fixture.remove() }
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            ScriptedAgentModel.calls([("commit", ["passages": [["label": "p1", "reason": "The new date"]]])]),
             { request in
                 request.onToolCall?("finish")
                 return try await ScriptedAgentModel.calls([("finish", Self.answer(fixture, cite: ["p40"]))])(request)
@@ -264,10 +277,10 @@ struct SmartSearchTests {
         let run = SmartSearchRuntime.start(
             query: "budget", people: [], environment: Self.environment(fixture, model: model))
         let (snapshots, result) = await collectSmartSearch(run)
-        #expect(snapshots.contains { $0.writing && $0.steps.contains { $0.title == "Writing answer from 3 passages" } })
-        #expect(model.requests[2].messages.last?.content.contains("Unknown passage p40.") == true)
+        #expect(snapshots.contains { $0.writing && $0.steps.contains { $0.title == "Writing answer from 1 passage" } })
+        #expect(model.requests[3].messages.last?.content.contains("Unknown passage p40.") == true)
         // The rejected turn's row is gone; the corrected turn's row finished.
-        #expect(result.progress.steps.filter { $0.kind == .write }.map(\.id) == ["write.3"])
+        #expect(result.progress.steps.filter { $0.kind == .write }.map(\.id) == ["write.4"])
         guard case .ready = result.answer else {
             Issue.record("Expected the corrected answer")
             return
@@ -349,9 +362,9 @@ struct SmartSearchTests {
                 query: "budget", people: [],
                 environment: Self.environment(fixture, model: model, search: slowAfterFirst, limits: limits)))
         #expect(result.ending == .limit(.time))
-        #expect(result.answer == .limit)
+        #expect(result.answer == .limit(.time))
         #expect(result.progress.steps.contains { $0.title == "“budget”" && $0.state == .done })
-        #expect(result.progress.steps.contains { $0.title == "“slow”" && $0.state == .failed("Timed out") })
+        #expect(result.progress.steps.contains { $0.title == "“slow”" && $0.state == .failed("Time limit reached") })
         #expect(result.results.count == 3)
     }
 
@@ -382,10 +395,56 @@ struct SmartSearchTests {
         ])
         let (_, result) = await collectSmartSearch(
             SmartSearchRuntime.start(query: "x", people: [], environment: Self.environment(fixture, model: model)))
-        let steps = result.progress.steps
+        let steps = result.progress.visibleSteps
         #expect(steps.count <= SmartSearchProgress.visibleRows)
         #expect(steps.first?.kind == .summary)
-        #expect(steps.first?.title == "Turn 1 · 4 searches · 12 results")
+        #expect(steps.first?.title == "Turn 1 · 4 searches, 12 results")
+        // Show Steps lists every call, under a turn row that names what the turn did.
+        let expanded = result.progress.expandedSteps
+        #expect(expanded.first?.title == "Turn 1 · 4 searches, 12 results")
+        #expect(expanded.filter { $0.kind == .search }.map(\.title) == ["“a”", "“b”", "“c”", "“d”", "“e”", "“f”"])
+    }
+
+    @Test func longRunsFoldWithinTheRowCap() {
+        var progress = SmartSearchProgress()
+        progress.turns = 25
+        for turn in 1...24 {
+            progress.steps.append(
+                SmartSearchStep(id: "turn.\(turn)", turn: turn, kind: .turn, title: "Reviewing", state: .done))
+            progress.steps.append(
+                SmartSearchStep(
+                    id: "\(turn).0.0", turn: turn, kind: .search, title: "“q\(turn)”", state: .done, count: 10))
+        }
+        progress.steps.append(SmartSearchStep(id: "turn.25", turn: 25, kind: .turn, title: "Reviewing"))
+        let visible = progress.visibleSteps
+        #expect(visible.count <= SmartSearchProgress.visibleRows)
+        #expect(visible.first?.title.hasPrefix("Turns 1–") == true)
+        #expect(visible.last?.id == "turn.25")
+        // Show Steps still lists every row.
+        #expect(progress.expandedSteps.count == 49)
+    }
+
+    @Test func aWideCurrentTurnStaysWithinTheRowCap() {
+        var progress = SmartSearchProgress()
+        progress.turns = 3
+        for turn in 1...2 {
+            progress.steps.append(
+                SmartSearchStep(id: "turn.\(turn)", turn: turn, kind: .turn, title: "Reviewing", state: .done))
+            progress.steps.append(
+                SmartSearchStep(
+                    id: "\(turn).0.0", turn: turn, kind: .search, title: "“q\(turn)”", state: .done, count: 10))
+        }
+        progress.steps.append(SmartSearchStep(id: "turn.3", turn: 3, kind: .turn, title: "Reviewing"))
+        for index in 0..<8 {
+            progress.steps.append(
+                SmartSearchStep(id: "3.0.\(index)", turn: 3, kind: .search, title: "“wide \(index)”"))
+        }
+        let visible = progress.visibleSteps
+        #expect(visible.count == SmartSearchProgress.visibleRows)
+        #expect(visible.first?.title.hasPrefix("Turns 1–2") == true)
+        #expect(visible.last?.kind == .more && visible.last?.state == .running)
+        #expect(visible.last?.title == "+\(1 + 1 + 8 - 5) more")
+        #expect(progress.expandedSteps.count == 13)
     }
 
     // MARK: Coalescing
@@ -429,6 +488,7 @@ struct SmartSearchTests {
         ])
         let fast = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            SmartSearchCommitTests.keep([("p1", "Gives the new date")]),
             ScriptedAgentModel.calls([("finish", Self.answer(fixture))]),
         ])
         let started = Counter()
@@ -445,7 +505,7 @@ struct SmartSearchTests {
         #expect(session.query == "second")
         #expect(session.provider == .smart)
         #expect(session.displayResults.first?.meetingID == fixture.meetingID)
-        #expect(session.completion?.turns == 2)
+        #expect(session.completion?.turns == 3)
         guard case .ready = session.smart.answer else {
             Issue.record("Expected the second answer")
             return

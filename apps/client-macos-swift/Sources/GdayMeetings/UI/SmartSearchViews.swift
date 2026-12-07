@@ -49,11 +49,11 @@ struct SmartSearchSteps: View {
         let progress = model.progress
         VStack(alignment: .leading, spacing: 6) {
             if progress.phase == .running {
-                SmartSearchStepList(steps: progress.steps)
+                SmartSearchStepList(steps: progress.visibleSteps)
             }
             else if !progress.steps.isEmpty {
                 DisclosureGroup(isExpanded: $model.stepsExpanded) {
-                    SmartSearchStepList(steps: progress.steps).padding(.top, 2)
+                    SmartSearchStepList(steps: progress.expandedSteps).padding(.top, 2)
                 } label: {
                     Text(model.stepsExpanded ? "Hide Steps" : "Show Steps").foregroundStyle(.secondary)
                 }
@@ -164,6 +164,8 @@ struct SmartSearchAnswerView: View {
     let model: SmartSearchModel
     /// Meetings no longer in the library; their citations are disabled.
     var missingMeetings: Set<UUID> = []
+    /// Titles extracted from meeting summaries, shown first in citation tooltips.
+    var summaryTitles: [UUID: String] = [:]
     let open: (SearchDisplayResult) -> Void
     let play: (SearchDisplayResult) -> Void
     let navigate: (SearchDisplayResult) -> Void
@@ -183,6 +185,7 @@ struct SmartSearchAnswerView: View {
                     Label("Copy Answer", systemImage: "doc.on.doc")
                 }
                 .labelStyle(.iconOnly).buttonStyle(.borderless)
+                .modifier(ActionHover(cornerRadius: 4))
                 .help("Copy Answer")
                 .disabled(!canCopy)
             }
@@ -231,8 +234,8 @@ struct SmartSearchAnswerView: View {
             // replaces the draft in place instead of swapping views.
             ScrollView {
                 SmartSearchAnswerContent(
-                    answer: answer, state: answerState, missingMeetings: missingMeetings, open: open, play: play,
-                    navigate: navigate
+                    answer: answer, state: answerState, missingMeetings: missingMeetings,
+                    summaryTitles: summaryTitles, open: open, play: play, navigate: navigate
                 )
                 .padding(AppTheme.contentInset)
             }
@@ -247,8 +250,8 @@ struct SmartSearchAnswerView: View {
             }
         case .stopped:
             message("Stopped before an answer was written.")
-        case .limit:
-            message("Smart Search reached its limit before writing an answer.")
+        case .limit(let kind):
+            message("\(kind.title) reached before an answer was written.")
         case .failed:
             ContentUnavailableView {
                 Label("Couldn’t write an answer.", systemImage: "exclamationmark.circle")
@@ -264,7 +267,7 @@ struct SmartSearchAnswerView: View {
         case .incomplete(_, let ending):
             switch ending {
             case .stopped: .incomplete("Stopped before the answer was finished.")
-            case .limit: .incomplete("Smart Search reached its limit before finishing the answer.")
+            case .limit(let kind): .incomplete("\(kind.title) reached before the answer was finished.")
             default: .incomplete("Smart Search couldn’t finish the answer.")
             }
         default: .final
@@ -286,6 +289,7 @@ struct SmartSearchAnswerContent: View {
     let answer: SmartSearchAnswer
     var state: State = .final
     let missingMeetings: Set<UUID>
+    var summaryTitles: [UUID: String] = [:]
     let open: (SearchDisplayResult) -> Void
     let play: (SearchDisplayResult) -> Void
     let navigate: (SearchDisplayResult) -> Void
@@ -315,7 +319,8 @@ struct SmartSearchAnswerContent: View {
                         ForEach(point.citations) { citation in
                             SmartSearchCitationButton(
                                 citation: citation, point: point, missing: missingMeetings.contains(point.meetingID),
-                                open: open, play: play, navigate: navigate
+                                meetingName: summaryTitles[point.meetingID] ?? point.title, open: open, play: play,
+                                navigate: navigate
                             )
                             .transition(.opacity)
                         }
@@ -353,6 +358,8 @@ private struct SmartSearchCitationButton: View {
     let citation: SmartSearchAnswer.Citation
     let point: SmartSearchAnswer.Point
     let missing: Bool
+    /// The title extracted from the meeting's summary, or the meeting title.
+    let meetingName: String
     let open: (SearchDisplayResult) -> Void
     let play: (SearchDisplayResult) -> Void
     let navigate: (SearchDisplayResult) -> Void
@@ -381,11 +388,14 @@ private struct SmartSearchCitationButton: View {
                 if let speaker = citation.speaker { SmartSearchSpeakerChip(speaker: speaker) }
             }
             .font(.callout)
+            // A citation is short; it keeps its full width and the flow layout wraps it instead.
+            .fixedSize()
             .padding(.horizontal, 7).padding(.vertical, 3)
             .background(.quaternary.opacity(0.6), in: Capsule())
             .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        // The chip fills itself, so hover feedback draws over it; corner radius matches the capsule.
+        .buttonStyle(ActionButtonStyle(cornerRadius: 12, overContent: true))
         .foregroundStyle(missing ? Color.secondary : Color.accentColor)
         .disabled(missing)
         .help(missing ? "This meeting is no longer in the library." : helpText)
@@ -397,15 +407,18 @@ private struct SmartSearchCitationButton: View {
         .accessibilityHint(timed ? "Opens the meeting and plays from this point." : "Opens the meeting.")
     }
 
+    /// Leads with the meeting, then the action, such as `Budget Review — Play from 02:49, Sam speaking`.
     private var helpText: String {
-        timed ? "Play from \(citation.label)" : "Open \(citation.label.lowercased())"
+        let speaker = citation.speaker.map { ", \($0.name) speaking" } ?? ""
+        let action = timed ? "Play from \(citation.label)\(speaker)" : "Open \(citation.label.lowercased())"
+        return "\(meetingName) — \(action)"
     }
 
     private var accessibilityLabel: String {
-        guard timed, let start = citation.start else { return "Open \(point.title), \(citation.label.lowercased())" }
+        guard timed, let start = citation.start else { return "\(meetingName), open \(citation.label.lowercased())" }
         let spoken = Duration.seconds(start).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
         let speaker = citation.speaker.map { ", \($0.name) speaking" } ?? ""
-        return "Play \(point.title) at \(spoken)\(speaker)"
+        return "\(meetingName), play from \(spoken)\(speaker)"
     }
 }
 
