@@ -37,7 +37,7 @@ experiments/agent-search/run.sh v5 experiments/agent-search/instructions/v5-answ
 (set -a; source apps/client-macos-swift/.env; set +a; uv run --no-project --with 'httpx[socks]' python experiments/agent-search/judge.py tmp/agent-core/eval/runs/v5)
 ```
 
-Each model entry selects its API and reasoning: `"api"` is `automatic` (the app's behavior: the Responses API, falling back to Chat Completions when the endpoint lacks it), `responses` or `chatCompletions`; `"reasoningEffort"` applies to the Responses API only, because Chat Completions needs reasoning off for tools on gpt-6. Pass `app` instead of an instructions file to run the app's own Smart Search instructions. Records include `firstResultSeconds`, `firstGlanceSeconds` and `firstAnswerTextSeconds`.
+Each model entry selects its API and reasoning: `"api"` is `automatic` (the app's behavior: the Responses API, falling back to Chat Completions when the endpoint lacks it), `responses` or `chatCompletions`; `"reasoningEffort"` applies to the Responses API only, because Chat Completions needs reasoning off for tools on gpt-6. Pass `app` instead of an instructions file to run the app's own Smart Search instructions. Records include `firstResultSeconds` (the first kept passage in Smart Search runs, which stage passages; else the first search with passages), `firstSearchSeconds`, `firstGlanceSeconds` and `firstAnswerTextSeconds`, the kept passages, and `contexts`: each request's reported tokens and its bytes by part. `score.py` prints latency (mean, median and p90), limit endings by limit, and request size per turn.
 
 Overrides for other libraries and ablations:
 

@@ -128,7 +128,11 @@ def score_graded(run_dir, queries):
                      "time": query.get("timeSensitive", False), "cost": cost(record), "turns": record["turns"],
                      "calls": record["toolCalls"], "input": record["inputTokens"], "output": record["outputTokens"],
                      "seconds": record["seconds"], "ending": record["ending"], "found": found, "gold": gold,
-                     "first": record.get("firstResultSeconds"), "glance": record.get("firstGlanceSeconds")}
+                     "first": record.get("firstResultSeconds"), "glance": record.get("firstGlanceSeconds"),
+                     "answerText": record.get("firstAnswerTextSeconds"), "contexts": record.get("contexts") or [
+                         # Older runs: per-request input from the recorded replies, without the parts.
+                         {"turn": i + 1, "inputTokens": r.get("input"), "bytes": {}}
+                         for i, r in enumerate((record.get("transcript") or {}).get("replies", []))]}
             if gold:
                 ranks = [found.index(g) + 1 for g in gold if g in found]
                 for k in (1, 3, 5):
@@ -172,6 +176,64 @@ def graded_table(rows):
             f"{statistics.median(glances):.1f}" if glances else "—",
             statistics.median(e["seconds"] for e in per) if per else 0, mean(e["cost"] for e in per),
             sum(e["cost"] for e in per)))
+    return "\n".join(lines)
+
+
+def p90(values):
+    values = sorted(values)
+    return values[min(len(values) - 1, round(0.9 * (len(values) - 1)))]
+
+
+def spread(values, fmt="{:.1f}"):
+    values = [v for v in values if isinstance(v, (int, float))]
+    return " / ".join(fmt.format(v) for v in (statistics.mean(values), statistics.median(values), p90(values))) if values else "—"
+
+
+def limit_kind(ending):
+    """`limit(GdayMeetings.AgentLimitKind.tokens)` -> `tokens`; None for other endings."""
+    ending = str(ending)
+    return ending.rstrip(")").rsplit(".", 1)[-1] if ending.startswith("limit") else None
+
+
+def latency_table(rows):
+    """Mean / median / p90 seconds. First result is the first kept passage in runs that stage
+    passages, else the first search with results."""
+    lines = ["| Model | First result | First answer text | Total | Limit endings by kind |", "| --- | --- | --- | --- | --- |"]
+    for model, per in rows.items():
+        kinds = defaultdict(int)
+        for e in per:
+            if limit_kind(e["ending"]):
+                kinds[limit_kind(e["ending"])] += 1
+        lines.append(f"| {model} | {spread(e['first'] for e in per)} | {spread(e['answerText'] for e in per)} | "
+                     f"{spread(e['seconds'] for e in per)} | {', '.join(f'{k} {v}' for k, v in sorted(kinds.items())) or 'none'} |")
+    return "\n".join(lines)
+
+
+def context_table(rows):
+    """Per-turn request size (reported input tokens) and what fills the largest request of each run."""
+    lines = []
+    for model, per in rows.items():
+        by_turn = defaultdict(list)
+        peaks, parts = [], defaultdict(list)
+        for e in per:
+            sizes = [c for c in e["contexts"] if c.get("inputTokens") is not None]
+            for c in sizes:
+                by_turn[c["turn"]].append(c["inputTokens"])
+            if sizes:
+                peak = max(sizes, key=lambda c: c["inputTokens"])
+                peaks.append(peak["inputTokens"])
+                total = sum(peak["bytes"].values()) or 1
+                for part, size in peak["bytes"].items():
+                    parts[part.split(".")[0] if not part.startswith("results.") else part].append(size / total)
+        if not peaks:
+            continue
+        turns = sorted(by_turn)
+        lines += [f"{model}: peak request input tokens {spread(peaks, "{:,.0f}")} (mean / median / p90), max {max(peaks):,}",
+                  "| Turn | " + " | ".join(str(t) for t in turns) + " |", "| --- |" + " --- |" * len(turns),
+                  "| Runs | " + " | ".join(str(len(by_turn[t])) for t in turns) + " |",
+                  "| Input tokens (median) | " + " | ".join(f"{statistics.median(by_turn[t]):,.0f}" for t in turns) + " |",
+                  ("Share of the peak request by part (mean): " if parts else "") + ", ".join(
+                      f"{part} {statistics.fmean(v) * len(v) / len(peaks):.0%}" for part, v in sorted(parts.items(), key=lambda x: -sum(x[1]))), ""]
     return "\n".join(lines)
 
 
@@ -254,7 +316,8 @@ if __name__ == "__main__":
     for run in sys.argv[1:]:
         rows = score(run)
         if any("ndcg@5" in e for per in rows.values() for e in per):
-            print(f"## {Path(run).name}\n\n{graded_table(rows)}\n\n{breakdown(rows, 'category')}\n\n"
+            print(f"## {Path(run).name}\n\n{graded_table(rows)}\n\n{latency_table(rows)}\n\n{context_table(rows)}\n\n"
+                  f"{breakdown(rows, 'category')}\n\n"
                   f"{breakdown(rows, 'lang')}\n\n{breakdown(rows, 'time')}\n\nMisses:\n{misses(rows)}\n")
             continue
         print(f"## {Path(run).name}\n\n{table(rows)}\n\nMRR (or empty rate for no-answer) by category:\n\n{categories(rows)}\n\nMisses:\n{misses(rows)}\n")

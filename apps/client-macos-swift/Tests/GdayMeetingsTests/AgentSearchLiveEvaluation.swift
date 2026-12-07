@@ -143,13 +143,15 @@ struct AgentSearchLiveEvaluation {
                             name: "Smart search", context: context,
                             instructions: config.instructions ?? SmartSearchTask.instructions,
                             input: SmartSearchTask.input(query: query.query, time: time), limits: limits,
-                            labelsPassages: smart, time: time)
+                            labelsPassages: smart, stagesPassages: smart, time: time)
                         let started = ContinuousClock.now
                         func elapsed() -> Double { Double(started.duration(to: .now) / .milliseconds(1)) / 1000 }
                         let run = await AgentRunner(model: recorder, tools: tools).start(task)
                         var activities: [[String: Any]] = []
                         // Progressive milestones, as the app would show them.
-                        var firstResult: Double?
+                        // The first search with passages; in staged runs results appear only once passages are kept.
+                        var firstSearch: Double?
+                        var firstKept: Double?
                         var firstGlance: Double?
                         var firstAnswerText: Double?
                         for await event in run.events {
@@ -159,8 +161,11 @@ struct AgentSearchLiveEvaluation {
                                     "turn": activity.turn, "call": activity.summary, "result": result.summary,
                                     "count": result.count ?? 0, "error": result.isError, "seconds": elapsed(),
                                 ])
-                                if activity.name == "search", (result.count ?? 0) > 0, firstResult == nil {
-                                    firstResult = elapsed()
+                                if activity.name == "search", (result.count ?? 0) > 0, firstSearch == nil {
+                                    firstSearch = elapsed()
+                                }
+                                if activity.name == "commit", !result.isError, firstKept == nil {
+                                    firstKept = elapsed()
                                 }
                                 if activity.name == "glance", !result.isError, firstGlance == nil {
                                     firstGlance = elapsed()
@@ -198,7 +203,12 @@ struct AgentSearchLiveEvaluation {
                             "toolCounts": outcome.toolCounts, "inputTokens": outcome.usage.inputTokens,
                             "outputTokens": outcome.usage.outputTokens, "cachedTokens": outcome.usage.cachedInputTokens,
                             "seconds": elapsed(), "api": model.api ?? "automatic",
-                            "firstResultSeconds": firstResult ?? NSNull(),
+                            "firstResultSeconds": (task.stagesPassages ? firstKept : firstSearch) ?? NSNull(),
+                            "firstSearchSeconds": firstSearch ?? NSNull(),
+                            "kept": (run.evidence?.commits ?? []).map {
+                                ["label": $0.entry.label, "path": $0.entry.path, "reason": $0.reason]
+                            },
+                            "contexts": outcome.contexts.map(\.foundation),
                             "firstGlanceSeconds": firstGlance ?? NSNull(),
                             "firstAnswerTextSeconds": firstAnswerText ?? NSNull(),
                             "mode": outcome.mode.rawValue, "activities": activities,

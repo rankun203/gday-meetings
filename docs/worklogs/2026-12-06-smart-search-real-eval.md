@@ -1,6 +1,6 @@
 ---
 title: Smart Search evaluation on a real library copy
-date: 2026-12-06
+date: 2026-12-07
 status: complete
 scope: experiment
 ---
@@ -45,6 +45,23 @@ The Smart Search evaluation used 62 invented meetings with findable facts, and s
   - About 1% of runs end with a plain-text answer and no finish.
   - `glance` is almost never called.
 
+**Phase 3: kept-passage tools and the leads line (done).**
+- The Smart Search agent added a `commit` step: passages are kept by label, and those not kept are reduced to their labels a turn later. It also added a per-request context limit, 24 turns and 128 tool calls, and per-turn context accounting.
+- `AgentSearchLiveEvaluation.swift` now runs Smart Search with staged passages, as the app does. Each record holds the kept passages, `contexts` (per-request tokens and bytes by part) and `firstSearchSeconds`. `firstResultSeconds` is now the first successful `commit`, because results show only kept passages.
+- `score.py` prints latency (mean, median and p90), limit endings by limit, request size per turn, and what fills each run's largest request. Older runs get request sizes from their recorded replies.
+- Recreated the clone (no pending transaction), and added 10 private alias queries (`tmp/agent-eval-real/queries-alias.json`), labelled by the same pipeline.
+- Ran v7 and v10 twice each on 105 queries, and once each on the alias queries. Judged the first run of each, and graded 7 newly returned relevant meetings into the labels. Rescored every earlier run against the updated labels; only small coverage cells moved.
+- Recommendation: stay on v7. v10's gains (MRR +0.03, about one more empty no-answer search) are smaller than run-to-run variation, and v10 costs 20% more per query. Keep the commit step: it removed limit endings and raised fully supported points from 62% to 75%. Reported for code owners:
+  - In 27–33 of 105 searches per run, `commit` named passages already reduced to labels. Those searches took 13.9 turns against 5.6. Accepting any passage the run has shown would fix it.
+  - The first result now waits for the first `commit`: a median of 13–15 seconds against 2.4 before. The first search with passages still returns at 2.3–2.6 seconds.
+  - 2 of 420 runs failed because OpenAI flagged the request; different queries each time.
+
+**Phase 3b: after the commit fix (done).**
+- The Smart Search agent made `commit` restore passages already reduced to their labels. The same build kept the first word of excerpts and reserved room for the finish turn.
+- Reran the 10 alias queries with v7 and v10, and v7 on 21 main-set queries (every fifth). No judging.
+- Result: no failed commits in 41 searches, a shorter slow tail to the first kept passage, and fewer turns on alias searches (6.4–7.4 against 8.4–11.0). On the 21 main-set searches, turns didn't change and MRR was 0.92 against 0.87–0.89. v10's alias coverage edge shrank from 13 to 7 points, so the recommendation stays v7.
+- The first subset attempt failed to compile, because the Smart Search agent was mid-edit (`AgentEvidence.remember`). The retry a minute later built and passed.
+
 ## Reasoning
 
 - Graded labels with pooling, because a real library has several partly relevant meetings per search. A single gold meeting would punish reasonable answers.
@@ -53,6 +70,9 @@ The Smart Search evaluation used 62 invented meetings with findable facts, and s
 - The test categories exist only to cover the test set. Nothing about them goes into the app or its instructions.
 - The variants were judged against a repeated baseline, because a single run varies by about 0.07 MRR. A retrieval gain smaller than that doesn't justify trading away no-answer accuracy or faithfulness.
 - The looser answer limit was tested in the prompt only. It didn't improve fact coverage or the latest state, so parametrizing `maxPoints` in `SmartSearchTask` wasn't needed.
+
+- Phase 3 ran each instruction file twice before recommending, because the first pair differed by less than the earlier run-to-run variation. Judging the repeats wasn't worth the budget, because their retrieval scores already settled the question.
+- First result follows what the app shows. With staged passages, that is the first kept passage. The search time is still recorded, so earlier runs stay comparable.
 
 ## Technical debt
 
@@ -86,7 +106,7 @@ Commands and scripts (reviewing):
 | Labelling, 105 queries plus 3 relabels (gpt-6.1-terra) | 3 min 16 s | Ledger |
 | Scorer oracle and synthetic checks | under 1 min each (est.) | — |
 
-### Phase 2: runs and prompt iteration, from 22:25 (in progress)
+### Phase 2: runs and prompt iteration, 22:25 to 02:15 (est. end)
 
 | Run | Duration | Result |
 | --- | --- | --- |
@@ -105,7 +125,40 @@ Commands and scripts (reviewing):
 | Judge, time ablation | about 2 min (est.) | $0.30 |
 | Cleanup: RESULTS.md, worklog | about 15 min (est.) | — |
 
+### Phase 3: kept-passage tools, 2026-12-07 05:45 to 06:50 (about 65 minutes; start est.)
+
+| Phase | Wall clock | Work |
+| --- | --- | --- |
+| Planning | 05:45–05:52 (est.) | Read the new loop, commit tool, runtime results and harness |
+| Coding | 05:52–06:04 (est., interleaved) | Harness staging, kept passages and contexts; alias script; scorer latency and context tables |
+| Reviewing | 06:12–06:42 (interleaved with runs) | Scoring, commit analysis, judging, rescoring |
+| Cleanup | 06:42–06:50 (est.) | RESULTS.md, README, worklog |
+
+| Run | Duration | Result |
+| --- | --- | --- |
+| APFS clone of the library | 36 s | `time` |
+| Alias generation and labelling (gpt-6.1-terra, gpt-6-luna) | about 30 s | Ledger; $0.34 |
+| Waiting for other agents' builds | 05:55–06:04 (about 9 min) | `runs.sh` timestamps |
+| v7, then v10, 105 queries | 471 s, 419 s (06:04–06:19) | `runs.sh` timestamps |
+| Grading meetings the runs returned | under 1 min | Ledger; $0.03 |
+| Judge, v7 and v10 in parallel | about 1 min (06:19:50–06:20:43) | File times; $0.78 |
+| v7 and v10 on the alias queries | 184 s, 86 s (06:19–06:24) | `runs.sh` timestamps |
+| Judge, alias runs | about 30 s each | $0.09 |
+| v7 and v10 repeats, 105 queries | 401 s, 422 s (06:26–06:40) | `runs.sh` timestamps |
+
+### Phase 3b: after the commit fix, 2026-12-07 06:55 to 07:30 (about 20 minutes of work; start est.)
+
+The coordinator paused the first start at 06:57; I stopped it before any results were written. Work resumed at 07:10.
+
+| Run | Duration | Result |
+| --- | --- | --- |
+| Preparation: launcher and comparison script | about 5 min (est.) | — |
+| v7 and v10 on the alias queries | 144 s, 178 s (07:10–07:16) | `runs.sh` timestamps |
+| v7 on 21 queries | 44 s (compile error, no API calls), then 224 s (07:16–07:21) | `runs.sh` timestamps |
+| Scoring, RESULTS.md and worklog | about 10 min (est.) | — |
+
 ## Notes
 
-- Total spend: $8.99 of $10. Test set and labelling $2.24, agent runs $3.82, judging $2.93. In Phase 1: $2.14. Condensing $0.20, topic discovery $0.10, query generation $0.39, pooling $0.04, labelling $1.42.
+- Phase 3 spend: $4.88 of $5. Alias queries, labels and grading $0.37, agent runs $3.64 (Phase 3b $0.27), judging $0.86. The real library's `models/` folder was unchanged after every run.
+- Phase 1 and 2 spend: $8.99 of $10. Test set and labelling $2.24, agent runs $3.82, judging $2.93. In Phase 1: $2.14. Condensing $0.20, topic discovery $0.10, query generation $0.39, pooling $0.04, labelling $1.42.
 - Both the query generator and the judge misread Chinese relative weeks once. One took 上周 as the past seven days; the other took 上周三 as the most recent Wednesday. I fixed both by hand.
