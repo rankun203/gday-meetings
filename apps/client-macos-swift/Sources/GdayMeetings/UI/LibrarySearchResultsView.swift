@@ -60,7 +60,8 @@ struct LibrarySearchResultsView: View {
             } action: {
                 fitsAnswer = $0
             }
-            .onChange(of: session.smart.runID) {
+            // Initial too: a search from another screen creates this view with its run already started.
+            .onChange(of: session.smart.runID, initial: true) {
                 // Each Smart Search opens the answer beside wide results, unless hidden this session.
                 guard isSmart else { return }
                 answerPresented.wrappedValue = fitsAnswer && !SearchProviderSwitch.shared.answerHidden
