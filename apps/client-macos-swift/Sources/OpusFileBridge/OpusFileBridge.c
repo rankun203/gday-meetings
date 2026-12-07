@@ -1,5 +1,6 @@
 #include "OpusFileBridge.h"
 #include <opus/opusfile.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -46,6 +47,8 @@ struct GdayPlaybackRing {
     float *samples;
     _Atomic uint64_t written, consumed, underruns;
     _Atomic uint32_t audible;
+    _Atomic int fade_target;
+    float gain;  // Render thread only, except in reset/create while quiescent.
 };
 GdayPlaybackRing *gday_playback_create(uint32_t tracks, uint32_t capacity) {
     if (!tracks || tracks > 32 || !capacity || capacity > 65536) return NULL;
@@ -56,6 +59,8 @@ GdayPlaybackRing *gday_playback_create(uint32_t tracks, uint32_t capacity) {
     r->tracks = tracks; r->capacity = capacity;
     atomic_init(&r->written, 0); atomic_init(&r->consumed, 0); atomic_init(&r->underruns, 0);
     atomic_init(&r->audible, UINT32_MAX);
+    atomic_init(&r->fade_target, 1);
+    r->gain = 1;
     return r;
 }
 void gday_playback_destroy(GdayPlaybackRing *r) { if (r) { free(r->samples); free(r); } }
@@ -77,8 +82,18 @@ void gday_playback_commit(GdayPlaybackRing *r, uint32_t frames) {
     atomic_fetch_add_explicit(&r->written, frames, memory_order_release);
 }
 void gday_playback_set_audible(GdayPlaybackRing *r, uint32_t mask) { atomic_store_explicit(&r->audible, mask, memory_order_relaxed); }
+void gday_playback_fade(GdayPlaybackRing *r, int audible) {
+    atomic_store_explicit(&r->fade_target, audible ? 1 : 0, memory_order_relaxed);
+}
+void gday_playback_silence(GdayPlaybackRing *r) {
+    atomic_store_explicit(&r->fade_target, 0, memory_order_relaxed);
+    r->gain = 0;
+}
 uint32_t gday_playback_render(GdayPlaybackRing *r, float *left, float *right, uint32_t frames) {
     memset(left, 0, frames * sizeof(float)); memset(right, 0, frames * sizeof(float));
+    int target = atomic_load_explicit(&r->fade_target, memory_order_relaxed);
+    // Fully faded out: hold the cursor so the next fade-in resumes from here.
+    if (!target && r->gain <= 0) return 0;
     uint64_t read = atomic_load_explicit(&r->consumed, memory_order_relaxed);
     uint64_t write = atomic_load_explicit(&r->written, memory_order_acquire);
     uint32_t available = (uint32_t)(write - read);
@@ -94,7 +109,23 @@ uint32_t gday_playback_render(GdayPlaybackRing *r, float *left, float *right, ui
             left[i] += r->samples[base] * gain; right[i] += r->samples[base + 1] * gain;
         }
     }
-    if (count < frames) atomic_fetch_add_explicit(&r->underruns, 1, memory_order_relaxed);
+    // Ramp starts, resumes and pauses so no playback edge begins or ends on
+    // an abrupt non-zero sample.
+    if (!target || r->gain < 1) {
+        const float step = 1.0f / GDAY_PLAYBACK_FADE_FRAMES;
+        for (uint32_t i = 0; i < count; i++) {
+            r->gain = target ? fminf(1, r->gain + step) : fmaxf(0, r->gain - step);
+            left[i] *= r->gain; right[i] *= r->gain;
+            if (!target && r->gain <= 0) {
+                // Silence the mixed remainder and leave it unconsumed.
+                memset(left + i, 0, (count - i) * sizeof(float));
+                memset(right + i, 0, (count - i) * sizeof(float));
+                count = i;
+                break;
+            }
+        }
+    }
+    if (count < frames && (target || r->gain > 0)) atomic_fetch_add_explicit(&r->underruns, 1, memory_order_relaxed);
     atomic_store_explicit(&r->consumed, read + count, memory_order_release);
     return count;
 }
@@ -102,4 +133,5 @@ uint64_t gday_playback_consumed(GdayPlaybackRing *r) { return atomic_load_explic
 uint64_t gday_playback_underruns(GdayPlaybackRing *r) { return atomic_load_explicit(&r->underruns, memory_order_relaxed); }
 void gday_playback_reset(GdayPlaybackRing *r) {
     atomic_store(&r->written, 0); atomic_store(&r->consumed, 0); atomic_store(&r->underruns, 0);
+    gday_playback_silence(r);
 }

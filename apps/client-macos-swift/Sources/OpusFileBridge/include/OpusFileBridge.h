@@ -46,8 +46,17 @@ void gday_playback_write_track(GdayPlaybackRing *ring, uint32_t track, const flo
 void gday_playback_commit(GdayPlaybackRing *ring, uint32_t frames);
 void gday_playback_set_audible(GdayPlaybackRing *ring, uint32_t mask);
 uint32_t gday_playback_render(GdayPlaybackRing *ring, float *left, float *right, uint32_t frames);
+// Output ramps linearly over GDAY_PLAYBACK_FADE_FRAMES toward full level (1) or
+// silence (0). Once faded out, rendering emits silence and stops consuming, so
+// the cursor rests exactly after the last faded frame. A new ring starts at
+// full level. Safe from any thread.
+#define GDAY_PLAYBACK_FADE_FRAMES 960u
+void gday_playback_fade(GdayPlaybackRing *ring, int audible);
+// Jump to silence without a ramp; only while rendering is quiescent.
+void gday_playback_silence(GdayPlaybackRing *ring);
 uint64_t gday_playback_consumed(GdayPlaybackRing *ring);
 uint64_t gday_playback_underruns(GdayPlaybackRing *ring);
-// Reset only while rendering and the producer are quiescent.
+// Reset only while rendering and the producer are quiescent. Also silences the
+// output so the next fade-in starts from zero.
 void gday_playback_reset(GdayPlaybackRing *ring);
 #endif

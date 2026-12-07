@@ -52,6 +52,8 @@ final class StreamingPlayback: @unchecked Sendable {
     private var endFrame: Int64 = 0
     private var revision = UUID()
     private var drainStarted: TimeInterval?
+    /// Invalidates a deferred engine pause when a later command takes over.
+    private var pauseGeneration = 0
     private let silent: Bool
     private let manualRendering: Bool
 
@@ -105,6 +107,8 @@ final class StreamingPlayback: @unchecked Sendable {
             endFrame = totalFrames
             guard totalFrames > 0 else { throw ServiceError("This recording is empty.") }
             let ring = try PlaybackRing(tracks: readers.count)
+            // Nothing renders yet; the first Play fades in from silence.
+            gday_playback_silence(ring.pointer)
             self.ring = ring
             updateMix()
             buffers = try readers.map { _ in
@@ -156,7 +160,7 @@ final class StreamingPlayback: @unchecked Sendable {
             let interrupted = self.playing
             self.requiresReload = true
             self.playing = false
-            self.engine?.pause()
+            self.haltEngine()
             self.timer?.cancel()
             self.timer = nil
             self.publish(
@@ -190,6 +194,7 @@ final class StreamingPlayback: @unchecked Sendable {
             throw ServiceError("The audio range is invalid.")
         }
         playing = false
+        pauseGeneration += 1
         timer?.cancel()
         timer = nil
         // Pause quiesces the consumer before resetting the SPSC ring and keeps
@@ -203,6 +208,7 @@ final class StreamingPlayback: @unchecked Sendable {
         produced = origin
         self.revision = revision
         drainStarted = nil
+        // Also silences the output: the next Play fades in from zero.
         gday_playback_reset(ring.pointer)
         for index in readers.indices {
             guard let reader = readers[index] else { continue }
@@ -229,12 +235,15 @@ final class StreamingPlayback: @unchecked Sendable {
     }
 
     private func playOnQueue(rate: Double) throws {
-        guard !closed, let engine, let pitch else { throw CancellationError() }
+        guard !closed, let engine, let pitch, let ring else { throw CancellationError() }
         guard !requiresReload else {
             throw ServiceError("Audio output changed. Press Play to resume with the current device.")
         }
         pitch.rate = Float(rate)
         try fill()
+        // Resuming during a pause fade continues the ramp from its current level.
+        pauseGeneration += 1
+        gday_playback_fade(ring.pointer, 1)
         if !engine.isRunning { try engine.start() }
         playing = true
         drainStarted = nil
@@ -262,11 +271,42 @@ final class StreamingPlayback: @unchecked Sendable {
         queue.async { [self] in
             guard !closed else { return }
             playing = false
-            engine?.pause()
             timer?.cancel()
             timer = nil
+            guard let ring, let engine, engine.isRunning, !manualRendering else {
+                haltEngine()
+                publish()
+                return
+            }
+            // Fade out instead of cutting the signal mid-waveform. Rendering
+            // stops consuming once silent; the engine pauses after the faded
+            // audio has passed through time-pitch to the output.
+            gday_playback_fade(ring.pointer, 0)
+            pauseGeneration += 1
+            let generation = pauseGeneration
             publish()
+            queue.asyncAfter(deadline: .now() + Self.fadeOutDelay(pitch: pitch)) { [weak self] in
+                guard let self, !self.closed, !self.playing, self.pauseGeneration == generation else { return }
+                self.haltEngine()
+                self.publish()
+            }
         }
+    }
+
+    /// Fade length at the current speed, plus time-pitch latency and an
+    /// allowance for audio time-pitch has already pulled ahead of its output
+    /// (about 75 ms in offline renders) and one output I/O cycle.
+    private static func fadeOutDelay(pitch: AVAudioUnitTimePitch?) -> TimeInterval {
+        let fade = Double(GDAY_PLAYBACK_FADE_FRAMES) / StreamingAudioReader.sampleRate
+        return fade / Double(max(0.25, pitch?.rate ?? 1)) + min(0.2, pitch?.auAudioUnit.latency ?? 0) + 0.12
+    }
+
+    /// Pauses immediately. Time-pitch pulls source audio ahead of its output,
+    /// so clear that unfaded history too; the next Play fades in from silence.
+    private func haltEngine() {
+        engine?.pause()
+        pitch?.auAudioUnit.reset()
+        if let ring { gday_playback_silence(ring.pointer) }
     }
     func setRate(_ rate: Double) { queue.async { [self] in pitch?.rate = Float(rate) } }
     func setMuted(_ muted: Set<Int>) {
@@ -365,7 +405,7 @@ final class StreamingPlayback: @unchecked Sendable {
         let tail = max(0.1, (pitch?.auAudioUnit.latency ?? 0) + (engine?.outputNode.presentationLatency ?? 0))
         if now - (drainStarted ?? now) >= tail {
             playing = false
-            engine?.pause()
+            haltEngine()
             timer?.cancel()
             timer = nil
         }
@@ -380,7 +420,7 @@ final class StreamingPlayback: @unchecked Sendable {
     }
     private func fail(_ message: String) {
         playing = false
-        engine?.pause()
+        haltEngine()
         timer?.cancel()
         timer = nil
         publish(error: message)

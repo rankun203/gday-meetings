@@ -17,8 +17,9 @@ enum StreamingAudioReader {
     }
 }
 
-/// libopusfile owns container indexing, pre-skip, header gain, seek preroll, and
-/// end trimming. Only the requested PCM is decoded; no temporary audio file.
+/// libopusfile owns container indexing, pre-skip, header gain, its minimum seek
+/// pre-roll, and end trimming. Seeking adds pre-roll (see `extraPreroll`). Only
+/// the requested PCM is decoded; no temporary audio file.
 /// https://opus-codec.org/docs/opusfile_api-0.12/group__stream__seeking.html
 final class OpusFileDecoder: StreamingAudioReading {
     private let file: OpaquePointer
@@ -41,12 +42,31 @@ final class OpusFileDecoder: StreamingAudioReading {
     }
     deinit { gday_opus_close(file) }
 
+    /// Decoded and discarded before the target, on top of libopusfile's own
+    /// 80 ms. After a decoder reset, hybrid-mode speech packets can still decode
+    /// to a near-full-scale tonal burst once those 80 ms end; 150 ms of extra
+    /// pre-roll removed every burst in synthetic sweeps, so 200 ms keeps margin.
+    static let extraPreroll: Int64 = 9600
+
     func seek(frame: Int64) throws {
         // op_pcm_seek accepts sample positions, not the one-past-end UI cursor.
         atEnd = frame >= totalFrames
         if atEnd { return }
-        let result = gday_opus_seek(file, max(0, frame))
+        let target = max(0, frame)
+        let start = max(0, target - Self.extraPreroll)
+        let result = gday_opus_seek(file, start)
         guard result == 0 else { throw ServiceError("Cannot seek Opus audio (libopusfile \(result)).") }
+        // Discarding decoded samples keeps the position sample-accurate; seeking
+        // to zero also lets libopusfile apply the stream's pre-skip exactly.
+        var remaining = Int(target - start)
+        while remaining > 0 {
+            let count = interleaved.withUnsafeMutableBufferPointer {
+                gday_opus_read(file, $0.baseAddress, Int32(min(5760, remaining) * channels))
+            }
+            guard count >= 0 else { throw ServiceError("Opus audio is damaged or unreadable (libopusfile \(count)).") }
+            guard count > 0 else { throw ServiceError("Cannot seek Opus audio past its end.") }
+            remaining -= Int(count)
+        }
     }
 
     func read(into buffer: AVAudioPCMBuffer, frames: AVAudioFrameCount) throws {
