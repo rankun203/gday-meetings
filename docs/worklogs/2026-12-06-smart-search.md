@@ -284,6 +284,14 @@ Codex (`tmp/integration-review/codex-r14-followup.md`) found two P2 cases where 
 
 Tests: `anotherQuerysExcerptOfAPassageIsShownAndKept` (the omega excerpt shows in full after the alpha excerpt compacts, and commit restores both) and `aCompleteLineIsKeptOverACappedReadOfIt` (both read orders). Targeted tests: 133 passed; the first run didn't compile because one test still used the old `setVisible` form. Lint is clean. Release build skipped at the coordinator's request; `make install-macos` after the commit runs it. Remaining edge cases are listed under Technical debt.
 
+### Round 16: user reports on the installed build (75cb0bb)
+
+- **No kept passages after 16 turns (A).** The model's context never showed how much it had kept, and the commit description read like a final step. Fixed with context only; the app stays on v7. The budget line now says "Kept N passages so far." in runs that keep passages. The commit description now says that the person sees only kept passages, as results while the model searches, and that passages not kept shrink to their label after the next turn. Test: `theBudgetLineSaysHowManyPassagesAreKept`. The real-library evaluation is not rerun: its spend needs the user's approval.
+- **Show Steps too tall; slow resize with no way to reach the overflow (B, C).** Expanded steps (`SmartSearchExpandedSteps`) now sit in a scroll area of at most 260 pt (shorter for short runs), with rows in a `LazyVStack`. Hide Steps stays at the top and the results stay below. The steps view still shows its folded six rows while running, so no auto-scroll is needed; Show Steps appears only after a run ends.
+- **Renders** (offscreen, synthetic 64-row run, `tmp/smart-search/renders/round16-{before,after}-expanded-{900,640}{,-dark}.png`, ignored). Before: the steps fill the 760-pt view, and the status line, Hide Steps and results are off screen. After: status, Hide Steps, a bounded steps area, the answer summary row (at 640) and the result are all visible, in both appearances.
+- **Resize cost** (debug build, the results view laid out at alternating widths, 20 times): median 48.2 ms, max 50.7 ms before; median 8.1 ms, max 20.0 ms after.
+- **Validation.** Targeted tests: 134 passed. Lint clean. Release build skipped at the coordinator's request (`make install-macos` runs it). Not checked: live scrolling and trackpad behaviour in the scroll area, VoiceOver navigation into it.
+
 ## Reasoning
 
 - **Labels in tool output, with a task-local table.** The model cites what it saw by short label. Validation stays exact (label → meeting) without asking the model to copy long IDs. The tools stay generic: they label only when the run asks, so the registry and its descriptions remain one stable, cacheable prefix.
@@ -504,6 +512,15 @@ All times are local (AWST) on 2026-12-06. Round boundaries and foreground comman
 | Targeted tests with renders, 5 runs (first failed to compile; next three had expectation fixes) | 1 min 47 s, 2 min 21 s, 35 s, 2 min 24 s; final 120 passed |
 | Release build (`make build-macos`) | 6 min 50 s, including waits for other agents' builds; passed, no Swift warnings |
 | Polish (aligned limit fields, "8.2k tokens", shared hover style, lint): targeted tests | 1 min 54 s; 121 passed. `swift-format lint --strict` clean. Release not rerun (view-only changes) |
+
+### Round 16: about 09:00 to 09:32 (Dec 7)
+
+| Phase | Work |
+| --- | --- |
+| Planning | Read the reports; traced the steps header and budget line |
+| Coding | Kept count in the budget line, commit description, bounded lazy steps area, one test |
+| Reviewing | Before and after renders with resize timing (about 1 min each); targeted tests, 1 run, 134 passed |
+| Cleanup | Removed the temporary render test; worklog |
 
 ### Round 15: about 08:03 to 08:15 (Dec 7)
 

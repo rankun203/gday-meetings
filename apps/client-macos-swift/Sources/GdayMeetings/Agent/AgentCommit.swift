@@ -8,7 +8,7 @@ struct AgentCommitTool: AgentTool {
         AgentToolSpec(
             name: "commit",
             description:
-                "Keep passages that help answer, each with what it adds. Passages you don't keep are reduced to their label after this turn; committing a label restores it. Only kept passages appear as results and can be cited. Call it together with your other tools.",
+                "Keep passages that help answer, each with what it adds. The person sees only kept passages, as results while you search, and only kept passages can be cited. Passages you don't keep shrink to their label after the next turn; committing a label restores it. Call it together with your other tools.",
             parameters: AgentSchema.object(
                 [
                     "passages": [

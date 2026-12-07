@@ -455,6 +455,26 @@ struct SmartSearchCommitTests {
         #expect(kept.contains("Omega topic moved to May."))
     }
 
+    @Test func theBudgetLineSaysHowManyPassagesAreKept() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let model = ScriptedAgentModel([
+            ScriptedAgentModel.calls([("search", ["query": "budget"])]),
+            Self.keep([("p1", "Gives the new date")]),
+            ScriptedAgentModel.calls([("search", ["query": "notes"])]),
+            ScriptedAgentModel.calls([("finish", SmartSearchTests.answer(fixture, cite: ["p1"]))]),
+        ])
+        _ = await collectSmartSearch(
+            SmartSearchRuntime.start(
+                query: "budget", people: [], environment: SmartSearchTests.environment(fixture, model: model)))
+        let budget = { (turn: Int) in
+            model.requests[turn].messages.last?.content.components(separatedBy: "[Budget: ").last ?? ""
+        }
+        #expect(budget(0).contains("Kept 0 passages so far."))
+        #expect(budget(1).contains("Kept 0 passages so far."))
+        #expect(budget(2).contains("Kept 1 passage so far."))
+    }
+
     @Test func listOutputIsBoundedInCharactersAndContinues() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }

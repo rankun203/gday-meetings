@@ -406,7 +406,7 @@ Query text and titles truncate to one line in the middle (`truncationMode(.middl
 
 At most six rows are visible. When a seventh arrives, the earliest completed turn folds into one summary row that names what the turn did across its calls, such as "Turn 1 · 3 searches, 42 results", "Turn 2 · read 3 passages · kept 2" or "Turn 3 · exact text, 4 matches". A turn without searches never reads "0 searches". When summaries alone would pass six rows, the earliest ones combine into one, such as "Turns 1–19 · 40 searches, 400 results · kept 9". A wide current turn shows its first calls and then one "+N more" row. **Show Steps** still lists every row. The list never scrolls on its own.
 
-**Show Steps** lists every row: each finished turn row carries that summary and its context size, followed by one row per call (each search query, each read with its meeting and range, each exact-text pattern with its scope, each commit).
+**Show Steps** lists every row: each finished turn row carries that summary and its context size, followed by one row per call (each search query, each read with its meeting and range, each exact-text pattern with its scope, each commit). The rows scroll in an area of at most 260 points, shorter for a short run and laid out lazily, so Hide Steps and the results stay visible and resizing lays out only the visible rows.
 
 ### Status line
 

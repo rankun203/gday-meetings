@@ -53,7 +53,7 @@ struct SmartSearchSteps: View {
             }
             else if !progress.steps.isEmpty {
                 DisclosureGroup(isExpanded: $model.stepsExpanded) {
-                    SmartSearchStepList(steps: progress.expandedSteps).padding(.top, 2)
+                    SmartSearchExpandedSteps(steps: progress.expandedSteps).padding(.top, 2)
                 } label: {
                     Text(model.stepsExpanded ? "Hide Steps" : "Show Steps").foregroundStyle(.secondary)
                 }
@@ -81,6 +81,28 @@ private struct SmartSearchStepList: View {
             }
         }
         .padding(.leading, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Search Steps")
+    }
+}
+
+/// Every step of a finished run, in a scroll area of bounded height so a long run never pushes
+/// the results out of the window. Rows are laid out lazily, so resizing lays out only visible rows.
+private struct SmartSearchExpandedSteps: View {
+    let steps: [SmartSearchStep]
+    static let maxHeight: CGFloat = 260
+    /// A row and its spacing, to fit the area to a short run.
+    static let rowHeight: CGFloat = 23
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(steps) { SmartSearchStepRow(step: $0) }
+            }
+            .padding(.leading, 4)
+            .padding(.trailing, 12)
+        }
+        .frame(height: min(Self.maxHeight, CGFloat(steps.count) * Self.rowHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Search Steps")
     }

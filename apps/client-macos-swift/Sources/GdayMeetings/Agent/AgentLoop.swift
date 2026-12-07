@@ -521,8 +521,13 @@ struct AgentLoop: Sendable {
         let seconds = max(0, Int(ContinuousClock.now.duration(to: deadline) / .seconds(1)))
         let context = estimatedInput(state) + limits.maxOutputTokens
         let calls = max(0, limits.maxToolCalls - state.outcome.toolCalls)
+        // In runs that keep passages, how many are kept so far, so keeping isn't left to the end.
+        var kept = ""
+        if task.stagesPassages, let count = AgentRunContext.evidence?.commits.count {
+            kept = " Kept \(count) \(count == 1 ? "passage" : "passages") so far."
+        }
         state.messages[last].content +=
-            "\n\n[Budget: context \(context) of \(limits.maxTotalTokens) tokens; \(seconds) seconds left. Safety limits: turn \(turn) of \(limits.maxTurns), \(calls) tool calls left.]"
+            "\n\n[Budget: context \(context) of \(limits.maxTotalTokens) tokens; \(seconds) seconds left.\(kept) Safety limits: turn \(turn) of \(limits.maxTurns), \(calls) tool calls left.]"
     }
 
     /// Sends one turn. A provider that rejects tool definitions switches the run to JSON replies once.
