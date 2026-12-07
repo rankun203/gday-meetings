@@ -35,7 +35,7 @@ struct MeetingLanguagePicker: View {
         } label: {
             Image(systemName: "info.circle").frame(width: 28, height: 28).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ActionButtonStyle(cornerRadius: 6))
         .accessibilityLabel("Language Information")
         .help("About transcription language")
         .popover(isPresented: $showInformation) {

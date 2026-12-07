@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
     static func width(hourDigits: Int) -> CGFloat {
         // Reserve two hour digits before recording reaches an hour,
         // so crossing that boundary does not shift the notes or image previews.
-        let button = MarkdownActionButton(
+        let button = HoverActionButton(
             title: String(repeating: "9", count: max(2, hourDigits)) + ":59:59", target: nil, action: nil)
         button.isBordered = false
         button.font = font
@@ -402,7 +402,7 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
             return true
         }
         while gutterButtons.count < labels.count {
-            let button = MarkdownActionButton(title: "", target: self, action: #selector(playGutter(_:)))
+            let button = HoverActionButton(title: "", target: self, action: #selector(playGutter(_:)))
             button.isBordered = false
             button.font = NotesTimestampGutter.font
             button.contentTintColor = .secondaryLabelColor

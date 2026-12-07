@@ -26,7 +26,7 @@ struct ProviderReadinessRow: View {
                         .foregroundStyle(.orange)
                         .frame(width: 28, height: 28).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ActionButtonStyle(cornerRadius: 6))
                 .help("Show provider readiness for \(provider.name)")
                 .accessibilityLabel("Provider readiness for \(provider.name)")
                 .popover(isPresented: $showsIssues) {

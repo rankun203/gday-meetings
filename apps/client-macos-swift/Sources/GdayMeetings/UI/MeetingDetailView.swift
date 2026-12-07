@@ -127,7 +127,7 @@ struct MeetingDetailView: View {
                     } label: {
                         Label("Details", systemImage: hasArchiveIssue ? "exclamationmark.circle" : "info.circle")
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.borderless).modifier(ActionHover(cornerRadius: 6))
                     .help(
                         hasArchiveIssue
                             ? "Archive incomplete. Open meeting details to review."

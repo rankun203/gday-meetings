@@ -102,7 +102,7 @@ struct TranscriptSpeakerPicker: View {
                                     .background(
                                         highlightedID == person.id ? Color.accentColor.opacity(0.15) : .clear,
                                         in: RoundedRectangle(cornerRadius: 5))
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.row(cornerRadius: 5))
                                 .accessibilityAddTraits(highlightedID == person.id ? .isSelected : [])
                                 .id(person.id)
                         }

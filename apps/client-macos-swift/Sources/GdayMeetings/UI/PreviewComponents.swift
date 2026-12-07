@@ -7,6 +7,9 @@ struct PreviewComponents: View {
     @ViewState private var sourceEnabled = true
     @ViewState private var playing = false
     @ViewState private var controlsEnabled = true
+    @ViewState private var showsHover = false
+
+    private static let sampleTagID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
     var body: some View {
         ScrollView {
@@ -15,6 +18,7 @@ struct PreviewComponents: View {
                 Text("Inspect pointer, keyboard, and appearance states using production controls.")
                     .foregroundStyle(.secondary)
                 Toggle("Enable Controls", isOn: $controlsEnabled)
+                Toggle("Show Hover", isOn: $showsHover)
                 VStack(alignment: .leading, spacing: AppTheme.sectionSpacing) {
                     MeetingContentTabs(selection: $selectedTab)
                     HStack(spacing: AppTheme.contentSpacing) {
@@ -30,6 +34,13 @@ struct PreviewComponents: View {
                         Button("Action") {}.buttonStyle(.bordered)
                         Button("Primary Action") {}.buttonStyle(.borderedProminent)
                         Button("Remove", role: .destructive) {}.buttonStyle(.bordered)
+                    }
+                    HStack(spacing: AppTheme.contentSpacing) {
+                        TagAssociationChip(
+                            id: Self.sampleTagID, name: "Sample Tag", removalHelp: "Remove Sample Tag",
+                            open: {}, remove: {})
+                        VoiceSamplePlaybackControl(playing: false, available: true) {}
+                        TranscriptRow(start: 754, seek: {}) { EmptyView() }.fixedSize()
                     }
                     DisclosureGroup("Recording Options", isExpanded: $expanded) {
                         RecordingSourceRow(
@@ -51,6 +62,7 @@ struct PreviewComponents: View {
                     .modifier(AppContentSurface())
                 }
                 .disabled(!controlsEnabled)
+                .environment(\.showsActionHover, showsHover)
             }
             .padding(AppTheme.sectionSpacing)
         }

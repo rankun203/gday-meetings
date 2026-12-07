@@ -117,7 +117,7 @@ struct ContextDetailView: View {
             } label: {
                 Label(personID == nil ? "Tag Actions" : "Person Actions", systemImage: "ellipsis.circle")
             }
-            .menuStyle(.borderlessButton).labelStyle(.iconOnly).fixedSize()
+            .menuStyle(.borderlessButton).labelStyle(.iconOnly).fixedSize().modifier(ActionHover(cornerRadius: 6))
             .popover(isPresented: $editingProfile) { profileEditor }
         }
         .padding(AppTheme.contentInset)

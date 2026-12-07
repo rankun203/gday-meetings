@@ -79,7 +79,7 @@ struct ServiceProvidersView: View {
                     } label: {
                         Image(systemName: "minus")
                     }
-                    .buttonStyle(.borderless).disabled(!canRemove)
+                    .buttonStyle(.borderless).modifier(ActionHover(cornerRadius: 4)).disabled(!canRemove)
                     .accessibilityLabel(selectedConnection == nil ? "Remove Provider" : "Remove Connection")
                     .help(selectedConnection == nil ? "Remove Provider" : "Remove Connection")
                     Spacer()
@@ -182,7 +182,7 @@ struct ServiceProvidersView: View {
         } label: {
             Image(systemName: "plus")
         }
-        .menuStyle(.borderlessButton).fixedSize()
+        .menuStyle(.borderlessButton).fixedSize().modifier(ActionHover(cornerRadius: 4))
         .accessibilityLabel("Add Provider or Connection").help("Add Provider or Connection")
     }
 

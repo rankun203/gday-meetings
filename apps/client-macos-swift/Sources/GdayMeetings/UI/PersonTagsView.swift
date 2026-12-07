@@ -29,7 +29,7 @@ struct PersonTagsView: View {
                         Label("Add Tag", systemImage: "plus").labelStyle(.iconOnly)
                             .frame(minWidth: 28, minHeight: 28)
                     }
-                    .menuStyle(.borderlessButton).fixedSize()
+                    .menuStyle(.borderlessButton).fixedSize().modifier(ActionHover(cornerRadius: 6))
                     .disabled(store.tags.isEmpty)
                     .help("Add tags to this person")
                 }

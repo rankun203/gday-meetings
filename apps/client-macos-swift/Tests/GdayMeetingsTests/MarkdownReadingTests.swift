@@ -76,7 +76,7 @@ import Testing
         text.textLayoutManager?.ensureLayout(for: text.textLayoutManager!.documentRange)
         let image = try #require(text.bitmapImageRepForCachingDisplay(in: text.bounds))
         text.cacheDisplay(in: text.bounds, to: image)
-        let button = try #require(text.subviews.compactMap { $0 as? MarkdownActionButton }.first)
+        let button = try #require(text.subviews.compactMap { $0 as? HoverActionButton }.first)
         func event(at point: NSPoint) throws -> NSEvent {
             try #require(
                 NSEvent.mouseEvent(

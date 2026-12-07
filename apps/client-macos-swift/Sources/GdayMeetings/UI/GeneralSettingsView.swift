@@ -354,6 +354,6 @@ private struct GeneralProviderPicker: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
             }.padding(5).contentShape(Rectangle())
-        }.buttonStyle(.plain).disabled(!state.isReady)
+        }.buttonStyle(.row(cornerRadius: 5)).disabled(!state.isReady)
     }
 }

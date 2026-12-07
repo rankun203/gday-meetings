@@ -210,7 +210,7 @@ struct LiveTranscriptHeader: View {
                         .foregroundStyle(.orange)
                         .frame(width: 28, height: 28).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ActionButtonStyle(cornerRadius: 6))
                 .help("Show transcript issues")
                 .accessibilityLabel("Transcript issues")
                 .popover(isPresented: $showsIssues) {

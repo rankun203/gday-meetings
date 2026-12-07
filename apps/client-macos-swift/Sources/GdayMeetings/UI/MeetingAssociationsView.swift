@@ -36,7 +36,7 @@ struct MeetingTagsView: View {
                         Label("Add Tag", systemImage: "plus").labelStyle(.iconOnly)
                             .frame(minWidth: 28, minHeight: 28)
                     }
-                    .menuStyle(.borderlessButton).fixedSize()
+                    .menuStyle(.borderlessButton).fixedSize().modifier(ActionHover(cornerRadius: 6))
                     .help("Add tags to this meeting")
                 }
             }.scrollIndicators(.hidden).frame(height: 32)
@@ -257,7 +257,9 @@ private struct SpeakerAssignmentMenuStyle: ViewModifier {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
-                    Color(nsColor: TranscriptSpeakerPalette.fill(for: tint)), in: RoundedRectangle(cornerRadius: 9))
+                    Color(nsColor: TranscriptSpeakerPalette.fill(for: tint)), in: RoundedRectangle(cornerRadius: 9)
+                )
+                .modifier(ActionHover(cornerRadius: 9, overContent: true))
         }
         else {
             content
@@ -464,7 +466,7 @@ private struct SpeakerReferenceStatus: View {
                 .accessibilityLabel("Checking voice sample")
             }
             else if waiting {
-                Button("Waiting…") { showingDetails = true }.buttonStyle(.plain)
+                Button("Waiting…") { showingDetails = true }.buttonStyle(ActionButtonStyle(cornerRadius: 4))
                     .font(.caption).foregroundStyle(.secondary)
                     .help(
                         "Voice-sample preparation is waiting. It resumes when the recording and voice library are available."
@@ -479,7 +481,7 @@ private struct SpeakerReferenceStatus: View {
                 } label: {
                     Image(systemName: value.symbol).foregroundStyle(value.tint)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ActionButtonStyle(cornerRadius: 4))
                 .help(value.meaning)
                 .accessibilityLabel(value.meaning)
                 .contextMenu { retryButton }

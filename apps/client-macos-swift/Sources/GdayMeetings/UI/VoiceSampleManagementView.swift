@@ -262,7 +262,7 @@ struct VoiceSampleManagementView: View {
                         )
                         .font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.row())
             }.frame(height: 250)
                 .overlay {
                     if groups.isEmpty { Text("No other samples are available.").foregroundStyle(.secondary) }

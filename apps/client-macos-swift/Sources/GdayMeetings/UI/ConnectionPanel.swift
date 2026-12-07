@@ -161,9 +161,9 @@ struct ConnectionPanel: View {
             Button {
                 showsConnectionInfo.toggle()
             } label: {
-                Image(systemName: "info.circle")
+                Image(systemName: "info.circle").frame(width: 28, height: 28)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ActionButtonStyle(cornerRadius: 6))
             .accessibilityLabel("About Connection Checks")
             .help("About connection checks")
             .popover(isPresented: $showsConnectionInfo) {

@@ -299,7 +299,7 @@ struct TaskQueueView: View {
                     Label(filterTitle, systemImage: "line.3.horizontal.decrease")
                         .lineLimit(1)
                 }
-                .menuStyle(.borderlessButton).help(filterTitle)
+                .menuStyle(.borderlessButton).modifier(ActionHover(cornerRadius: 6)).help(filterTitle)
                 Spacer()
                 if scope == .attention && session.totalCount > 0 {
                     Button("Dismiss Alerts") {
@@ -948,7 +948,7 @@ struct TaskQueueStatusButton: View {
             .padding(.horizontal, 16).padding(.vertical, 8)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain).background(.bar)
+        .buttonStyle(ActionButtonStyle(cornerRadius: 0)).background(.bar)
         .help(attention > 0 ? "\(attentionTitle). \(reviewTitle)." : "Show tasks: \(summary)")
         .accessibilityLabel(attention > 0 ? "\(reviewTitle): \(attentionTitle)" : "Show Tasks: \(summary)")
     }

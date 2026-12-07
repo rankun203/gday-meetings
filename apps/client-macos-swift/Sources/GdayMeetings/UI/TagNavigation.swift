@@ -26,6 +26,7 @@ struct TagAssociationChip: View {
                     .frame(minWidth: 28, minHeight: 28)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(ActionButtonStyle(cornerRadius: 14, overContent: true))
             .help(removalHelp)
             .accessibilityLabel("Remove tag \(name)")
             Button(action: open) {
@@ -34,11 +35,11 @@ struct TagAssociationChip: View {
                     .frame(minHeight: 28)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(ActionButtonStyle(cornerRadius: 14, overContent: true))
             .help("Show meetings tagged \(name)")
             .accessibilityLabel("Open tag \(name)")
         }
         .font(.callout)
-        .buttonStyle(.plain)
         .foregroundStyle(Color(nsColor: TranscriptSpeakerPalette.foreground(for: tint, role: .tag)))
         .background(Color(nsColor: TranscriptSpeakerPalette.fill(for: tint, role: .tag)), in: Capsule())
     }

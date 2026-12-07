@@ -90,7 +90,7 @@ private struct PeopleMatchReviewLauncherContent: View {
                                 target = ReviewTarget(id: row.id, personID: row.id)
                             } label: {
                                 VoiceReviewLauncherRow(row: row, unnamed: false, height: rowHeight).equatable()
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.row())
                         }
                     }
                 }
@@ -102,7 +102,7 @@ private struct PeopleMatchReviewLauncherContent: View {
                                 target = ReviewTarget(id: row.id, personID: nil, group: row.group)
                             } label: {
                                 VoiceReviewLauncherRow(row: row, unnamed: true, height: rowHeight).equatable()
-                            }.buttonStyle(.plain)
+                            }.buttonStyle(.row())
                         }
                     }
                 }

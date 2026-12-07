@@ -19,6 +19,7 @@ Liquid Glass is the design standard for all future UI work in the Swift macOS cl
 - Keep labels direct and concise: “Play,” “Recording transcript,” and meaningful source names. Avoid decorative explanatory text that repeats what the controls already communicate.
 - Make recording actions easy to find and distinguish recording, saving, playing, and paused states through symbols and accessible labels as well as color.
 - Give icon buttons a full-area hit shape, visible hover/pressed feedback, and a tooltip. Use at least 44×44 pt for player controls (including menu triggers and track mute buttons); keep symbols smaller inside the target. Apple's macOS accessibility table lists 28×28 pt default and 20×20 pt minimum, while general Buttons guidance recommends 44×44 pt hit regions. The minimum is not our target for frequently used controls. Hover feedback must not resize or move controls.
+- Give every clickable control hover feedback. Bordered, toolbar, menu-item, and link controls keep their native feedback. Plain, icon, and chip buttons use `ActionButtonStyle`, and list rows use `.row()` so feedback spans the row; borderless buttons and menus add `ActionHover`; chips that draw their own fill pass `overContent: true`. Borderless AppKit buttons use `HoverActionButton`. Disabled labels stay dimmed.
 
 ## Interaction and stable layout
 

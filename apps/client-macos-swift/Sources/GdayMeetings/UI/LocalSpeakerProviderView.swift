@@ -119,7 +119,8 @@ struct LocalModelDownloadView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                     }
-                    .buttonStyle(.borderless).accessibilityLabel("Cancel Download")
+                    .buttonStyle(.borderless).modifier(ActionHover(cornerRadius: 4))
+                    .accessibilityLabel("Cancel Download")
                     .help("Cancel Download")
                 case .ready:
                     Button("Remove Download", role: .destructive) {

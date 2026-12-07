@@ -573,7 +573,7 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
                 button = existing
             }
             else {
-                button = MarkdownActionButton(title: "Copy Code", target: self, action: #selector(copyCode(_:)))
+                button = HoverActionButton(title: "Copy Code", target: self, action: #selector(copyCode(_:)))
                 button.bezelStyle = .rounded
                 button.controlSize = .small
                 button.font = .systemFont(ofSize: 11)
