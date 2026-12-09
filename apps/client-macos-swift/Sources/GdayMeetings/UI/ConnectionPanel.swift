@@ -46,8 +46,21 @@ struct ConnectionPanel: View {
                         .help("Create an API key in the service’s account settings.")
                     if draft.kind == .openAICompatible {
                         LabeledContent("Model") { ModelComboBox(text: $draft.model, models: models) }
+                        if let modelPrice { ModelPriceText(price: modelPrice) }
                         modelStatus
-                        Text("Features that use this connection use this model unless they choose their own.")
+                        Picker("Reasoning Effort", selection: $draft.reasoningEffort) {
+                            Text("Automatic").tag(nil as ReasoningEffort?)
+                            Divider()
+                            ForEach(ReasoningEffort.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+                        }
+                        // Only OpenAI receives `store`; other hosts reject it or keep logs by account setting.
+                        if ProviderEndpoint.isOpenAI(draft.endpoint) {
+                            Toggle(isOn: $draft.storesRequests) {
+                                Text("Store Requests")
+                                Text(StoreRequestsText.description)
+                            }
+                        }
+                        Text("Features that use this connection use these settings unless they choose their own.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -188,6 +201,14 @@ struct ConnectionPanel: View {
             ? [draft.endpoint, draft.apiKey, String(draft.isEnabled)].joined(separator: "\n") : nil
     }
 
+    /// The chosen model's price: from the list retrieved this session, else the stored one.
+    private var modelPrice: ModelPrice? {
+        let model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !model.isEmpty else { return nil }
+        if let listed = models.first(where: { $0.id == model }) { return listed.price }
+        return saved?.price(endpoint: draft.endpoint.trimmingCharacters(in: .whitespacesAndNewlines), model: model)
+    }
+
     @ViewBuilder private var modelStatus: some View {
         let model = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
         switch modelListState {
@@ -240,12 +261,12 @@ struct ConnectionPanel: View {
         }
         modelListState = .loading
         do {
-            let fetched = try await ProviderModelList.fetch(
-                targetID: target.id, name: target.name, endpoint: target.endpoint, apiKey: target.apiKey)
+            let fetched = try await store.retrieveModelList(
+                targetID: target.id, name: target.name, endpoint: target.endpoint, apiKey: target.apiKey,
+                listID: target.id)
             guard !Task.isCancelled else { return }
-            models = fetched.value
+            models = fetched
             modelListState = .loaded
-            store.storeModelList(fetched.value, id: target.id, fingerprint: fingerprint)
         }
         catch {
             guard !Task.isCancelled else { return }

@@ -45,7 +45,8 @@ struct MeetingNotesEditor: View {
                     playback.play(
                         meeting: meeting, files: store.audioURLs(for: meeting), at: NotesDocument.playbackStart(time))
                 },
-                changed: { store.editNotes(id: meetingID, text: $0) }, flush: { Task { await store.flushNotes() } },
+                changed: { store.editNotes(id: meetingID, text: $0) },
+                edited: { store.notesEdited(id: meetingID) }, flush: { Task { await store.flushNotes() } },
                 directory: store.directory(for: meetingID), imageError: { store.errorMessage = $0 },
                 audioDrop: { urls in
                     Task {
@@ -72,6 +73,7 @@ private struct NotesDraftEditor: View {
         var value = editor
         value.markdown = draft.text
         value.registerPreparation = { draft.prepareForSave = $0 }
+        value.registerCommit = { draft.commitEdits = $0 }
         return value
     }
 }
@@ -85,11 +87,14 @@ struct MarkdownNotesEditor: NSViewRepresentable {
     var canPlay: () -> Bool
     var play: (TimeInterval) -> Void
     var changed: (String) -> Void
+    /// Typing reports only that the document changed; `changed` follows when the save commits it.
+    var edited: (() -> Void)? = nil
     var flush: () -> Void
     var directory: URL? = nil
     var imageError: (String) -> Void = { _ in }
     var audioDrop: ([URL]) -> Void = { _ in }
     var registerPreparation: (@escaping @MainActor () async -> Void) -> Void = { _ in }
+    var registerCommit: (@escaping @MainActor () -> Void) -> Void = { _ in }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
@@ -111,6 +116,7 @@ struct MarkdownNotesEditor: NSViewRepresentable {
         text.setAccessibilityLabel("Meeting Notes")
         text.editor = self
         registerPreparation { [weak text] in await text?.prepareImagesForSave() }
+        registerCommit { [weak text] in text?.publishIfEdited() }
         text.registerForDraggedTypes(Array(Set(text.registeredDraggedTypes + [.fileURL, .png, .tiff])))
         text.load(markdown)
         text.delegate = text
@@ -198,6 +204,7 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
         imagePreparationRevision = UUID()
         document = NotesDocument(markdown)
         publishedMarkdown = markdown
+        hasUnpublishedEdits = false
         imageAssetsNeedRefresh = true
         images.invalidate()
         textStorage?.delegate = self
@@ -240,16 +247,30 @@ final class NotesTextView: NSTextView, NSTextViewDelegate, NSTextStorageDelegate
             target.needsLayout = true
         }
     }
+    /// Keystrokes the draft has not seen yet. The draft keeps `publishedMarkdown` until then,
+    /// so SwiftUI updates do not reload the editor over them.
+    private(set) var hasUnpublishedEdits = false
     private func publishDocument() {
+        hasUnpublishedEdits = false
         let markdown = document.markdown
         publishedMarkdown = markdown
         editor?.changed(markdown)
+    }
+    func publishIfEdited() {
+        if hasUnpublishedEdits { publishDocument() }
+    }
+    /// Serializing the whole document costs O(document) per keystroke, so typing defers it to the
+    /// save, which commits it through `publishIfEdited`. Editors without a deferred owner publish now.
+    private func documentEdited() {
+        guard let edited = editor?.edited else { return publishDocument() }
+        hasUnpublishedEdits = true
+        edited()
     }
     func textDidChange(_ notification: Notification) {
         // Native undo owns text mutations. The companion undo action restores
         // timeline metadata in the same undo group and publishes the result.
         images.didChangeText()
-        if !isUndoingOrRedoing { publishDocument() }
+        if !isUndoingOrRedoing { documentEdited() }
         needsLayout = true
         imageSaveTask?.cancel()
         if !normalizingImages, undoManager?.isUndoing != true, undoManager?.isRedoing != true {

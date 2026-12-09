@@ -245,6 +245,60 @@ struct SmartSearchCommitTests {
         #expect(SmartSearchStep.contextText(42_600) == "43k tokens")
     }
 
+    @Test func runDetailsNameTheModelTokensAndKnownCost() {
+        let english = Locale(identifier: "en_US")
+        let usage = AgentUsage(
+            inputTokens: 33_100, outputTokens: 842, cachedInputTokens: 17_500, model: "openai/gpt-6-luna", cost: 0.0041)
+        #expect(usage.summaryText(locale: english) == "openai/gpt-6-luna · 33k in (18k cached) · 842 out · $0.0041")
+        // Without cost, cache or model, those parts are left out rather than shown as zero.
+        #expect(AgentUsage(inputTokens: 640, outputTokens: 12).summaryText(locale: english) == "640 in · 12 out")
+        #expect(AgentUsage(cost: 2.5).costText(locale: english) == "$2.50")
+        #expect(
+            usage.accessibilityText(locale: english)
+                == "Model openai/gpt-6-luna, 33,100 input tokens, 17,500 cached, 842 output tokens, cost $0.0041")
+        var turn = SmartSearchStep(id: "turn.2", turn: 2, kind: .turn, title: "Turn 2", detail: "33k tokens")
+        // A tooltip only adds what the row doesn't show: no usage, no tooltip.
+        #expect(turn.help(locale: english) == nil)
+        turn.usage = usage
+        #expect(turn.help(locale: english) == "33k in (18k cached) · 842 out · $0.0041")
+        // A query row may be cut off, so its tooltip holds the full text; a writing row says it all.
+        let search = SmartSearchStep(
+            id: "s1", turn: 1, kind: .search, title: "“synthetic long query”", detail: "in Synthetic Meeting")
+        #expect(search.help(locale: english) == "“synthetic long query” · in Synthetic Meeting")
+        let write = SmartSearchStep(id: "w", turn: 3, kind: .write, title: "Writing answer from 4 passages")
+        #expect(write.help(locale: english) == nil)
+    }
+
+    @Test func reducerKeepsEachTurnsUsageAndTheRunTotal() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let (_, continuation) = AsyncStream.makeStream(of: SmartSearchProgress.self)
+        let reducer = SmartSearchReducer(
+            library: fixture.library, people: [], needsQuickSearchModel: false, excludedTags: [], emit: continuation)
+        let turnUsage = AgentUsage(inputTokens: 1200, outputTokens: 30, model: "synthetic-model", cost: 0.0002)
+        await reducer.receive(.turnStarted(turn: 1), evidence: nil)
+        await reducer.receive(.modelReplied(turn: 1, toolCalls: 0, usage: turnUsage), evidence: nil)
+        var outcome = AgentOutcome(ending: .finished, turns: 1)
+        outcome.usage = .zero + turnUsage
+        outcome.contexts = [AgentContextProfile(turn: 1, inputTokens: 1200, estimatedTokens: 1000, bytes: [:])]
+        let result = await reducer.finish(outcome, evidence: nil)
+        continuation.finish()
+        #expect(result.progress.steps.first?.usage == turnUsage)
+        #expect(result.progress.usage == outcome.usage)
+
+        // A run whose provider reported no usage shows no run details.
+        let (_, other) = AsyncStream.makeStream(of: SmartSearchProgress.self)
+        let silent = SmartSearchReducer(
+            library: fixture.library, people: [], needsQuickSearchModel: false, excludedTags: [], emit: other)
+        await silent.receive(.turnStarted(turn: 1), evidence: nil)
+        let none = await silent.finish(
+            AgentOutcome(
+                ending: .finished, turns: 1,
+                contexts: [AgentContextProfile(turn: 1, estimatedTokens: 1000, bytes: [:])]), evidence: nil)
+        other.finish()
+        #expect(none.progress.usage == nil)
+    }
+
     @Test func excerptsStartAndEndAtWords() {
         let text =
             "ency [90:44][90:57]. Flight tracking moved to the shared board. "

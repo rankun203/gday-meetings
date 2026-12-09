@@ -281,11 +281,21 @@ final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
     let base: any AgentModelClient
     private let lock = NSLock()
     private var lastMessages: [AgentMessage] = []
+    /// Every distinct text shown under each label across all requests: a label can carry
+    /// successive portions of one section, and later requests compact passages that weren't
+    /// kept or refer back to text shown before, so the last request alone can lose evidence.
+    private var shownPassages: [String: [String]] = [:]
     private var replies: [[String: Any]] = []
     init(base: any AgentModelClient) { self.base = base }
 
     func respond(_ request: AgentModelRequest) async throws -> AgentModelReply {
-        lock.withLock { lastMessages = request.messages }
+        let shown = Self.labelledPassages(in: request.messages)
+        lock.withLock {
+            lastMessages = request.messages
+            for (label, text) in shown where !(shownPassages[label] ?? []).contains(text) {
+                shownPassages[label, default: []].append(text)
+            }
+        }
         let reply = try await base.respond(request)
         lock.withLock {
             replies.append([
@@ -297,9 +307,14 @@ final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
         return reply
     }
 
-    /// Text under each passage label in the last request's tool results, up to the next label.
+    /// Text under each passage label, as first shown in any request's tool results.
     func labelledPassages() -> [String: String] {
-        let messages = lock.withLock { lastMessages }
+        lock.withLock { shownPassages.mapValues { $0.joined(separator: "\n…\n") } }
+    }
+
+    /// Text under each passage label in these tool results, up to the next label. Placeholders
+    /// for compacted or repeated passages carry no text, so they don't count.
+    static func labelledPassages(in messages: [AgentMessage]) -> [String: String] {
         // `[p4] ## Heading`, `p2. path …` or `p7 [00:30-01:05] Name: text`.
         func marker(_ line: Substring) -> String? {
             var rest = line
@@ -319,7 +334,11 @@ final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
                 if let label, found[label] == nil { found[label] = String(text.prefix(1500)) }
             }
             for line in message.content.split(separator: "\n", omittingEmptySubsequences: false) {
-                if let found = marker(line) {
+                if line.contains(" not kept; commit or read") || line.hasSuffix("(text shown before)") {
+                    close()
+                    label = nil
+                }
+                else if let found = marker(line) {
                     close()
                     label = found
                     text = String(line)

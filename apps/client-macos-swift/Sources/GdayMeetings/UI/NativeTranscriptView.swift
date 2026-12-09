@@ -191,7 +191,15 @@ struct NativeTranscriptView: NSViewRepresentable {
         scroll.documentView = table
         return scroll
     }
-    func updateNSView(_ scroll: NSScrollView, context: Context) { context.coordinator.update(self) }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        // Hiding commits an open edit and closes the speaker picker, as removal did.
+        let hidden = context.environment.meetingContentHidden
+        if scroll.isHidden != hidden {
+            if hidden { context.coordinator.conceal() }
+            scroll.isHidden = hidden
+        }
+        context.coordinator.update(self)
+    }
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
         coordinator.tearDown()
     }
@@ -544,6 +552,10 @@ struct NativeTranscriptView: NSViewRepresentable {
                     nextRows.contains(row)
             }
             if follows { followActiveRow(force: false) }
+        }
+        func conceal() {
+            finishEdit()
+            popover?.close()
         }
         func tearDown() {
             pointerClickTarget = nil

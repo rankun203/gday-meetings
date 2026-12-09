@@ -450,6 +450,37 @@ struct AgentLibraryToolTests {
         }
     }
 
+    /// Search passages hold rendered notes text; a read from one starts at its source line even
+    /// when Markdown syntax, timing comments or a line break separate the quoted words.
+    @Test func passageQuotesResolveToTheirSourceLine() async throws {
+        let filler = (1...200).map { "- Filler item \($0) <!-- gday:t=0:\(String(format: "%02d", $0 % 60)) -->" }
+        let markdown =
+            filler.joined(separator: "\n")
+            + "\n<!-- gday:t=4:00 -->\n## The **launch** plan\n- [ ] Ask [the vendor](https://example.com) for\n  a revised quote\n"
+        let headingLine = filler.count + 2
+        #expect(NotesReadingDocument.sourceLine(ofSearchableQuote: "the launch plan", in: markdown) == headingLine)
+        #expect(
+            NotesReadingDocument.sourceLine(ofSearchableQuote: "Ask the vendor for a revised", in: markdown)
+                == headingLine + 1)
+        #expect(NotesReadingDocument.sourceLine(ofSearchableQuote: "Filler item 7 ", in: markdown) == 7)
+        #expect(NotesReadingDocument.sourceLine(ofSearchableQuote: "not in these notes", in: markdown) == nil)
+
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let path = fixture.meeting + "/notes.md"
+        try fixture.write(path, markdown)
+        let evidence = AgentEvidence()
+        try await AgentRunContext.$evidence.withValue(evidence) {
+            let label = evidence.label(key: "synthetic") {
+                AgentEvidenceEntry(
+                    label: $0, meetingID: nil, path: path, kind: .notes, excerpt: "Ask the vendor for a revised")
+            }
+            let around = try await fixture.run("read", ["selector": ["around": ["label": .string(label)]]])
+            #expect(around.text.contains("revised quote"))
+            #expect(!around.text.contains("Filler item 1 "))
+        }
+    }
+
     @Test func markdownPiecesEndAtParagraphsAndSeekByLine() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
@@ -561,9 +592,11 @@ struct AgentLibraryToolTests {
         #expect(result.text.contains("2: [00:30] Speaker 2: The budget review moves to Friday."))
         #expect(result.text.contains(fixture.other + "/notes.md"))
         #expect(result.counts["files"] == 3)
-        let limited = try await fixture.run("grep", ["pattern": "budget", "limit": 1])
-        #expect(limited.count == 1)
-        #expect(limited.text.contains("Limit reached"))
+        // Paging covers the matches after a cursor; the overview leads only the first page.
+        let paged = try await fixture.run("grep", ["pattern": "budget", "cursor": "2"])
+        #expect(paged.count == 3)
+        #expect(paged.counts["shown"] == 1)
+        #expect(paged.text.contains("lines 3-3 shown"))
         let scoped = try await fixture.run("grep", ["pattern": "budget", "path": "meetings", "name": "*.md"])
         #expect(scoped.counts["files"] == 2)
         let regex = try await fixture.run("grep", ["pattern": "Fri(day)?\\.", "regex": true, "caseSensitive": true])

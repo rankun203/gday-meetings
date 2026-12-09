@@ -101,16 +101,16 @@ extension ServiceHTTP {
 
 extension LLMService {
     static func stream(
-        baseURL: String, apiKey: String, model: String, messages: [LLMMessage], provider: String,
-        onPartial: @MainActor (String) -> Void
+        baseURL: String, apiKey: String, model: String, reasoningEffort: ReasoningEffort? = nil,
+        storesRequests: Bool = false, messages: [LLMMessage], provider: String, onPartial: @MainActor (String) -> Void
     ) async throws -> String {
         let base = try ProviderEndpoint.base(baseURL)
         let endpoint = base.path.hasSuffix("/chat/completions") ? base : base.appendingPathComponent("chat/completions")
         var request = try ServiceHTTP.request(
             endpoint,
-            json: [
-                "model": model, "messages": messages.map(\.requestValue), "stream": true,
-            ])
+            json: body(
+                endpoint: endpoint, model: model, reasoningEffort: reasoningEffort, storesRequests: storesRequests,
+                messages: messages, stream: true))
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         if !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         return try await ServiceHTTP.consumeStream(

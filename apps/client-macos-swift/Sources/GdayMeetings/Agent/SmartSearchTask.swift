@@ -5,23 +5,25 @@ import Foundation
 enum SmartSearchTask {
     static let name = "Smart Search"
 
-    /// Fixed answer limits from the design: brief output keeps the finish turn short.
-    static let maxPoints = 5
+    /// Citations per point: enough to support one finding. The number of points is left to the
+    /// model, so an answer can cover every finding the search asks for.
     static let maxCitations = 3
 
-    /// `experiments/agent-search/instructions/v7.md`. Kept short on purpose: the model is
-    /// capable, and every added rule narrows its behavior. Tool descriptions carry the rest.
+    /// `experiments/agent-search/instructions/v15.md`. General rules only: the model is capable,
+    /// and a case-specific rule narrows its behavior. Tool descriptions carry the rest.
     static let instructions = """
-        Find the meetings that answer the person's search.
+        Find the meetings that answer the person's search, and give an overview that answers it.
 
         - In your first turn, call search with 2-4 phrasings in queries (vary the wording; include both languages when the search mixes Chinese and English). Add grep for exact names, codes, numbers, or quoted phrases. Call independent tools together in one turn.
         - Mind the current time when the search mentions dates.
         - For dates, tags, or people, list meetings: each folder shows title, date, tags, and people.
-        - Read a transcript time range or summary only when a passage doesn't settle relevance.
+        - Read summaries and transcript ranges whenever the answer needs more than the passages show.
+        - When a topic spans meetings, cover it across time; later decisions supersede earlier ones.
         - Finish with the relevant meetings, best first. Each reason is at most 8 words. Return an empty list when nothing matches; don't return loosely related meetings.
-        - When items are found, add an answer: one lead sentence, then one point per meeting, best first, at most 5 points.
-        - Each point is one or two sentences under 30 words and cites 1-3 passage labels that support it. Cite only passages you read.
-        - State only what the cited passages say. Omit answer when no passage answers the search.
+        - When items are found, add an answer the person can take in at a glance and act on: a lead sentence that answers directly and makes its scope clear, then the points.
+        - Make the points complete: combine what all the meetings say, merge duplicates, include what follows from the discussion, and say who and when where the meetings show it. Order them by importance and urgency.
+        - Keep each point to a few words; its citations carry the detail. When the points can't hold everything, say what's left and where to find it.
+        - Each point cites 1-3 kept passages that show its basis, including for anything inferred. Keep every passage the answer needs. Write about what the meetings say, not about your search. Omit answer when no passage answers the search.
         """
 
     static func input(query: String, time: AgentTimeContext, people: [PeopleNameRecord] = []) -> String {
@@ -50,15 +52,14 @@ enum SmartSearchTask {
 
     static let pointSchema = AgentSchema.object(
         [
-            "meeting": AgentSchema.string("Meeting folder of this point."),
-            "text": AgentSchema.string("One or two sentences."),
+            "text": AgentSchema.string("A few words."),
             "cite": AgentSchema.strings("Labels of kept passages that support the point, such as p3."),
-        ], required: ["meeting", "text", "cite"])
+        ], required: ["text", "cite"])
 
     static let answerSchema = AgentSchema.object(
         [
             "lead": AgentSchema.string("One sentence."),
-            "points": ["type": "array", "items": pointSchema, "description": "One per meeting, best first."],
+            "points": ["type": "array", "items": pointSchema, "description": "Best first."],
         ], required: ["lead", "points"])
 
     static func finish(library: AgentLibrary) -> AgentFinishTool {
@@ -83,8 +84,9 @@ enum SmartSearchTask {
     /// their identity from the streamed draft to the checked answer. Never part of the schema.
     static let positionKey = "position"
 
-    /// Checks meeting folders and citations. Problems go back to the model while turns remain;
-    /// the repaired arguments drop what failed, so a last-turn answer keeps what is supported.
+    /// Checks meeting folders and citations. A point's meetings are those of its citations.
+    /// Problems go back to the model while turns remain; the repaired arguments drop what
+    /// failed, so a last-turn answer keeps what is supported.
     static func check(_ arguments: AgentJSON, library: AgentLibrary, evidence: AgentEvidence?) throws -> AgentJSON {
         var problems: [String] = []
         var unknownFolders: [String] = []
@@ -114,19 +116,12 @@ enum SmartSearchTask {
         var answer: AgentJSON? = nil
         if let given = arguments["answer"], given != .null {
             let lead = given["lead"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            var points = given["points"]?.arrayValue ?? []
+            let points = given["points"]?.arrayValue ?? []
             if lead.isEmpty { problems.append("Add a lead sentence to the answer.") }
-            if points.count > maxPoints {
-                problems.append("Use at most \(maxPoints) points.")
-                points = Array(points.prefix(maxPoints))
-            }
             var kept: [AgentJSON] = []
             for (position, point) in points.enumerated() {
-                guard let folder = point["meeting"]?.stringValue.map(normalizedFolder),
-                    (try? library.entry(folder))?.isDirectory == true,
-                    let text = point["text"]?.stringValue, !text.isEmpty
-                else {
-                    problems.append("Each point needs a meeting folder and text.")
+                guard let text = point["text"]?.stringValue, !text.isEmpty else {
+                    problems.append("Each point needs text.")
                     continue
                 }
                 var labels = (point["cite"]?.arrayValue ?? []).compactMap(\.stringValue)
@@ -137,6 +132,7 @@ enum SmartSearchTask {
                 }
                 if labels.isEmpty { problems.append("Each point cites at least one passage label.") }
                 var valid: [String] = []
+                var pointFolders: [String] = []
                 for label in labels where !valid.contains(label) {
                     guard let evidence else {
                         valid.append(label)
@@ -147,8 +143,8 @@ enum SmartSearchTask {
                         dropped += 1
                         continue
                     }
-                    guard entry.meetingFolder == folder else {
-                        problems.append("Passage \(label) is from another meeting than \(folder).")
+                    guard let folder = entry.meetingFolder, (try? library.entry(folder))?.isDirectory == true else {
+                        problems.append("Passage \(label) isn't from a meeting.")
                         dropped += 1
                         continue
                     }
@@ -160,15 +156,16 @@ enum SmartSearchTask {
                         continue
                     }
                     valid.append(label)
+                    if !pointFolders.contains(folder) { pointFolders.append(folder) }
                 }
                 guard !valid.isEmpty else { continue }
-                // An answer point names a result; keep the result list consistent with it.
-                if !folders.contains(folder) {
+                // Meetings an answer cites are results; keep the result list consistent with it.
+                for folder in pointFolders where !folders.contains(folder) {
                     folders.append(folder)
                     items.append(["meeting": .string(folder), "reason": ""])
                 }
                 kept.append([
-                    "meeting": .string(folder), "text": .string(text), "cite": .array(valid.map(AgentJSON.string)),
+                    "text": .string(text), "cite": .array(valid.map(AgentJSON.string)),
                     positionKey: .number(Double(position)),
                 ])
             }

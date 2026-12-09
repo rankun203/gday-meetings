@@ -221,9 +221,22 @@ struct LLMImage: Codable, Sendable {
     let dataURL: String
 }
 enum LLMService {
+    /// A Chat Completions body. `reasoning_effort` is sent only when the person chose one; these
+    /// requests declare no tools, so any effort the model accepts applies. `store` goes only to
+    /// OpenAI, which defaults it to false; other hosts may reject the field.
+    static func body(
+        endpoint: URL, model: String, reasoningEffort: ReasoningEffort?, storesRequests: Bool = false,
+        messages: [LLMMessage], stream: Bool
+    ) -> [String: Any] {
+        var body: [String: Any] = ["model": model, "messages": messages.map(\.requestValue), "stream": stream]
+        if let reasoningEffort { body["reasoning_effort"] = reasoningEffort.rawValue }
+        if ProviderEndpoint.isOpenAI(endpoint.absoluteString) { body["store"] = storesRequests }
+        return body
+    }
+
     static func complete(
-        baseURL: String, apiKey: String, model: String, messages: [LLMMessage],
-        provider: String = ConnectionKind.openAICompatible.title
+        baseURL: String, apiKey: String, model: String, reasoningEffort: ReasoningEffort? = nil,
+        storesRequests: Bool = false, messages: [LLMMessage], provider: String = ConnectionKind.openAICompatible.title
     ) async throws -> String {
         guard let base = URL(string: baseURL),
             base.scheme == "https"
@@ -233,9 +246,9 @@ enum LLMService {
         let endpoint = base.path.hasSuffix("/chat/completions") ? base : base.appendingPathComponent("chat/completions")
         var r = try ServiceHTTP.request(
             endpoint,
-            json: [
-                "model": model, "messages": messages.map(\.requestValue), "stream": false,
-            ])
+            json: body(
+                endpoint: endpoint, model: model, reasoningEffort: reasoningEffort, storesRequests: storesRequests,
+                messages: messages, stream: false))
         if !apiKey.isEmpty { r.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
         let result = try await ServiceHTTP.json(
             r,

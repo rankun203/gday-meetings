@@ -19,15 +19,33 @@ struct AgentMessage: Sendable, Equatable {
     var reasoning: [AgentJSON] = []
 }
 
+/// What a request consumed, on which model and, when known, at what cost.
 struct AgentUsage: Sendable, Equatable {
     var inputTokens = 0
     var outputTokens = 0
     var cachedInputTokens = 0
+    /// The model the provider says answered, or the configured model when the reply omits it.
+    var model: String? = nil
+    /// Cost in USD: credits charged, as OpenRouter reports in `usage.cost`, or else an estimate
+    /// from the model's stored price (`costIsEstimate`); nil when neither is known.
+    var cost: Double? = nil
+    /// The cost, or part of it, was computed from a stored price instead of reported.
+    var costIsEstimate = false
+    /// The reasoning effort the request sent, such as "low"; nil when it sent none.
+    var reasoningEffort: String? = nil
 
+    /// The start of a total: nothing used, nothing charged.
+    static let zero = AgentUsage(cost: 0)
+
+    /// A total's cost is known only when every part has one, so a partial sum is never shown as
+    /// the whole; it is an estimate when any part is. The model is the latest reported.
     static func + (left: AgentUsage, right: AgentUsage) -> AgentUsage {
         AgentUsage(
             inputTokens: left.inputTokens + right.inputTokens, outputTokens: left.outputTokens + right.outputTokens,
-            cachedInputTokens: left.cachedInputTokens + right.cachedInputTokens)
+            cachedInputTokens: left.cachedInputTokens + right.cachedInputTokens, model: right.model ?? left.model,
+            cost: left.cost.flatMap { left in right.cost.map { left + $0 } },
+            costIsEstimate: left.costIsEstimate || right.costIsEstimate,
+            reasoningEffort: right.reasoningEffort ?? left.reasoningEffort)
     }
 }
 
@@ -68,12 +86,34 @@ enum AgentModelError: LocalizedError, Equatable {
     case invalidResponse(String)
     /// The endpoint has no Responses API; automatic selection falls back to Chat Completions.
     case responsesUnsupported(statusCode: Int)
+    /// The provider answered with an error status. `message` is the error body's message, which
+    /// never contains request content; `retryAfter` is the wait the provider asked for.
+    case httpStatus(statusCode: Int, message: String, retryAfter: Duration?)
+    /// The stream reported a failure, such as `response.failed`; `code` is the provider's error code.
+    case providerFailed(code: String?, message: String)
+    /// The stream stopped before its terminal event, so the reply may be incomplete.
+    case streamEnded
 
     var errorDescription: String? {
         switch self {
         case .toolsRejected(let code, let detail): "The model rejected tool definitions (HTTP \(code)). \(detail)"
         case .invalidResponse(let detail): detail
         case .responsesUnsupported(let code): "This provider doesn’t support the Responses API (HTTP \(code))."
+        case .httpStatus(let code, let message, _):
+            Self.statusText(code) + (message.isEmpty || message.hasPrefix("<") ? "" : " " + message)
+        case .providerFailed(_, let message):
+            "The model returned an error" + (message.isEmpty ? "." : ": " + String(message.prefix(200)))
+        case .streamEnded: "The model stream ended before the reply finished."
+        }
+    }
+
+    /// What a status means for the person, such as a rejected key or a busy provider.
+    private static func statusText(_ code: Int) -> String {
+        switch code {
+        case 401, 403: "The provider rejected the API key (HTTP \(code))."
+        case 429: "The provider is limiting requests (HTTP \(code))."
+        case 500...599: "The provider had a server error (HTTP \(code))."
+        default: "The provider rejected the request (HTTP \(code))."
         }
     }
 }
@@ -91,10 +131,23 @@ struct AgentConnection: Sendable {
     var endpoint: String
     var apiKey: String
     var model: String
-    /// Reasoning effort for the Responses API, such as "low"; nil leaves the provider default.
-    /// Chat Completions uses `defaultReasoningEffort(model:)`, because tools there need it.
+    /// The task's reasoning effort for the Responses API, such as "low"; nil leaves the provider
+    /// default. Chat Completions uses `defaultReasoningEffort(model:)`, because tools there need it.
     var reasoningEffort: String? = AgentConnection.responsesReasoningEffort
+    /// The effort the person chose in settings, which replaces the task's on both APIs; nil is Automatic.
+    var selectedReasoningEffort: ReasoningEffort? = nil
+    /// Store Requests from settings. Only OpenAI endpoints receive it; see `responsesStore`.
+    var storesRequests = false
     var api: AgentAPIPreference = .automatic
+    /// The configured model's stored price, for estimating replies that report no cost.
+    var price: ModelPrice? = nil
+
+    /// What the Responses API sends: the person's choice, else the task's.
+    var responsesEffort: String? { selectedReasoningEffort?.rawValue ?? reasoningEffort }
+    /// What Chat Completions sends: the person's choice, else what tools need there. A chosen
+    /// effort other than None makes gpt-6 and gpt-5.6 reject tools, and the agent continues
+    /// with JSON replies at that effort.
+    var chatEffort: String? { selectedReasoningEffort?.rawValue ?? Self.defaultReasoningEffort(model: model) }
 }
 
 /// Which model API a connection uses. Automatic tries the Responses API and falls back to
@@ -156,17 +209,32 @@ extension AgentConnection {
     init(provider: ServiceProvider, endpoint: String? = nil, model: String? = nil) {
         self.init(
             providerID: provider.id, name: provider.name, endpoint: endpoint ?? provider.endpoint,
-            apiKey: provider.apiKey, model: model ?? provider.model)
+            apiKey: provider.apiKey, model: model ?? provider.model, selectedReasoningEffort: provider.reasoningEffort,
+            storesRequests: provider.storesRequests == true)
     }
+
+    var isOpenAI: Bool { ProviderEndpoint.isOpenAI(endpoint) }
+    /// What the Responses API sends as `store`: the setting on OpenAI, else false, the only value
+    /// some compatible hosts such as OpenRouter accept.
+    var responsesStore: Bool { isOpenAI && storesRequests }
+    /// What Chat Completions sends as `store`: the setting on OpenAI, else nothing, because other
+    /// hosts may reject the field.
+    var chatStore: Bool? { isOpenAI ? storesRequests : nil }
+}
+
+/// A response's status and the headers the agent reads.
+struct AgentHTTPHead: Sendable {
+    var status: Int
+    var mimeType: String?
+    /// The wait an error response asks for, from `Retry-After` or `retry-after-ms`.
+    var retryAfter: Duration? = nil
 }
 
 /// Sends one HTTP request and hands the response to `consume`; tests substitute scripted responses.
 protocol AgentHTTPTransport: Sendable {
     func exchange<T>(
         _ request: URLRequest, trace: NetworkTrace,
-        consume: (_ status: Int, _ mimeType: String?, _ bytes: AgentBytes) async throws -> (
-            value: T, receivedBytes: Int
-        )
+        consume: (_ head: AgentHTTPHead, _ bytes: AgentBytes) async throws -> (value: T, receivedBytes: Int)
     ) async throws -> T
 }
 
@@ -188,18 +256,24 @@ final class AgentBytes: @unchecked Sendable {
 struct URLSessionAgentTransport: AgentHTTPTransport {
     func exchange<T>(
         _ request: URLRequest, trace: NetworkTrace,
-        consume: (Int, String?, AgentBytes) async throws -> (value: T, receivedBytes: Int)
+        consume: (AgentHTTPHead, AgentBytes) async throws -> (value: T, receivedBytes: Int)
     ) async throws -> T {
         try await ServiceHTTP.consumeStream(request, trace: trace) { bytes, response in
             var iterator = bytes.makeAsyncIterator()
             let http = response as? HTTPURLResponse
-            return try await consume(http?.statusCode ?? 0, http?.mimeType, AgentBytes { try await iterator.next() })
+            let head = AgentHTTPHead(
+                status: http?.statusCode ?? 0, mimeType: http?.mimeType,
+                retryAfter: AgentRetry.retryAfter(
+                    seconds: http?.value(forHTTPHeaderField: "Retry-After"),
+                    milliseconds: http?.value(forHTTPHeaderField: "retry-after-ms")))
+            return try await consume(head, AgentBytes { try await iterator.next() })
         }
     }
 }
 
 /// OpenAI-compatible agent turns over the Responses API or Chat Completions, both streamed.
-/// The Responses API runs statelessly (`store: false`), carrying encrypted reasoning between turns.
+/// The Responses API carries encrypted reasoning between turns, so it never depends on stored
+/// responses; `store` is false unless the person turns on Store Requests for an OpenAI endpoint.
 struct OpenAIAgentModelClient: AgentModelClient {
     let connection: AgentConnection
     var transport: any AgentHTTPTransport = URLSessionAgentTransport()
@@ -214,6 +288,14 @@ struct OpenAIAgentModelClient: AgentModelClient {
             ) { try await send(request) }
             var reply = result.value
             reply.dataFlow = result.dataFlow
+            if reply.usage != nil, reply.usage?.model?.isEmpty ?? true { reply.usage?.model = connection.model }
+            // A reported charge wins; otherwise estimate from the price of the model requested.
+            if let usage = reply.usage, usage.cost == nil, let price = connection.price {
+                reply.usage?.cost = price.cost(
+                    inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
+                    outputTokens: usage.outputTokens)
+                reply.usage?.costIsEstimate = true
+            }
             return reply
         }
         catch {
@@ -261,9 +343,11 @@ struct OpenAIAgentModelClient: AgentModelClient {
         }
     }
 
-    /// Some models reject reasoning settings; retry once without them and remember that.
+    /// Some models reject reasoning settings; retry once without them and remember that. An effort
+    /// the person chose is never dropped silently: it is always sent, and a rejection names it.
     private func responsesRemembering(_ request: AgentModelRequest, endpoint: URL) async throws -> AgentModelReply {
-        let reasoning = memory.choice(for: memoryKey) != .responses(reasoning: false)
+        let chosen = connection.selectedReasoningEffort
+        let reasoning = chosen != nil || memory.choice(for: memoryKey) != .responses(reasoning: false)
         do {
             let reply = try await responses(request, endpoint: endpoint, reasoning: reasoning)
             memory.remember(.responses(reasoning: reasoning), for: memoryKey)
@@ -272,10 +356,26 @@ struct OpenAIAgentModelClient: AgentModelClient {
         catch AgentModelError.toolsRejected(let code, let detail)
         where reasoning && detail.lowercased().contains("reasoning") {
             _ = code
+            if let chosen {
+                throw ServiceError(
+                    "\(connection.model) doesn’t accept Reasoning Effort \(chosen.title). Choose another effort in Service Providers."
+                )
+            }
             let reply = try await responses(request, endpoint: endpoint, reasoning: false)
             memory.remember(.responses(reasoning: false), for: memoryKey)
             return reply
         }
+    }
+
+    /// A rejection of the effort the person chose names that setting on every route. A rejection
+    /// that concerns tools instead keeps its own handling, such as the JSON fallback.
+    private func effortRejection(status: Int, message: String) -> ServiceError? {
+        guard let chosen = connection.selectedReasoningEffort, [400, 422].contains(status) else { return nil }
+        let text = message.lowercased()
+        guard text.contains("reasoning"), !text.contains("tool"), !text.contains("function") else { return nil }
+        return ServiceError(
+            "\(connection.model) doesn’t accept Reasoning Effort \(chosen.title). Choose another effort in Service Providers."
+        )
     }
 
     private func urlRequest(_ endpoint: URL, body: [String: Any]) throws -> URLRequest {
@@ -324,7 +424,7 @@ struct OpenAIAgentModelClient: AgentModelClient {
             case .system, .user:
                 input.append(["role": message.role.rawValue, "content": message.content])
             case .assistant:
-                // Item IDs refer to server-side state, which `store: false` never keeps.
+                // Item IDs refer to server-side state, which may not be stored; the encrypted content suffices.
                 if reasoning {
                     for item in message.reasoning {
                         guard case .object(var fields) = item else { continue }
@@ -345,12 +445,12 @@ struct OpenAIAgentModelClient: AgentModelClient {
             }
         }
         var body: [String: Any] = [
-            "model": connection.model, "stream": true, "store": false, "input": input,
+            "model": connection.model, "stream": true, "store": connection.responsesStore, "input": input,
             "max_output_tokens": request.maxOutputTokens,
         ]
         if reasoning {
             body["include"] = ["reasoning.encrypted_content"]
-            if let effort = connection.reasoningEffort { body["reasoning"] = ["effort": effort] }
+            if let effort = connection.responsesEffort { body["reasoning"] = ["effort": effort] }
         }
         if !request.tools.isEmpty {
             body["tools"] = request.tools.map { tool in
@@ -382,18 +482,20 @@ struct OpenAIAgentModelClient: AgentModelClient {
         let declaresTools = !request.tools.isEmpty
         return try await transport.exchange(
             urlRequest, trace: .init(provider: connection.name, data: request.purpose + " agent turn")
-        ) { status, mimeType, bytes in
+        ) { head, bytes in
+            let status = head.status
             guard (200..<300).contains(status) else {
                 let message = try await Self.errorMessage(bytes)
                 if Self.responsesMissing(statusCode: status, message: message) {
                     throw AgentModelError.responsesUnsupported(statusCode: status)
                 }
+                if let rejection = effortRejection(status: status, message: message) { throw rejection }
                 if declaresTools, [400, 422].contains(status) {
                     throw AgentModelError.toolsRejected(statusCode: status, detail: message)
                 }
-                throw ServiceHTTPStatusError(statusCode: status)
+                throw AgentModelError.httpStatus(statusCode: status, message: message, retryAfter: head.retryAfter)
             }
-            if mimeType?.lowercased() == "application/json" {
+            if head.mimeType?.lowercased() == "application/json" {
                 let data = try await Self.complete(bytes)
                 return (try AgentResponsesDecoder.decodeComplete(data), data.count)
             }
@@ -409,6 +511,7 @@ struct OpenAIAgentModelClient: AgentModelClient {
             try decoder.flush()
             return (try decoder.reply(), received)
         }
+        .sentEffort(reasoning ? connection.responsesEffort : nil)
     }
 
     // MARK: Chat Completions
@@ -420,11 +523,9 @@ struct OpenAIAgentModelClient: AgentModelClient {
         ]
         // OpenAI's own endpoint requires the newer field name; compatible servers
         // generally accept only the original one.
-        let host = URL(string: connection.endpoint)?.host ?? ""
-        body[host.hasSuffix("openai.com") ? "max_completion_tokens" : "max_tokens"] = request.maxOutputTokens
-        if let effort = AgentConnection.defaultReasoningEffort(model: connection.model) {
-            body["reasoning_effort"] = effort
-        }
+        body[connection.isOpenAI ? "max_completion_tokens" : "max_tokens"] = request.maxOutputTokens
+        if let effort = connection.chatEffort { body["reasoning_effort"] = effort }
+        if let store = connection.chatStore { body["store"] = store }
         if !request.tools.isEmpty {
             body["tools"] = request.tools.map { tool in
                 [
@@ -457,15 +558,22 @@ struct OpenAIAgentModelClient: AgentModelClient {
         let declaresTools = !request.tools.isEmpty
         return try await transport.exchange(
             urlRequest, trace: .init(provider: connection.name, data: request.purpose + " agent turn")
-        ) { status, mimeType, bytes in
+        ) { head, bytes in
+            let status = head.status
             guard (200..<300).contains(status) else {
-                if declaresTools, [400, 404, 422].contains(status) {
+                let message = try await Self.errorMessage(bytes)
+                let failure = AgentModelError.httpStatus(
+                    statusCode: status, message: message, retryAfter: head.retryAfter)
+                guard declaresTools || connection.selectedReasoningEffort != nil, [400, 404, 422].contains(status)
+                else { throw failure }
+                if let rejection = effortRejection(status: status, message: message) { throw rejection }
+                if declaresTools {
                     // The error body explains why, such as a model that allows tools only without reasoning.
-                    throw AgentModelError.toolsRejected(statusCode: status, detail: try await Self.errorMessage(bytes))
+                    throw AgentModelError.toolsRejected(statusCode: status, detail: message)
                 }
-                throw ServiceHTTPStatusError(statusCode: status)
+                throw failure
             }
-            if mimeType?.lowercased() == "application/json" {
+            if head.mimeType?.lowercased() == "application/json" {
                 let data = try await Self.complete(bytes)
                 return (try AgentStreamDecoder.decodeComplete(data), data.count)
             }
@@ -481,6 +589,16 @@ struct OpenAIAgentModelClient: AgentModelClient {
             try decoder.flush()
             return (try decoder.reply(), received)
         }
+        .sentEffort(connection.chatEffort)
+    }
+}
+
+extension AgentModelReply {
+    /// Notes on the usage which reasoning effort the request sent, so run details state what applied.
+    fileprivate func sentEffort(_ effort: String?) -> Self {
+        var reply = self
+        reply.usage?.reasoningEffort = effort
+        return reply
     }
 }
 
@@ -625,9 +743,8 @@ struct AgentResponsesDecoder {
             let error =
                 (event["response"] as? [String: Any])?["error"] as? [String: Any] ?? event["error"] as? [String: Any]
                 ?? event
-            let message = error["message"] as? String
-            throw AgentModelError.invalidResponse(
-                "The model returned an error" + (message.map { ": " + String($0.prefix(200)) } ?? "."))
+            throw AgentModelError.providerFailed(
+                code: error["code"] as? String, message: error["message"] as? String ?? "")
         default:
             break
         }
@@ -635,14 +752,15 @@ struct AgentResponsesDecoder {
 
     private mutating func apply(response: [String: Any]) throws {
         if let error = response["error"] as? [String: Any] {
-            throw AgentModelError.invalidResponse(
-                "The model returned an error: " + String((error["message"] as? String ?? "").prefix(200)))
+            throw AgentModelError.providerFailed(
+                code: error["code"] as? String, message: error["message"] as? String ?? "")
         }
         if let usage = response["usage"] as? [String: Any] {
             let details = usage["input_tokens_details"] as? [String: Any]
             self.usage = AgentUsage(
                 inputTokens: usage["input_tokens"] as? Int ?? 0, outputTokens: usage["output_tokens"] as? Int ?? 0,
-                cachedInputTokens: details?["cached_tokens"] as? Int ?? 0)
+                cachedInputTokens: details?["cached_tokens"] as? Int ?? 0, model: response["model"] as? String,
+                cost: usage["cost"] as? Double)
         }
         if response["status"] as? String == "incomplete" {
             let reason = (response["incomplete_details"] as? [String: Any])?["reason"] as? String
@@ -678,7 +796,7 @@ struct AgentResponsesDecoder {
     func reply() throws -> AgentModelReply {
         // Without a terminal event the stream was cut off; its calls may be incomplete and must not run.
         guard completed else {
-            throw AgentModelError.invalidResponse("The model stream ended before the reply finished.")
+            throw AgentModelError.streamEnded
         }
         return AgentModelReply(
             content: content,
@@ -711,6 +829,7 @@ struct AgentStreamDecoder {
     private var content = ""
     private var finishReason: String?
     private var usage: AgentUsage?
+    private var model: String?
     private(set) var calls: [(id: String, name: String, arguments: String)] = []
     private var slots: [Int: Int] = [:]
     /// Tool call names decoded so far, in call order.
@@ -743,15 +862,18 @@ struct AgentStreamDecoder {
 
     private mutating func apply(_ object: [String: Any], streaming: Bool) throws {
         if let error = object["error"] {
-            let message = (error as? [String: Any])?["message"] as? String
-            throw AgentModelError.invalidResponse(
-                "The model returned an error" + (message.map { ": " + String($0.prefix(200)) } ?? "."))
+            let error = error as? [String: Any]
+            throw AgentModelError.providerFailed(
+                code: error?["code"] as? String, message: error?["message"] as? String ?? "")
         }
+        // Chunks name the model; the usage chunk may not, so keep the last one seen.
+        if let name = object["model"] as? String, !name.isEmpty { model = name }
         if let usage = object["usage"] as? [String: Any] {
             let details = usage["prompt_tokens_details"] as? [String: Any]
             self.usage = AgentUsage(
                 inputTokens: usage["prompt_tokens"] as? Int ?? 0, outputTokens: usage["completion_tokens"] as? Int ?? 0,
-                cachedInputTokens: details?["cached_tokens"] as? Int ?? 0)
+                cachedInputTokens: details?["cached_tokens"] as? Int ?? 0, model: model,
+                cost: usage["cost"] as? Double)
         }
         guard let choices = object["choices"] as? [[String: Any]],
             let choice = choices.first(where: { ($0["index"] as? Int ?? 0) == 0 })
@@ -796,7 +918,7 @@ struct AgentStreamDecoder {
     func reply() throws -> AgentModelReply {
         // [DONE] or a finish reason ends a reply; a stream cut off before either must not run its calls.
         guard done || finishReason != nil else {
-            throw AgentModelError.invalidResponse("The model stream ended before the reply finished.")
+            throw AgentModelError.streamEnded
         }
         return AgentModelReply(
             content: content,

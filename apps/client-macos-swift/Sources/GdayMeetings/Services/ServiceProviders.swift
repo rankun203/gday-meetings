@@ -70,20 +70,50 @@ enum ConnectionKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
 /// What one model at one endpoint supports, shared by every feature that uses that model.
 /// Image support is the person's choice; the API is detected when the connection or a custom
-/// endpoint is saved or refreshed, and corrected when a request finds it wrong.
+/// endpoint is saved or refreshed, and corrected when a request finds it wrong. The price is
+/// retrieved with the endpoint's model list, for models that settings use.
 struct ModelFact: Codable, Equatable, Sendable {
     var endpoint: String
     var model: String
     var supportsImages: Bool?
     var api: ModelAPI?
     var apiCheckedAt: Date?
+    /// Image support from the price list, used when the person chose none and the endpoint's
+    /// model list doesn't say; `supportsImages` is the person's choice and always wins.
+    var learnedImageSupport: Bool?
+    var price: ModelPrice?
 
-    var isEmpty: Bool { supportsImages == nil && api == nil }
+    var isEmpty: Bool { supportsImages == nil && api == nil && learnedImageSupport == nil && price == nil }
 }
 
 /// The OpenAI-compatible API a model answers on.
 enum ModelAPI: String, Codable, Sendable {
     case responses, chatCompletions
+}
+
+/// How much a reasoning model thinks before answering, as the person chooses it for a connection
+/// or provider. Nil where it is stored means Automatic: each task keeps its own default.
+/// The raw values are the OpenAI and OpenRouter API values; models accept different subsets.
+enum ReasoningEffort: String, Codable, CaseIterable, Sendable {
+    case off = "none"
+    case low, medium, high
+    case extraHigh = "xhigh"
+
+    var title: String {
+        switch self {
+        case .off: "None"
+        case .low: "Low"
+        case .medium: "Medium"
+        case .high: "High"
+        case .extraHigh: "Extra High"
+        }
+    }
+
+    /// A stored value this version doesn't know reads as Automatic instead of failing settings.
+    init?(stored: String?) {
+        guard let stored, let value = Self(rawValue: stored) else { return nil }
+        self = value
+    }
 }
 
 struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
@@ -96,6 +126,11 @@ struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
     var apiKey = ""
     /// OpenAI-compatible only: the model features use unless they choose their own.
     var model = ""
+    /// OpenAI-compatible only: the effort features use unless they choose their own; nil is Automatic.
+    var reasoningEffort: ReasoningEffort?
+    /// OpenAI-compatible only: ask the provider to keep requests and responses (OpenAI's `store`).
+    /// Off by default because stored requests keep meeting text on the provider's servers.
+    var storesRequests = false
     var modelFacts: [ModelFact] = []
     /// RunPod only: the Filedrop connection that hosts audio for the worker.
     var uploadConnectionID: UUID?
@@ -106,7 +141,8 @@ struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, name, isEnabled, endpoint, model, modelFacts, uploadConnectionID
+        case id, kind, name, isEnabled, endpoint, model, reasoningEffort, storeRequests, modelFacts,
+            uploadConnectionID
     }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -115,7 +151,11 @@ struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
         name = try values.decode(String.self, forKey: .name)
         isEnabled = try values.decode(Bool.self, forKey: .isEnabled)
         endpoint = try values.decode(String.self, forKey: .endpoint)
-        model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
+        // Older versions saved model names as typed, padding included.
+        model = (try values.decodeIfPresent(String.self, forKey: .model) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        reasoningEffort = ReasoningEffort(stored: try values.decodeIfPresent(String.self, forKey: .reasoningEffort))
+        storesRequests = (try? values.decodeIfPresent(Bool.self, forKey: .storeRequests)) == true
         modelFacts = try values.decodeIfPresent([ModelFact].self, forKey: .modelFacts) ?? []
         uploadConnectionID = try values.decodeIfPresent(UUID.self, forKey: .uploadConnectionID)
     }
@@ -128,6 +168,8 @@ struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
         try values.encode(endpoint, forKey: .endpoint)
         if kind == .openAICompatible {
             try values.encode(model, forKey: .model)
+            try values.encodeIfPresent(reasoningEffort, forKey: .reasoningEffort)
+            if storesRequests { try values.encode(true, forKey: .storeRequests) }
             if !modelFacts.isEmpty { try values.encode(modelFacts, forKey: .modelFacts) }
         }
         try values.encodeIfPresent(uploadConnectionID, forKey: .uploadConnectionID)
@@ -147,6 +189,33 @@ struct ServiceConnection: Identifiable, Codable, Equatable, Sendable {
             $0.api = value
             $0.apiCheckedAt = checkedAt
         }
+    }
+
+    /// The price retrieved for a model at this connection's endpoint, if one is stored.
+    func price(endpoint: String, model: String) -> ModelPrice? { fact(endpoint: endpoint, model: model)?.price }
+    mutating func setPrice(_ value: ModelPrice?, endpoint: String, model: String) {
+        setListFacts(
+            price: value, imageSupport: fact(endpoint: endpoint, model: model)?.learnedImageSupport,
+            endpoint: endpoint, model: model)
+    }
+    /// Stores what the price list told about a model: its price and image support.
+    mutating func setListFacts(price: ModelPrice?, imageSupport: Bool?, endpoint: String, model: String) {
+        let current = fact(endpoint: endpoint, model: model)
+        guard current?.price != price || current?.learnedImageSupport != imageSupport else { return }
+        updateFact(endpoint: endpoint, model: model) {
+            $0.price = price
+            $0.learnedImageSupport = imageSupport
+        }
+    }
+    /// Everything stored about a model at an endpoint.
+    func modelFact(endpoint: String, model: String) -> ModelFact? { fact(endpoint: endpoint, model: model) }
+    /// This draft with the saved connection's model facts. The app records facts (detected APIs,
+    /// prices) while a draft is open, and the connection pane edits none, so a draft never
+    /// replaces them.
+    func keepingFacts(of saved: ServiceConnection) -> ServiceConnection {
+        var value = self
+        value.modelFacts = saved.modelFacts
+        return value
     }
 
     private func fact(endpoint: String, model: String) -> ModelFact? {
@@ -330,8 +399,17 @@ struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
     var endpoint = ""
     /// A custom model for LLM features, or the local model of Speaker Diarization.
     var model = ""
+    /// LLM features: this provider's own reasoning effort; nil uses the connection's. A resolved
+    /// copy holds the effective choice, still nil when both are Automatic.
+    var reasoningEffort: ReasoningEffort?
+    /// LLM features: this provider's own Store Requests choice; nil uses the connection's. A resolved
+    /// copy holds the effective value, false when neither turned it on.
+    var storesRequests: Bool?
     /// Keychain value for a custom endpoint, or the connection's key in a resolved copy.
     var apiKey = ""
+    /// LLM features with a custom endpoint: the price retrieved for the custom model there. The
+    /// provider owns its endpoint, so it owns the price; connections own prices for their endpoint.
+    var customModelFact: ModelFact?
     /// Filled in a resolved RunPod provider from its connection; not stored on the provider.
     var uploadProviderID: UUID?
     var quickSearch: QuickSearchConfiguration?
@@ -356,6 +434,20 @@ struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
     /// True when this provider sends to its own endpoint instead of its connection's.
     var usesCustomEndpoint: Bool { kind.allowsOverrides && !endpoint.isEmpty }
 
+    /// This draft with the saved provider's recorded price. The app records it while a draft is
+    /// open and the pane never edits it, so a draft never replaces it.
+    func keepingRecorded(of saved: ServiceProvider) -> ServiceProvider {
+        var value = self
+        value.customModelFact = saved.customModelFact
+        return value
+    }
+
+    /// Trims the endpoint and model as the settings boundary stores them.
+    mutating func normalizeOverrides() {
+        endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Pass the providers in settings and the retired keys so the new key is unique among them;
     /// `AppSettings.newProvider(kind:)` does both.
     init(kind: ServiceProviderKind, among existing: [ServiceProvider] = [], retired: [String] = []) {
@@ -376,6 +468,9 @@ struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
         var connectionID: UUID?
         var endpoint: String?
         var model: String?
+        var reasoningEffort: String?
+        var storeRequests: Bool?
+        var modelFact: ModelFact?
     }
     /// Kind-specific settings; only the fields a kind uses are written.
     private struct Settings: Codable {
@@ -403,8 +498,12 @@ struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
         if let reference = try values.decodeIfPresent(ConnectionReference.self, forKey: .connection) {
             connectionID = reference.connectionID
             if kind.allowsOverrides {
-                endpoint = reference.endpoint ?? ""
-                model = reference.model ?? ""
+                // Older versions saved these as typed, padding included.
+                endpoint = (reference.endpoint ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                model = (reference.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                reasoningEffort = ReasoningEffort(stored: reference.reasoningEffort)
+                storesRequests = reference.storeRequests
+                customModelFact = reference.modelFact
             }
         }
         let settings = try values.decodeIfPresent(Settings.self, forKey: .settings) ?? Settings()
@@ -431,7 +530,10 @@ struct ServiceProvider: Identifiable, Codable, Equatable, Sendable {
             try values.encode(
                 ConnectionReference(
                     connectionID: connectionID, endpoint: kind.allowsOverrides && !endpoint.isEmpty ? endpoint : nil,
-                    model: kind.allowsOverrides && !model.isEmpty ? model : nil),
+                    model: kind.allowsOverrides && !model.isEmpty ? model : nil,
+                    reasoningEffort: kind.allowsOverrides ? reasoningEffort?.rawValue : nil,
+                    storeRequests: kind.allowsOverrides ? storesRequests : nil,
+                    modelFact: usesCustomEndpoint ? customModelFact : nil),
                 forKey: .connection)
         }
         var settings = Settings()
@@ -502,6 +604,13 @@ enum ProviderEndpoint {
         return url
     }
     /// A service on this Mac, such as a local model server, which may accept requests without a key.
+    /// OpenAI's own API. Only it receives `store: true` and its newer request fields; other
+    /// OpenAI-compatible hosts may reject or ignore them.
+    static func isOpenAI(_ text: String) -> Bool {
+        guard let host = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased()
+        else { return false }
+        return host == "openai.com" || host.hasSuffix(".openai.com")
+    }
     static func isLocal(_ text: String) -> Bool {
         guard let host = try? base(text).host else { return false }
         return ["localhost", "127.0.0.1", "[::1]", "::1"].contains(host)
@@ -711,11 +820,13 @@ struct OpenAISummaryProvider: SummarizationProvider {
             if let onPartial {
                 return try await LLMService.stream(
                     baseURL: provider.endpoint, apiKey: provider.apiKey, model: provider.model,
+                    reasoningEffort: provider.reasoningEffort, storesRequests: provider.storesRequests == true,
                     messages: messages, provider: provider.name, onPartial: onPartial)
             }
             return try await LLMService.complete(
-                baseURL: provider.endpoint, apiKey: provider.apiKey, model: provider.model, messages: messages,
-                provider: provider.name)
+                baseURL: provider.endpoint, apiKey: provider.apiKey, model: provider.model,
+                reasoningEffort: provider.reasoningEffort, storesRequests: provider.storesRequests == true,
+                messages: messages, provider: provider.name)
 
         }
     }

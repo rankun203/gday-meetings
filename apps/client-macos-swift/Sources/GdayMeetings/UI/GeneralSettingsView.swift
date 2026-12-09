@@ -65,6 +65,13 @@ struct GeneralSettingsView: View {
                                 provider: store.settings.defaultProviders.liveTranscription)
                             Text("Speaker labels are added after recording.")
                                 .font(.caption).foregroundStyle(.secondary)
+                            // Same as Stop & Save; changing these during a recording applies to it.
+                            switchRow(
+                                "Stop When Screen Locks", enabled: setting(\.stopRecordingOnScreenLock),
+                                accessibilityLabel: "Stop Recording When Screen Locks")
+                            switchRow(
+                                "Stop When Mac Sleeps", enabled: setting(\.stopRecordingOnSleep),
+                                accessibilityLabel: "Stop Recording When Mac Sleeps")
                         }
                         group("After Recording") {
                             feature(

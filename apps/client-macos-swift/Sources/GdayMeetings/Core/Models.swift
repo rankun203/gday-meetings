@@ -172,6 +172,9 @@ struct AppSettings: Codable, Equatable {
     /// On: voice processing follows the output route and turns on when echo is
     /// detected. Off: recordings start unprocessed and nothing turns it on.
     var automaticVoiceProcessing = true
+    /// Stop & Save an active recording when the screen locks or the Mac goes to sleep.
+    var stopRecordingOnScreenLock = true
+    var stopRecordingOnSleep = true
     /// `nil` records from the macOS default input.
     var microphoneDevice: MicrophoneDeviceChoice?
     /// A new provider of this kind, with a key unused by current and deleted providers.
@@ -191,7 +194,8 @@ struct AppSettings: Codable, Equatable {
             initializedCapabilities, explicitlyDisabledFeatures, pendingCredentialMoves,
             defaultLanguage, useLastRecordingLanguage, lastRecordingLanguage, autoTranscribe, autoSummarize,
             autoExtractTodos, autoTranscribeEvenWithLiveTranscript, showLiveTranscript,
-            captureSystemAudio, captureMicrophone, recordingFormat, automaticVoiceProcessing, microphoneDevice
+            captureSystemAudio, captureMicrophone, recordingFormat, automaticVoiceProcessing, microphoneDevice,
+            stopRecordingOnScreenLock, stopRecordingOnSleep
     }
 
 }
@@ -357,6 +361,9 @@ extension AppSettings {
         recordingFormat = try values.decodeIfPresent(RecordingFormat.self, forKey: .recordingFormat) ?? .opus
         automaticVoiceProcessing = try values.decodeIfPresent(Bool.self, forKey: .automaticVoiceProcessing) ?? true
         microphoneDevice = try? values.decodeIfPresent(MicrophoneDeviceChoice.self, forKey: .microphoneDevice)
+        stopRecordingOnScreenLock =
+            try values.decodeIfPresent(Bool.self, forKey: .stopRecordingOnScreenLock) ?? true
+        stopRecordingOnSleep = try values.decodeIfPresent(Bool.self, forKey: .stopRecordingOnSleep) ?? true
     }
 
     func encode(to encoder: Encoder) throws {
@@ -387,6 +394,8 @@ extension AppSettings {
         try values.encode(recordingFormat, forKey: .recordingFormat)
         try values.encode(automaticVoiceProcessing, forKey: .automaticVoiceProcessing)
         try values.encodeIfPresent(microphoneDevice, forKey: .microphoneDevice)
+        try values.encode(stopRecordingOnScreenLock, forKey: .stopRecordingOnScreenLock)
+        try values.encode(stopRecordingOnSleep, forKey: .stopRecordingOnSleep)
     }
 }
 

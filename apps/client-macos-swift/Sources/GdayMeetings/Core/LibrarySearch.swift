@@ -39,15 +39,16 @@ struct SearchCompletionSummary: Equatable, Sendable {
     func text(locale: Locale = .current) -> String {
         let time = seconds.formatted(.number.precision(.fractionLength(3)).locale(locale)) + " seconds"
         let count = matches.formatted(.number.locale(locale)) + (matches == 1 ? " match" : " matches")
-        guard let turns, let searches else {
-            return matches == 0 ? "No matches found in \(time)." : "Found \(count) in \(time)."
-        }
-        let used = Self.usage(turns: turns, searches: searches)
+        let found = matches == 0 ? "No matches found in \(time)" : "Found \(count) in \(time)"
+        guard let turns, let searches else { return found + "." }
         if stopped {
-            return "Stopped after \(used). "
+            return "Stopped after \(Self.usage(turns: turns, searches: searches)). "
                 + (matches == 0 ? "No matches found so far." : "Showing \(count) found so far.")
         }
-        return "Searched in \(used), found \(matches == 0 ? "no matches" : count) in \(time)."
+        // Same sentence as Quick Search, with Smart Search's effort as a short aside.
+        let turnCount = "\(turns) \(turns == 1 ? "turn" : "turns")"
+        let searchCount = "\(searches) \(searches == 1 ? "search" : "searches")"
+        return "\(found) (\(turnCount), \(searchCount))."
     }
 
     /// "3 turns and 8 searches", with singular forms.
@@ -96,6 +97,8 @@ struct SearchCompletionSummary: Equatable, Sendable {
     private(set) var runID = UUID()
     /// The list collapses when a search finishes; the choice belongs to that search.
     var stepsExpanded = true
+    /// The run whose answer already opened on its own; returning to its results keeps the person's choice.
+    @ObservationIgnored var answerOpenedRunID: UUID?
     @ObservationIgnored private var announcedTurn = 0
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -216,14 +219,48 @@ extension MeetingFolderStorage {
 /// Reuse the production block and inline parsers before FTS chooses an excerpt.
 /// This keeps timing metadata, link destinations, and image paths out of snippets.
 extension NotesReadingDocument {
-    var searchableText: String {
-        func inline(_ source: String) -> String {
-            let text = NSMutableString(string: source)
-            for image in NotesImageReference.parse(in: source).reversed() {
-                text.replaceCharacters(in: image.range, with: image.alt)
-            }
-            return MarkdownSelectionSourceMap(source: text as String).rendered
+    static func searchableInline(_ source: String) -> String {
+        let text = NSMutableString(string: source)
+        for image in NotesImageReference.parse(in: source).reversed() {
+            text.replaceCharacters(in: image.range, with: image.alt)
         }
+        return MarkdownSelectionSourceMap(source: text as String).rendered
+    }
+    private static let blockMarker = try! NSRegularExpression(
+        pattern: #"^\s*(?:#{1,6}\s+|>\s?|(?:[-+*]|\d+\.)\s+(?:\[[ xX]\]\s+)?)"#)
+
+    /// The 1-based line of `markdown` where `quote`, cut from `searchableText`, begins. Search
+    /// passages hold rendered text, without Markdown syntax or timing comments, so the quote is
+    /// matched against the same rendering of each line, ignoring case and line breaks.
+    static func sourceLine(ofSearchableQuote quote: String, in markdown: String) -> Int? {
+        func normalized(_ text: String) -> String {
+            text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        }
+        let wanted = normalized(quote)
+        guard !wanted.isEmpty else { return nil }
+        var joined = ""
+        var lineStarts: [(offset: Int, line: Int)] = []
+        var sourceLine = 1
+        for line in NotesDocument(markdown).lines {
+            // A timing comment on its own line is merged into the next line's prefix.
+            let markdown = line.markdown
+            let ownLine = sourceLine + line.prefix.count { $0 == "\n" }
+            sourceLine += markdown.count { $0 == "\n" }
+            let range = NSRange(line.text.startIndex..., in: line.text)
+            let body = blockMarker.stringByReplacingMatches(in: line.text, range: range, withTemplate: "")
+            let visible = normalized(searchableInline(body))
+            guard !visible.isEmpty else { continue }
+            if !joined.isEmpty { joined += " " }
+            lineStarts.append((joined.count, ownLine))
+            joined += visible
+        }
+        guard let found = joined.range(of: wanted) else { return nil }
+        let offset = joined.distance(from: joined.startIndex, to: found.lowerBound)
+        return lineStarts.last { $0.offset <= offset }?.line
+    }
+
+    var searchableText: String {
+        let inline = Self.searchableInline
         return blocks.compactMap { block -> String? in
             switch block.content {
             case .text(let text), .literal(let text), .heading(let text, _), .list(let text, _), .quote(let text):
@@ -328,6 +365,31 @@ final class LibrarySearchSession: ObservableObject {
         smartRun?.discard()
         smartRun = nil
         if isLoading { isLoading = false }
+    }
+    /// Ends the search: stops its work and forgets its query and results, so Search shows its landing screen.
+    func clear() {
+        cancel()
+        generation = UUID()
+        submissionID = UUID()
+        searchLogs = []
+        smartStart = nil
+        smartFailure = nil
+        smart.clear()
+        preparingProviders = false
+        coordinator = nil
+        query = ""
+        contentQuery = ""
+        peopleResolution = .empty("")
+        peopleError = nil
+        results = []
+        rankedResults = []
+        providerFailures = [:]
+        total = nil
+        exhausted = false
+        error = nil
+        completion = nil
+        selection = nil
+        scrollOffset = 0
     }
     isolated deinit {
         cancelPreparation()
@@ -509,6 +571,13 @@ final class LibrarySearchSession: ObservableObject {
         total = 0
     }
     var canLoadMore: Bool { !isLoading && error == nil && !exhausted }
+    /// The results header: the timed summary once final, partial counts while loading. A search that
+    /// failed before counting shows no status; its error appears where results would be.
+    var status: String? {
+        if !isLoading, let completion { return completion.text() }
+        if let total { return "\(total.formatted()) \(total == 1 ? "match" : "matches")" }
+        return isLoading ? "Searching…" : nil
+    }
     func beginPreparation(_ draft: String, mode: SearchMode, log: SearchLog? = nil) {
         cancelPreparation()
         startSubmission()
@@ -854,6 +923,12 @@ final class LibrarySearchSession: ObservableObject {
             "cachedInputTokens": String(outcome.usage.cachedInputTokens), "mode": outcome.mode.rawValue,
             "passagesRead": String(result.progress.passagesRead),
         ]
+        // The model name and cost aren't library content.
+        if let model = outcome.usage.model { counts["model"] = model }
+        // A reported charge logs as `cost`; one estimated in whole or part from stored prices as `estimatedCost`.
+        if let usage = result.progress.usage, let cost = usage.cost {
+            counts[usage.costIsEstimate ? "estimatedCost" : "cost"] = String(cost)
+        }
         if case .ready(let answer) = result.answer {
             counts["answerPoints"] = String(answer.points.count)
             counts["answerCitations"] = String(answer.points.reduce(0) { $0 + $1.citations.count })

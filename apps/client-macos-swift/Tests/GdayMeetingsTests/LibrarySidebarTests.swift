@@ -141,9 +141,9 @@ struct LibrarySidebarTests {
         }
         func sidebar() -> NSTableView? {
             guard let content = window.contentView else { return nil }
-            // This empty fixture has only the five destination rows; no meeting
-            // or task table can be mistaken for the native sidebar.
-            return tables(in: content).first { $0.numberOfRows == 5 }
+            // This empty fixture has no meeting or task table with as many rows
+            // as the destinations, so none can be mistaken for the native sidebar.
+            return tables(in: content).first { $0.numberOfRows == LibraryDestination.allCases.count }
         }
         let connected = try await waitForMainActorTestCondition {
             window.contentView?.layoutSubtreeIfNeeded()
@@ -171,7 +171,8 @@ struct LibrarySidebarTests {
         }
         let persistentSidebar = try #require(sidebar())
         let persistentController = try #require(outerController())
-        for target in [3, 4, 1, 2, 0, 3, 0] {
+        let targets: [LibraryDestination] = [.tasks, .agents, .people, .tags, .search, .meetings, .tasks, .meetings]
+        for target in targets.map(\.rawValue) {
             let original = try #require(sidebar())
             #expect(window.makeFirstResponder(original))
             let revealsSidebar = startCollapsed && target == LibraryDestination.tasks.rawValue
@@ -236,7 +237,8 @@ struct LibrarySidebarTests {
         #expect(try await waitForMainActorTestCondition { control.isConnected })
         control.toggle(reduceMotion: true)
         await settle()
-        let sidebar = try #require(descendants(NSTableView.self, in: host).first { $0.numberOfRows == 5 })
+        let sidebar = try #require(
+            descendants(NSTableView.self, in: host).first { $0.numberOfRows == LibraryDestination.allCases.count })
         sidebar.selectRowIndexes(IndexSet(integer: LibraryDestination.people.rawValue), byExtendingSelection: false)
         #expect(
             try await waitForMainActorTestCondition {

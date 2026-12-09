@@ -25,14 +25,19 @@ private final class WrittenStates: @unchecked Sendable {
         request.children[meeting] = UUID()
         request.state = .running
         try await controller.saveRebuild(request)
+        // Children are restored from the task journal, so the written request leaves them out.
+        let written = try String(contentsOf: controller.rebuildURL, encoding: .utf8)
+        #expect(!written.contains("children"))
         let resumed = QuickSearchController(directory: root, indexDirectory: root)
+        #expect(resumed.rebuildRequest?.children.isEmpty == true)
+        request.children = [:]
         #expect(resumed.rebuildRequest == request)
         request.state = .cancelled
         try await resumed.saveRebuild(request)
         let cancelled = QuickSearchController(directory: root, indexDirectory: root)
         #expect(cancelled.rebuildRequest?.id == request.id)
         #expect(cancelled.rebuildRequest?.isActive == false)
-        #expect(cancelled.rebuildRequest?.children == request.children)
+        #expect(cancelled.rebuildRequest == request)
         var early = SearchIndexRebuild()
         early.state = .cancelled
         #expect(early.progress == "Rebuild cancelled.")

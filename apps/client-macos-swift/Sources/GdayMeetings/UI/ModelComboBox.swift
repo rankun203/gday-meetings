@@ -78,3 +78,15 @@ struct ModelComboBox: NSViewRepresentable {
         }
     }
 }
+
+/// A model's price below where it is chosen. The source and retrieval date are in the tooltip,
+/// because they matter only when checking the figures.
+struct ModelPriceText: View {
+    let price: ModelPrice
+
+    var body: some View {
+        Text(price.perMillionText()).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            .help(price.sourceText())
+            .accessibilityLabel(price.accessibilityText())
+    }
+}

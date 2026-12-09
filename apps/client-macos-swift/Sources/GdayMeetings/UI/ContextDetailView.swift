@@ -177,7 +177,7 @@ struct ContextDetailView: View {
             recordingID: store.recordingID, isFinalizing: store.isFinalizingRecording,
             playingID: playback.meetingID, isPlaying: playback.isPlaying,
             canPlay: !recordingActive && !playback.isPlaybackBlocked,
-            archiveStatuses: store.archiveStatuses,
+            archiveStatuses: store.archiveStatuses, deletingIDs: store.deletingMeetingIDs,
             viewportChanged: { loader.observe($0, index: store.libraryIndex, personID: personID, tagID: tagID) },
             play: { id in
                 playback.requestPlayback(

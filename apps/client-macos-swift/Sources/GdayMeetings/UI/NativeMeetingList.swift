@@ -12,6 +12,8 @@ struct NativeMeetingList: NSViewRepresentable {
     var isPlaying: Bool
     var canPlay: Bool
     var archiveStatuses: [UUID: MeetingArchiveStatus]
+    /// Meetings waiting to move to the Trash.
+    var deletingIDs: Set<UUID> = []
     var displaySummaryTitle = true
     var viewportChanged: (MeetingViewport) -> Void
     var play: (UUID) -> Void
@@ -133,7 +135,7 @@ struct NativeMeetingList: NSViewRepresentable {
             let appearanceChanged =
                 parent.recordingID != value.recordingID || parent.isFinalizing != value.isFinalizing
                 || parent.playingID != value.playingID || parent.isPlaying != value.isPlaying
-                || parent.archiveStatuses != value.archiveStatuses
+                || parent.archiveStatuses != value.archiveStatuses || parent.deletingIDs != value.deletingIDs
             parent = value
             updating = true
             if changed, var changedRows {
@@ -255,7 +257,7 @@ struct NativeMeetingList: NSViewRepresentable {
             }
             cell.configure(
                 entry, symbol: symbol, status: status, color: color, archive: parent.archiveStatuses[entry.id],
-                displaySummaryTitle: parent.displaySummaryTitle)
+                displaySummaryTitle: parent.displaySummaryTitle, isDeleting: parent.deletingIDs.contains(entry.id))
             return cell
         }
         func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -282,7 +284,7 @@ struct NativeMeetingList: NSViewRepresentable {
             if let open = parent.open {
                 open(id)
             }
-            else if parent.canPlay {
+            else if parent.canPlay, !parent.deletingIDs.contains(id) {
                 parent.play(id)
             }
         }
@@ -320,6 +322,7 @@ struct NativeMeetingList: NSViewRepresentable {
         func menu(row: Int) -> NSMenu? {
             guard rows.indices.contains(row) else { return nil }
             let entry = rows[row]
+            let deleting = parent.deletingIDs.contains(entry.id)
             let menu = NSMenu()
             if parent.open != nil {
                 let item = NSMenuItem(title: "Open Meeting", action: #selector(openItem(_:)), keyEquivalent: "")
@@ -331,7 +334,7 @@ struct NativeMeetingList: NSViewRepresentable {
                 let item = NSMenuItem(title: "Play", action: #selector(playItem(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = entry.id
-                item.isEnabled = parent.canPlay
+                item.isEnabled = parent.canPlay && !deleting
                 menu.addItem(item)
             }
             let reveal = NSMenuItem(title: "Reveal in Finder", action: #selector(revealItem(_:)), keyEquivalent: "")
@@ -341,11 +344,12 @@ struct NativeMeetingList: NSViewRepresentable {
             let export = NSMenuItem(title: "Export Meeting…", action: #selector(exportItem(_:)), keyEquivalent: "")
             export.target = self
             export.representedObject = entry.id
+            export.isEnabled = !deleting
             menu.addItem(export)
             let delete = NSMenuItem(title: "Move to Trash…", action: #selector(deleteItem(_:)), keyEquivalent: "")
             delete.target = self
             delete.representedObject = entry.id
-            delete.isEnabled = parent.recordingID != entry.id
+            delete.isEnabled = parent.recordingID != entry.id && !deleting
             menu.addItem(delete)
             menu.autoenablesItems = false
             return menu
@@ -363,7 +367,9 @@ struct NativeMeetingList: NSViewRepresentable {
             if let id = item.representedObject as? UUID { parent.export(id) }
         }
         func requestDeletion(row: Int) {
-            guard rows.indices.contains(row), rows[row].id != parent.recordingID else { return }
+            guard rows.indices.contains(row), rows[row].id != parent.recordingID,
+                !parent.deletingIDs.contains(rows[row].id)
+            else { return }
             parent.delete(rows[row].id)
         }
         @objc private func deleteItem(_ item: NSMenuItem) {
@@ -458,6 +464,7 @@ final class MeetingNativeCell: NSTableCellView {
     private let summaryLabel = NSTextField(wrappingLabelWithString: "")
     private let statusImage = NSImageView()
     private let archiveImage = NSImageView()
+    private let deletingIndicator = NSProgressIndicator()
     override var isFlipped: Bool { true }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -470,12 +477,18 @@ final class MeetingNativeCell: NSTableCellView {
         dateLabel.lineBreakMode = .byTruncatingTail
         summaryLabel.maximumNumberOfLines = 1
         summaryLabel.lineBreakMode = .byTruncatingTail
-        for view in [titleLabel, dateLabel, summaryLabel, statusImage, archiveImage] as [NSView] { addSubview(view) }
+        deletingIndicator.style = .spinning
+        deletingIndicator.controlSize = .small
+        deletingIndicator.isDisplayedWhenStopped = false
+        deletingIndicator.setAccessibilityLabel("Moving to Trash")
+        for view in [titleLabel, dateLabel, summaryLabel, statusImage, archiveImage, deletingIndicator] as [NSView] {
+            addSubview(view)
+        }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func configure(
         _ entry: MeetingListEntry, symbol: String?, status: String, color: NSColor, archive: MeetingArchiveStatus?,
-        displaySummaryTitle: Bool = true
+        displaySummaryTitle: Bool = true, isDeleting: Bool = false
     ) {
         titleLabel.stringValue = entry.title
         dateLabel.stringValue =
@@ -485,7 +498,15 @@ final class MeetingNativeCell: NSTableCellView {
         summaryLabel.isHidden = summaryLabel.stringValue.isEmpty
         statusImage.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: status) }
         statusImage.contentTintColor = color
-        statusImage.isHidden = symbol == nil
+        // A pending move to the Trash replaces the playback status in the same place.
+        statusImage.isHidden = symbol == nil || isDeleting
+        deletingIndicator.isHidden = !isDeleting
+        if isDeleting {
+            deletingIndicator.startAnimation(nil)
+        }
+        else {
+            deletingIndicator.stopAnimation(nil)
+        }
         archiveImage.image = archive.flatMap {
             NSImage(systemSymbolName: $0.symbol, accessibilityDescription: $0.accessibilityText)
         }
@@ -498,8 +519,10 @@ final class MeetingNativeCell: NSTableCellView {
         super.layout()
         let inset: CGFloat = 8
         let width = max(0, bounds.width - inset * 2)
-        titleLabel.frame = NSRect(x: inset, y: 5, width: width - (statusImage.isHidden ? 0 : 22), height: 18)
+        let hasStatus = !statusImage.isHidden || !deletingIndicator.isHidden
+        titleLabel.frame = NSRect(x: inset, y: 5, width: width - (hasStatus ? 22 : 0), height: 18)
         statusImage.frame = NSRect(x: bounds.width - inset - 16, y: 6, width: 16, height: 16)
+        deletingIndicator.frame = statusImage.frame
         dateLabel.frame = NSRect(x: inset, y: 25, width: width - (archiveImage.isHidden ? 0 : 20), height: 14)
         archiveImage.frame = NSRect(x: bounds.width - inset - 16, y: 24, width: 16, height: 16)
         summaryLabel.frame = NSRect(x: inset, y: 43, width: width, height: max(0, bounds.height - 49))

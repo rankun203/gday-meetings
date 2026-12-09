@@ -3,7 +3,13 @@ import Foundation
 
 /// Window-local state survives destination replacement without retaining hidden views.
 @MainActor final class LibraryWorkspaceState: ObservableObject {
-    @Published var meetingTab = 0
+    /// Not published here: only the toolbar tabs and the meeting detail observe it,
+    /// so switching tabs doesn't evaluate the whole library window.
+    let meetingTabs = MeetingTabSelection()
+    var meetingTab: Int {
+        get { meetingTabs.tab }
+        set { meetingTabs.tab = newValue }
+    }
     private var meetingID: UUID?
     let meetingViewport = NativeListViewport()
     let tasks = TaskQueueSession()
@@ -15,6 +21,10 @@ import Foundation
         meetingID = id
         meetingTab = 0
     }
+}
+
+@MainActor final class MeetingTabSelection: ObservableObject {
+    @Published var tab = 0
 }
 
 /// Scroll updates do not publish SwiftUI invalidations. Each list retains one anchor.

@@ -65,7 +65,7 @@ struct SummarizationProviderView: View {
         }
         .formStyle(.grouped)
         .task(id: target.endpoint + "\n" + target.model) {
-            let id = store.modelListID(for: target)
+            let id = store.modelListID(for: draft)
             models =
                 store.providerModelCache.entry(
                     providerID: id, fingerprint: ProviderModelList.fingerprint(endpoint: target.endpoint))?.value ?? []
@@ -76,12 +76,23 @@ struct SummarizationProviderView: View {
     private var imageInputDescription: String {
         let saved = drafts.imageInput(for: draft, in: store.settings)
         if target.model.isEmpty { return "Choose a model to set its image support." }
-        switch SummaryImageSupport.resolve(saved: saved, model: target.model, models: models) {
+        let resolution = SummaryImageSupport.resolution(
+            saved: saved, learned: store.settings.listFact(for: draft)?.learnedImageSupport, model: target.model,
+            models: models)
+        // Automatic results name where they came from, so a wrong one can be traced and corrected.
+        let source =
+            switch resolution?.source {
+            case .endpoint: " Detected from the endpoint’s model list."
+            case .priceList: " Detected from the LiteLLM model list."
+            case .choice, nil: ""
+            }
+        switch resolution?.supported {
         case true:
             return
                 "Summaries include images from Notes, resized to at most 2,400 pixels. Up to 20 images, totaling 20 MB before encoding, are sent to \(target.model)."
+                + source
         case false:
-            return "Summaries include Notes text only. Images aren’t sent to \(target.model)."
+            return "Summaries include Notes text only. Images aren’t sent to \(target.model)." + source
         case nil:
             return
                 "Image support for \(target.model) is unknown. For notes with images, choose Supports Images if the model accepts them, or Text Only to omit them."

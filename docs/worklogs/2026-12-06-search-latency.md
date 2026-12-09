@@ -31,7 +31,7 @@ Indexing already keeps the index current. The library monitor calls `scheduleSea
 ## Technical debt
 
 - Displayed passages come from index metadata. While indexing is deferred (recording, notes editing, stopped indexing), a changed transcript can show its previous excerpt and timestamps until reindexing. Accepted per the user's decision that reindexing follows file changes; remediation if needed: validate displayed transcript windows against current segments.
-- Tag-only edits do not change the content fingerprint, so an excluded tag added in the app may not reach the semantic tag table until the meeting is reindexed for another reason. This predates the change (the old check compared the same fingerprint). Remediation: include tags in the indexed revision or update semantic tags directly on tag edits.
+- Tag-only edits do not change the content fingerprint, so an excluded tag added in the app may not reach the semantic tag table until the meeting is reindexed for another reason. This predates the change (the old check compared the same fingerprint). Remediation: include tags in the indexed revision or update semantic tags directly on tag edits. **Resolved:** the fingerprint already included tags; a regression test now covers tag edit to filter. See [2026-12-07-tech-debt-fixes](2026-12-07-tech-debt-fixes.md).
 
 ## Notes
 

@@ -10,10 +10,15 @@ struct SearchIndexRebuild: Codable, Equatable, Sendable {
     var modelSpace: String?
     // A set keeps membership checks constant-time; it encodes as the same JSON array.
     var meetings: Set<UUID>?
+    /// The queued task for each meeting. Memory only: every indexing scan restores it from the task
+    /// journal (`refreshSearchIndexRebuild`) before admitting work, so writes stay small.
     var children: [UUID: UUID] = [:]
     var finished = 0
     var failed = 0
     var cancelled = 0
+    private enum CodingKeys: String, CodingKey {
+        case id, state, modelSpace, meetings, finished, failed, cancelled
+    }
     var isActive: Bool { state == .requested || state == .running }
     var progressDetails: TaskProgress {
         TaskProgress(

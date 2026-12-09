@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum MeetingContentTab: Int {
+enum MeetingContentTab: Int, CaseIterable {
     case transcript, notes, summary
 }
 
@@ -16,6 +16,7 @@ struct MeetingDetailView: View {
     @ViewState private var localTab = 0
     @ViewState private var showsDetails = false
     @ViewState private var showsSummaryHistory = false
+    @ViewState private var visitedTabs: Set<Int> = []
     private var tab: Int {
         get { retainedTab?.wrappedValue ?? localTab }
         nonmutating set {
@@ -98,11 +99,32 @@ struct MeetingDetailView: View {
                     MeetingContentTabs(selection: Binding(get: { tab }, set: { tab = $0 }))
                 }
                 GeometryReader { viewport in
-                    meetingContent(meeting, tab: tab)
-                        .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+                    ZStack(alignment: .topLeading) {
+                        ForEach(MeetingContentTab.allCases, id: \.rawValue) { candidate in
+                            let shown = candidate.rawValue == tab
+                            if shown || (visitedTabs.contains(candidate.rawValue) && keepsMounted(candidate)) {
+                                meetingContent(meeting, tab: candidate.rawValue)
+                                    .modifier(MeetingTabVisibility(shown: shown))
+                            }
+                        }
+                    }
+                    .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
                 }
+                .onChange(of: tab, initial: true) { _, value in visitedTabs.insert(value) }
             }
         }.padding(.horizontal, AppTheme.contentInset).padding(.top, AppTheme.contentSpacing).padding(.bottom, 16)
+    }
+
+    /// Rebuilding a saved transcript or summary costs a table and a full render on every
+    /// switch, so they stay mounted once visited. Notes is rebuilt so its Read/Edit mode
+    /// and editing session follow entering and leaving the tab. The live transcript is
+    /// rebuilt so hidden recording updates don't run.
+    private func keepsMounted(_ tab: MeetingContentTab) -> Bool {
+        switch tab {
+        case .transcript: store.recordingID != meetingID
+        case .notes: false
+        case .summary: true
+        }
     }
 
     private func meetingHeader(_ meeting: Meeting) -> some View {
@@ -345,6 +367,32 @@ private struct SummaryReadingView: View {
             emptyMessage: draft != nil
                 ? "Writing summary…" : "No summary yet. Choose Generate Summary to create one.",
             changed: draft == nil ? changed : nil)
+    }
+}
+
+/// A mounted tab that isn't selected takes no input and isn't read by VoiceOver.
+/// AppKit content hides its views through `meetingContentHidden`, which also removes
+/// them from the key view loop and resigns first responder.
+private struct MeetingTabVisibility: ViewModifier {
+    let shown: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(shown)
+            .accessibilityHidden(!shown)
+            .disabled(!shown)
+            .environment(\.meetingContentHidden, !shown)
+    }
+}
+
+private struct MeetingContentHiddenKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var meetingContentHidden: Bool {
+        get { self[MeetingContentHiddenKey.self] }
+        set { self[MeetingContentHiddenKey.self] = newValue }
     }
 }
 

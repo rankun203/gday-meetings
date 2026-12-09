@@ -229,6 +229,20 @@ import Testing
         #expect(session.error != nil)
         #expect(!session.isLoading)
         #expect(session.query == "Planning")
+        #expect(session.status == nil)
+    }
+
+    @Test func providerPreparationFailureEndsTheSearchingStatus() async throws {
+        let session = LibrarySearchSession()
+        #expect(
+            session.submit("Planning", mode: .semantic) {
+                throw ServiceError("Synthetic model unavailable")
+            })
+        #expect(session.status == "Searching…")
+        for _ in 0..<200 where session.isLoading { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(!session.isLoading)
+        #expect(session.error == "Synthetic model unavailable")
+        #expect(session.status == nil)
     }
 }
 

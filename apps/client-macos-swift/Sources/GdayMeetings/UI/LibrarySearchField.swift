@@ -39,8 +39,6 @@ struct LibrarySearchField: View {
     var menuItems: () -> [SearchProviderMenuItem] = { [SearchProviderMenuItem(choice: .quick)] }
     var selectProvider: (SearchProviderChoice) -> Void = { _ in }
     var openSearchSettings: () -> Void = {}
-    /// System uptime when a Smart Search started; the accent strip shows progress while it runs.
-    var searchingSince: TimeInterval? = nil
     var activate: () -> Void
     var submit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -48,11 +46,9 @@ struct LibrarySearchField: View {
     var body: some View {
         NativeLibrarySearchField(
             text: $text, focused: $focused,
-            loading: controller.isLoading || searchingSince != nil,
-            stage: searchingSince != nil ? "Smart Search is searching." : controller.loadingStage,
-            startedAt: searchingSince ?? controller.loadingStartedAt,
-            // A typical Smart Search takes several seconds; the strip eases toward the end meanwhile.
-            duration: searchingSince != nil ? 12 : controller.loadingDuration, ready: controller.isReady,
+            // The strip shows only Quick Search model loading; Smart Search shows its own steps.
+            loading: controller.isLoading, stage: controller.loadingStage,
+            startedAt: controller.loadingStartedAt, duration: controller.loadingDuration, ready: controller.isReady,
             reduceMotion: reduceMotion, provider: provider, listed: listed, menuItems: menuItems,
             selectProvider: selectProvider,
             openSearchSettings: openSearchSettings, activate: activate, submit: submit

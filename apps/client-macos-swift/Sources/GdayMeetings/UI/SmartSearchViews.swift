@@ -53,7 +53,7 @@ struct SmartSearchSteps: View {
             }
             else if !progress.steps.isEmpty {
                 DisclosureGroup(isExpanded: $model.stepsExpanded) {
-                    SmartSearchExpandedSteps(steps: progress.expandedSteps).padding(.top, 2)
+                    SmartSearchExpandedSteps(steps: progress.expandedSteps, usage: progress.usage).padding(.top, 2)
                 } label: {
                     Text(model.stepsExpanded ? "Hide Steps" : "Show Steps").foregroundStyle(.secondary)
                 }
@@ -88,50 +88,76 @@ private struct SmartSearchStepList: View {
 
 /// Every step of a finished run, in a scroll area of bounded height so a long run never pushes
 /// the results out of the window. Rows are laid out lazily, so resizing lays out only visible rows.
+/// The run's model, tokens and cost end the list.
 private struct SmartSearchExpandedSteps: View {
     let steps: [SmartSearchStep]
+    let usage: AgentUsage?
     static let maxHeight: CGFloat = 260
     /// A row and its spacing, to fit the area to a short run.
     static let rowHeight: CGFloat = 23
+
+    /// A failed row's error adds up to two lines under it.
+    static let errorHeight: CGFloat = 34
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(steps) { SmartSearchStepRow(step: $0) }
+                if let usage { SmartSearchRunDetailsRow(usage: usage) }
             }
             .padding(.leading, 4)
             .padding(.trailing, 12)
         }
-        .frame(height: min(Self.maxHeight, CGFloat(steps.count) * Self.rowHeight))
+        .frame(height: min(Self.maxHeight, contentHeight))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Search Steps")
     }
+
+    private var contentHeight: CGFloat {
+        let rows = CGFloat(steps.count + (usage == nil ? 0 : 1)) * Self.rowHeight
+        return rows + CGFloat(steps.filter { $0.error != nil }.count) * Self.errorHeight
+    }
 }
+
+/// The status and symbol columns of step rows, with their spacing, so secondary lines align with titles.
+private let stepTitleInset: CGFloat = 16 + 8 + 18 + 8
 
 private struct SmartSearchStepRow: View {
     let step: SmartSearchStep
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(spacing: 8) {
-            status.frame(width: 16, height: 16)
-            Image(systemName: step.symbol).foregroundStyle(.secondary).frame(width: 18)
-            HStack(spacing: 0) {
-                Text(step.title).lineLimit(1).truncationMode(.middle).layoutPriority(1)
-                if let detail = step.detail {
-                    Text(" · " + detail).lineLimit(1).truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                status.frame(width: 16, height: 16)
+                Image(systemName: step.symbol).foregroundStyle(.secondary).frame(width: 18)
+                HStack(spacing: 0) {
+                    Text(step.title).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                    if let detail = step.detail {
+                        Text(" · " + detail).lineLimit(1).truncationMode(.tail)
+                    }
+                }
+                Spacer(minLength: 12)
+                if let trailing = step.trailingText {
+                    Text(trailing).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                        .contentTransition(reduceMotion ? .identity : .numericText())
                 }
             }
-            .help([step.title, step.detail].compactMap { $0 }.joined(separator: " · "))
-            Spacer(minLength: 12)
-            if let trailing = step.trailingText {
-                Text(trailing).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-                    .contentTransition(reduceMotion ? .identity : .numericText())
+            // The whole line, including the trailing reason, shows the tooltip: a turn's tokens and
+            // cost, the full text of a query or file the row may cut off, or a failed row's error.
+            .contentShape(Rectangle())
+            .help(step.help() ?? "")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(step.accessibilityText)
+            if let error = step.error {
+                // Visible and selectable, so the error can be read and copied without a tooltip.
+                Text(error).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                    .padding(.leading, stepTitleInset)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityHidden(true)
             }
         }
         .font(.body)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(step.accessibilityText)
     }
 
     @ViewBuilder private var status: some View {
@@ -159,6 +185,21 @@ private struct SmartSearchStepRow: View {
         case .failed: .orange
         case .stopped: .secondary
         }
+    }
+}
+
+/// The model a run used, its tokens and, when known for the whole run, its cost: plain
+/// secondary text aligned with step titles.
+private struct SmartSearchRunDetailsRow: View {
+    let usage: AgentUsage
+
+    var body: some View {
+        Text(usage.summaryText()).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+            .truncationMode(.middle)
+            .padding(.leading, stepTitleInset)
+            .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
+            .font(.body)
+            .accessibilityLabel(usage.accessibilityText())
     }
 }
 
@@ -213,7 +254,9 @@ struct SmartSearchAnswerView: View {
             }
             .padding(AppTheme.contentInset)
             Divider()
-            content
+            // Every state fills the space below the header; an empty state that sizes to fit
+            // would let the column center the header with it.
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Answer")
@@ -241,10 +284,9 @@ struct SmartSearchAnswerView: View {
                 Text("Writing answer…").foregroundStyle(.secondary)
                 // Static placeholder lines: no shimmer in any mode.
                 Text("A short lead sentence about the meetings found.")
-                Text("Meeting title")
-                Text("One or two sentences from the cited passages of this meeting.")
-                Text("Meeting title")
-                Text("One or two sentences from the cited passages.")
+                Text("A few words from a passage")
+                Text("A few more words")
+                Text("A few words from another passage")
             }
             .redacted(reason: .placeholder)
             .padding(AppTheme.contentInset)
@@ -274,9 +316,11 @@ struct SmartSearchAnswerView: View {
             message("Stopped before an answer was written.")
         case .limit(let kind):
             message("\(kind.title) reached before an answer was written.")
-        case .failed:
+        case .failed(let message):
             ContentUnavailableView {
                 Label("Couldn’t write an answer.", systemImage: "exclamationmark.circle")
+            } description: {
+                Text(message).textSelection(.enabled)
             } actions: {
                 Button("Try Again", action: retry)
             }
@@ -290,6 +334,7 @@ struct SmartSearchAnswerView: View {
             switch ending {
             case .stopped: .incomplete("Stopped before the answer was finished.")
             case .limit(let kind): .incomplete("\(kind.title) reached before the answer was finished.")
+            case .failed(let message): .incomplete("Smart Search couldn’t finish the answer. " + message)
             default: .incomplete("Smart Search couldn’t finish the answer.")
             }
         default: .final
@@ -316,8 +361,10 @@ struct SmartSearchAnswerContent: View {
     let play: (SearchDisplayResult) -> Void
     let navigate: (SearchDisplayResult) -> Void
 
+    private var several: Bool { answer.citesSeveralMeetings }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             if case .incomplete(let note) = state {
                 Label(note, systemImage: "exclamationmark.circle")
                     .font(.callout).foregroundStyle(.secondary)
@@ -325,31 +372,29 @@ struct SmartSearchAnswerContent: View {
             if !answer.lead.isEmpty {
                 SmartSearchMarkdownText(markdown: answer.lead)
             }
-            ForEach(answer.points) { point in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(point.title).font(.callout.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                            .help(point.title)
-                        Spacer(minLength: 8)
-                        if let date = point.date {
-                            Text(date, format: .dateTime.day().month(.abbreviated).year())
-                                .font(.caption).foregroundStyle(.secondary)
+            // A compact list: each item's chips carry its meetings, so items need no headings.
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(answer.points) { point in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•").foregroundStyle(.secondary).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 4) {
+                            SmartSearchMarkdownText(markdown: point.text)
+                            SmartSearchFlowLayout(spacing: 6) {
+                                ForEach(point.citations) { citation in
+                                    SmartSearchCitationButton(
+                                        citation: citation, showsDate: several,
+                                        missing: missingMeetings.contains(citation.meetingID),
+                                        meetingName: summaryTitles[citation.meetingID] ?? citation.title, open: open,
+                                        play: play, navigate: navigate
+                                    )
+                                    .transition(.opacity)
+                                }
+                            }
                         }
                     }
-                    SmartSearchMarkdownText(markdown: point.text)
-                    SmartSearchFlowLayout(spacing: 6) {
-                        ForEach(point.citations) { citation in
-                            SmartSearchCitationButton(
-                                citation: citation, point: point, missing: missingMeetings.contains(point.meetingID),
-                                meetingName: summaryTitles[point.meetingID] ?? point.title, open: open, play: play,
-                                navigate: navigate
-                            )
-                            .transition(.opacity)
-                        }
-                    }
+                    .accessibilityElement(children: .contain)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
                 }
-                .accessibilityElement(children: .contain)
-                .transition(.opacity.combined(with: .move(edge: .top)))
             }
             VStack(alignment: .leading, spacing: 4) {
                 if state == .draft {
@@ -378,7 +423,8 @@ struct SmartSearchAnswerContent: View {
 
 private struct SmartSearchCitationButton: View {
     let citation: SmartSearchAnswer.Citation
-    let point: SmartSearchAnswer.Point
+    /// The answer cites several meetings, so the chip names its meeting's date.
+    let showsDate: Bool
     let missing: Bool
     /// The title extracted from the meeting's summary, or the meeting title.
     let meetingName: String
@@ -391,10 +437,10 @@ private struct SmartSearchCitationButton: View {
     /// Opens like a result row: the meeting dialog at the passage, playing from its start.
     private var result: SearchDisplayResult {
         SearchDisplayResult(
-            id: "citation:" + citation.id, meetingID: citation.meetingID, title: point.title, excerpt: "",
-            createdAt: point.date,
+            id: "citation:" + citation.id, meetingID: citation.meetingID, title: citation.title, excerpt: "",
+            createdAt: citation.date,
             passage: LibrarySearchResult(
-                id: 0, meetingID: citation.meetingID, title: point.title, createdAt: point.date ?? .distantPast,
+                id: 0, meetingID: citation.meetingID, title: citation.title, createdAt: citation.date ?? .distantPast,
                 kind: citation.kind, segmentID: citation.segmentID, start: citation.start, excerpt: "",
                 end: citation.end),
             audio: nil)
@@ -405,6 +451,7 @@ private struct SmartSearchCitationButton: View {
             open(result)
         } label: {
             HStack(spacing: 5) {
+                if showsDate, let date = citation.dateText() { Text(date + " ·") }
                 Image(systemName: timed ? "play.fill" : "doc.text").font(.system(size: 9, weight: .semibold))
                 Text(citation.label).monospacedDigit()
                 if let speaker = citation.speaker { SmartSearchSpeakerChip(speaker: speaker) }
@@ -437,10 +484,14 @@ private struct SmartSearchCitationButton: View {
     }
 
     private var accessibilityLabel: String {
-        guard timed, let start = citation.start else { return "\(meetingName), open \(citation.label.lowercased())" }
+        // When chips show dates, the spoken label names the date too, so recurring meetings with
+        // the same title stay distinct.
+        var meeting = meetingName
+        if showsDate, let date = citation.date { meeting += ", " + date.formatted(date: .long, time: .omitted) }
+        guard timed, let start = citation.start else { return "\(meeting), open \(citation.label.lowercased())" }
         let spoken = Duration.seconds(start).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide))
         let speaker = citation.speaker.map { ", \($0.name) speaking" } ?? ""
-        return "\(meetingName), play from \(spoken)\(speaker)"
+        return "\(meeting), play from \(spoken)\(speaker)"
     }
 }
 

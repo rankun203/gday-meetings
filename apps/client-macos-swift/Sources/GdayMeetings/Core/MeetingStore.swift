@@ -80,6 +80,8 @@ final class MeetingStore: ObservableObject {
     /// Model lists, keyed by connection (or by a provider with its own endpoint). Connections own no
     /// library folders, so lists stay in memory and are listed again after launch.
     lazy var providerModelCache = ProviderMetadataCache<[ProviderModel]>(directory: dataDirectory)
+    /// Retrieved only with a model list; see `retrieveModelList`.
+    lazy var modelPriceSource = ModelPriceSource()
     var providerKeys: [UUID: String] {
         Dictionary(settings.providers.map { ($0.id, $0.key) }, uniquingKeysWith: { first, _ in first })
     }
@@ -109,6 +111,13 @@ final class MeetingStore: ObservableObject {
         url: LibraryPaths(dataDirectory).tasks,
         indexURL: IndexPaths(indexDirectory).database)
     private var managedTaskWakeObserver: ManagedTaskWakeObserver?
+    private var recordingAutoStopObserver: RecordingAutoStopObserver?
+    /// Set while an automatic stop runs, so a lock and a sleep together stop once.
+    private var recordingAutoStop: RecordingAutoStopReason?
+    /// A lock or sleep during a start, honored when that start ends with a recording.
+    private var pendingRecordingAutoStop: RecordingAutoStopReason?
+    /// Runs after a start suspends indexing, before capture begins. Tests replace it.
+    var recordingStartHook: (@MainActor () async -> Void)?
     /// Increments when the Mac begins to sleep. A run that sees a different value overlapped a sleep.
     private(set) var systemSleepGeneration: UInt64 = 0
     /// Set from sleep until a full wake. Dark wakes post no wake notification, so it stays set.
@@ -284,6 +293,7 @@ final class MeetingStore: ObservableObject {
     init(
         voiceLibraryLoading: VoiceLibraryStore.Loading = .deferred, dataDirectory: URL? = nil,
         workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        sessionNotifications: NotificationCenter = DistributedNotificationCenter.default(),
         powerSource: PowerSourceMonitor? = nil
     ) {
         self.voiceLibraryLoading = voiceLibraryLoading
@@ -381,6 +391,12 @@ final class MeetingStore: ObservableObject {
                 center: workspaceNotifications,
                 onSleep: { [weak self] in self?.systemWillSleep() },
                 onWake: { [weak self] in self?.systemDidWake() })
+            recordingAutoStopObserver = RecordingAutoStopObserver(
+                workspaceCenter: workspaceNotifications, sessionCenter: sessionNotifications,
+                onEvent: { [weak self] reason in
+                    guard let self else { return }
+                    Task { await self.stopRecordingAutomatically(reason) }
+                })
             do { try AgentGuides.ensure(directory: self.dataDirectory) }
             catch { errorMessage = "Couldn’t prepare the library’s AGENTS.md. \(error.localizedDescription)" }
         }
@@ -511,7 +527,8 @@ final class MeetingStore: ObservableObject {
     private var canonicalTail: Task<Bool, Never>?
     private var canonicalPending = 0
     private var canonicalRecoveryRequired = false
-    var deletingMeetingIDs = Set<UUID>()
+    /// Meetings waiting to move to the Trash. Their list rows show progress.
+    @Published var deletingMeetingIDs = Set<UUID>()
     var canonicalWriteHook: (@Sendable () throws -> Void)?
 
     func enqueueCanonical(_ operation: @escaping @MainActor () async -> Bool) async -> Bool {
@@ -788,7 +805,7 @@ final class MeetingStore: ObservableObject {
     }
 
     private func canReloadExternalMeeting(_ meeting: Meeting) -> Bool {
-        guard notesStorage.pending[meeting.id] == nil,
+        guard !notesStorage.hasUnsavedEdits(meeting.id),
             !backgroundJobs.contains(where: { $0.meetingID == meeting.id }), recordingID != meeting.id,
             let baseline = lastSavedLibrary.meetings.first(where: { $0.id == meeting.id })
         else { return false }
@@ -879,7 +896,7 @@ final class MeetingStore: ObservableObject {
         guard meetings.count > 24 else { return }
         let protected = Set(
             backgroundJobs.compactMap(\.meetingID) + [recordingID, id].compactMap { $0 }
-                + Array(notesStorage.pending.keys))
+                + Array(notesStorage.unsavedIDs))
         let candidates = meetings.filter { !protected.contains($0.id) && lastSavedLibrary.meetings.contains($0) }
         let ids = Set(candidates.prefix(meetings.count - 24).map(\.id))
         meetings.removeAll { ids.contains($0.id) }
@@ -1122,7 +1139,7 @@ final class MeetingStore: ObservableObject {
                 self.lastSavedLibrary.meetings.removeAll { $0.id == id }
                 self.meetingCatalog.removeAll { $0.id == id }
                 self.visibleMeetingIDs.removeAll { $0 == id }
-                await self.quickSearch.removeMeeting(id)
+                self.quickSearch.scheduleRemoval(id)
                 do { try await self.notesStorage.discard(id) }
                 catch {
                     self.errorMessage =
@@ -1325,6 +1342,10 @@ final class MeetingStore: ObservableObject {
         isStartingRecording = true
         defer {
             isStartingRecording = false
+            if let reason = pendingRecordingAutoStop {
+                pendingRecordingAutoStop = nil
+                if recordingID != nil { Task { await self.performAutomaticStop(reason) } }
+            }
             if recordingID == nil {
                 resumeSearchIndexingAfterRecording()
                 if voiceLibrary.isLoaded, !isPreparingToQuit, !isChangingLibrary {
@@ -1333,6 +1354,7 @@ final class MeetingStore: ObservableObject {
             }
         }
         await suspendSearchIndexingForRecording()
+        await recordingStartHook?()
         if voiceLibrary.isLoaded { voicePreparation.suspendForRecording() }
         recordingMeter.reset(
             RecordingLevels(
@@ -1540,6 +1562,34 @@ final class MeetingStore: ObservableObject {
             voicePreparation.resumeAfterRecording(directory: directory(for:))
         }
     }
+    /// Stop & Save for a screen lock or sleep, when its setting is on. A recording that is
+    /// still starting stops once it starts; one already finishing is left alone. Sleep
+    /// suspends the app mid-stop at worst: written audio stays in its files, and the stop
+    /// continues on wake.
+    func stopRecordingAutomatically(_ reason: RecordingAutoStopReason) async {
+        let enabled =
+            switch reason {
+            case .screenLocked: settings.stopRecordingOnScreenLock
+            case .systemSleep: settings.stopRecordingOnSleep
+            }
+        guard enabled, !isPreparingToQuit else { return }
+        if isStartingRecording {
+            // The start owns the outcome: it stops a recording it creates, or drops this.
+            // A start waiting on a permission prompt ends without a recording.
+            if pendingRecordingAutoStop == nil { pendingRecordingAutoStop = reason }
+            RecordingPermissions.cancelPendingStart()
+            return
+        }
+        await performAutomaticStop(reason)
+    }
+    private func performAutomaticStop(_ reason: RecordingAutoStopReason) async {
+        guard recordingAutoStop == nil, recordingID != nil, !isFinalizingRecording, !captureTransition else { return }
+        recordingAutoStop = reason
+        defer { recordingAutoStop = nil }
+        await stopRecording()
+        // The notice leads; a problem saving the recording follows as the alert's detail.
+        errorMessage = [reason.message, errorMessage].compactMap { $0 }.joined(separator: " ")
+    }
     func finalizeRecordingAudio(id: UUID, format: RecordingFormat) async throws {
         guard canSave, format != .wav else { return }
         guard await ensureMeetingLoaded(id: id) else {
@@ -1612,6 +1662,9 @@ final class MeetingStore: ObservableObject {
         let wasWritable = canSave
         canSave = false
         let saved = await flushCanonicalWrites()
+        // A deletion that waited behind those writes schedules its search-index cleanup only
+        // now, after Quick Search shut down; wait for it so quitting leaves no stale rows.
+        await quickSearch.awaitRemovals()
         let notesSaved: Bool
         do {
             try await notesStorage.flushAll()

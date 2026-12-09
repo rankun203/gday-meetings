@@ -2,10 +2,10 @@
 
 Usage: uv run --no-project python experiments/agent-search/score.py <run-dir> [<run-dir> ...]
 A run dir holds one folder per model with one JSON file per query (written by the Swift harness).
-`--spend` prints the total cost of every run under tmp/agent-core/eval/runs.
+`--spend` prints the total cost of every run under the evaluation folder's runs/.
 
-AGENT_EVAL_DIR and AGENT_EVAL_QUERIES point the scorer at another evaluation, such as a private
-library copy. Queries with `grades` ({meeting folder: 1-3}) are scored with graded relevance.
+Default evaluation: the private Smart Search dataset in experiments/agent-search/private when it
+exists, else the retired synthetic library. AGENT_EVAL_DIR and AGENT_EVAL_QUERIES select another one. Queries with `grades` ({meeting folder: 1-3}) are scored with graded relevance.
 """
 
 import json
@@ -19,8 +19,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-EVAL = Path(os.environ.get("AGENT_EVAL_DIR", ROOT / "tmp/agent-core/eval"))
-QUERIES = Path(os.environ.get("AGENT_EVAL_QUERIES", HERE / "queries.json"))
+# The private Smart Search dataset is the default when present (it is git-ignored, so a fresh
+# checkout falls back to the retired synthetic library).
+PRIVATE = HERE / "private"
+_default_eval = PRIVATE if (PRIVATE / "queries.json").exists() else ROOT / "tmp/agent-core/eval"
+EVAL = Path(os.environ.get("AGENT_EVAL_DIR", _default_eval))
+QUERIES = Path(os.environ.get("AGENT_EVAL_QUERIES",
+                              EVAL / "queries.json" if (EVAL / "queries.json").exists() else HERE / "queries.json"))
 LIMIT_FALLBACK = os.environ.get("AGENT_EVAL_LIMIT_FALLBACK") == "1"
 
 # USD per 1M tokens: input, cached input, output. Standard tier, from
@@ -125,7 +130,8 @@ def score_graded(run_dir, queries):
             gold, relevant = gold_sets(query)
             found = candidates(record, folders)
             entry = {"id": record["id"], "category": query["category"], "lang": query.get("lang", ""),
-                     "time": query.get("timeSensitive", False), "cost": cost(record), "turns": record["turns"],
+                     "time": query.get("timeSensitive", False), "tier": query.get("tier", ""),
+                     "source": query.get("source", ""), "cost": cost(record), "turns": record["turns"],
                      "calls": record["toolCalls"], "input": record["inputTokens"], "output": record["outputTokens"],
                      "seconds": record["seconds"], "ending": record["ending"], "found": found, "gold": gold,
                      "first": record.get("firstResultSeconds"), "glance": record.get("firstGlanceSeconds"),
@@ -317,7 +323,7 @@ if __name__ == "__main__":
         rows = score(run)
         if any("ndcg@5" in e for per in rows.values() for e in per):
             print(f"## {Path(run).name}\n\n{graded_table(rows)}\n\n{latency_table(rows)}\n\n{context_table(rows)}\n\n"
-                  f"{breakdown(rows, 'category')}\n\n"
+                  f"{breakdown(rows, 'tier')}\n\n{breakdown(rows, 'source')}\n\n{breakdown(rows, 'category')}\n\n"
                   f"{breakdown(rows, 'lang')}\n\n{breakdown(rows, 'time')}\n\nMisses:\n{misses(rows)}\n")
             continue
         print(f"## {Path(run).name}\n\n{table(rows)}\n\nMRR (or empty rate for no-answer) by category:\n\n{categories(rows)}\n\nMisses:\n{misses(rows)}\n")

@@ -91,7 +91,7 @@ The first parallel version split rows by indexing `Data` byte by byte. In the de
 ## Technical debt
 
 - **Parallel decoding uses `DispatchQueue.concurrentPerform`** inside a synchronous reader. It blocks the calling worker thread while the decode runs, which is acceptable for bounded CPU work but is outside Swift concurrency's cooperative pool accounting. If transcript reading becomes asynchronous, use a task group instead.
-- **The disk-write scope is derived in `performCanonicalSave`.** A future writer that changes meeting folders outside `performCanonicalSave` must register itself the same way, or cold reads will not wait for it. Notes saves and other per-meeting writers outside the canonical queue were not covered by `flushCanonicalWrites` before either.
+- **The disk-write scope is derived in `performCanonicalSave`.** A future writer that changes meeting folders outside `performCanonicalSave` must register itself the same way, or cold reads will not wait for it. Notes saves and other per-meeting writers outside the canonical queue were not covered by `flushCanonicalWrites` before either. **Audited:** no unregistered writer exists; per-meeting writers outside the canonical queue keep their meeting protected from eviction. See [2026-12-07-tech-debt-fixes](2026-12-07-tech-debt-fixes.md).
 - **Abandoned reads still run to completion.** With faster decoding this costs tens of milliseconds at most. Making the reader cancellable would need cancellation checks in `TranscriptStorage`.
 
 ## Notes

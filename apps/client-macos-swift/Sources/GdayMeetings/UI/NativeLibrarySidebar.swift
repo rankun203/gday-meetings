@@ -1,11 +1,15 @@
 import AppKit
 import SwiftUI
 
+/// Search comes first: it spans every other destination, as in the Music and TV sidebars.
 enum LibraryDestination: Int, CaseIterable, Hashable {
-    case meetings, people, tags, tasks, agents
-    var title: String { ["Meetings", "People", "Tags", "Tasks", "Agents"][rawValue] }
+    case search, meetings, people, tags, tasks, agents
+    var title: String { ["Search", "Meetings", "People", "Tags", "Tasks", "Agents"][rawValue] }
     var symbol: String {
-        ["waveform", "person.2", "tag", "list.bullet.rectangle", "bubble.left.and.text.bubble.right"][rawValue]
+        [
+            "magnifyingglass", "waveform", "person.2", "tag", "list.bullet.rectangle",
+            "bubble.left.and.text.bubble.right",
+        ][rawValue]
     }
 }
 

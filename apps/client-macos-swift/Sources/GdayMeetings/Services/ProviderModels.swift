@@ -4,6 +4,47 @@ struct ProviderModel: Codable, Equatable, Identifiable {
     let id: String
     let name: String?
     var inputModalities: [String]? = nil
+    /// Set when the list is retrieved; see `ModelPriceList`.
+    var price: ModelPrice? = nil
+    /// Image support from the price list (LiteLLM's `supports_vision`), set with the price.
+    var listImageSupport: Bool? = nil
+    /// The price and image support were looked up in a freshly retrieved price list, so nil means
+    /// the list has none. False when they were carried over or never checked.
+    var priceChecked = false
+
+    // `priceChecked` describes this session's retrieval, so it is never encoded or decoded.
+    enum CodingKeys: String, CodingKey {
+        case id, name, inputModalities, price, listImageSupport
+    }
+}
+
+/// The model list a pane shows, tagged with the list it came from (list owner and endpoint), so a
+/// list or price for one endpoint is never shown for another while a replacement loads or fails.
+struct DisplayedModelList: Equatable {
+    private(set) var identity: String?
+    private(set) var models: [ProviderModel] = []
+
+    static func identity(listID: UUID, endpoint: String) -> String {
+        listID.uuidString + "|" + ProviderModelList.fingerprint(endpoint: endpoint)
+    }
+
+    /// Starts showing the list for `identity`, clearing a list that belongs to another.
+    mutating func begin(_ identity: String) {
+        guard identity != self.identity else { return }
+        self.identity = identity
+        models = []
+    }
+
+    /// Shows a retrieved list, unless the pane has moved on to another list meanwhile.
+    mutating func show(_ models: [ProviderModel], for identity: String) {
+        guard identity == self.identity else { return }
+        self.models = models
+    }
+
+    /// The listed model when this list is the one for `identity`; nil otherwise.
+    func model(_ id: String, identity: String) -> ProviderModel? {
+        identity == self.identity ? models.first { $0.id == id } : nil
+    }
 }
 
 /// Reads an OpenAI-compatible `GET {endpoint}/models` list. The request sends only

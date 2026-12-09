@@ -13,6 +13,8 @@ struct SmartSearchStep: Identifiable, Equatable, Sendable {
         case read
         /// Passages the model kept (`commit`).
         case keep
+        /// A folder's contents (`list`).
+        case list
         /// The finish turn while the answer streams.
         case write
         /// An earlier turn folded into one row.
@@ -36,13 +38,33 @@ struct SmartSearchStep: Identifiable, Equatable, Sendable {
     var count: Int? = nil
     /// Unit for `count`: results for searches, passages for reads.
     var countsPassages = false
+    /// A turn row's reported usage, for its help text.
+    var usage: AgentUsage? = nil
+    /// The full error of a failed row whose trailing text shortens it, shown under the row.
+    var error: String? = nil
 
     /// A request's context size, such as `8.2k tokens` or `640 tokens`.
-    static func contextText(_ tokens: Int) -> String {
-        guard tokens >= 1000 else { return "\(tokens) tokens" }
+    static func contextText(_ tokens: Int, locale: Locale = .current) -> String {
+        tokenCount(tokens, locale: locale) + " tokens"
+    }
+
+    /// A token count in short form, such as `8.2k`, `33k` or `640`.
+    static func tokenCount(_ tokens: Int, locale: Locale = .current) -> String {
+        guard tokens >= 1000 else { return tokens.formatted(.number.locale(locale)) }
         let thousands = Double(tokens) / 1000
         let digits = thousands < 10 ? 1 : 0
-        return thousands.formatted(.number.precision(.fractionLength(0...digits))) + "k tokens"
+        return thousands.formatted(.number.precision(.fractionLength(0...digits)).locale(locale)) + "k"
+    }
+
+    /// A row's tooltip: a failed row's full error; a turn's tokens and cost, when reported; the
+    /// full text of a row that names a query or file and may be cut off. Other rows have none.
+    func help(locale: Locale = .current) -> String? {
+        if let error { return error }
+        return switch kind {
+        case .turn: usage?.tokensText(locale: locale)
+        case .search, .text, .read, .keep, .list: [title, detail].compactMap { $0 }.joined(separator: " · ")
+        default: nil
+        }
     }
 
     var symbol: String {
@@ -51,6 +73,7 @@ struct SmartSearchStep: Identifiable, Equatable, Sendable {
         case .search: "magnifyingglass"
         case .text: "text.quote"
         case .read, .other: "doc.text"
+        case .list: "folder"
         case .keep: "checkmark.circle"
         case .more: "ellipsis"
         }
@@ -84,7 +107,7 @@ struct SmartSearchStep: Identifiable, Equatable, Sendable {
             default: ""
             }
         let text = kind == .text ? subject.replacingOccurrences(of: "Exact text", with: "exact text") : subject
-        return [verb + text, trailingText].compactMap { $0 }.joined(separator: ", ")
+        return [verb + text, trailingText, error].compactMap { $0 }.joined(separator: ", ")
     }
 }
 
@@ -94,7 +117,7 @@ struct SmartSearchProgress: Equatable, Sendable {
     /// Every row: one per turn, then one per call in that turn.
     var steps: [SmartSearchStep] = []
     var turns = 0
-    /// Quick Search queries sent; each query row is one search.
+    /// Searches sent: Quick Search queries and exact-text searches, one per row.
     var searches = 0
     var phase: Phase = .running
     /// The finish turn is streaming the answer.
@@ -106,6 +129,8 @@ struct SmartSearchProgress: Equatable, Sendable {
     var draft: SmartSearchAnswer? = nil
     /// Results found so far, ranked provisionally; the final ranking replaces them.
     var results = SmartSearchProvisionalResults()
+    /// The run's model and total usage, set when the run ends with usage reported.
+    var usage: AgentUsage? = nil
 
     static let visibleRows = 6
 
@@ -192,7 +217,7 @@ struct SmartSearchProgress: Equatable, Sendable {
                     ? "read " + counted(reads.compactMap(\.count).reduce(0, +), "passage", "passages")
                     : "read " + counted(reads.count, "file", "files"))
         }
-        let lists = rows.filter { $0.kind == .other && $0.title.hasPrefix("Listing") }.count
+        let lists = rows.filter { $0.kind == .list }.count
         if lists > 0 { parts.append("listed " + counted(lists, "folder", "folders")) }
         if rows.contains(where: { $0.title == "Showing a first answer" }) { parts.append("first answer") }
         let kept = rows.filter { $0.kind == .keep }.compactMap(\.count).reduce(0, +)
@@ -201,6 +226,57 @@ struct SmartSearchProgress: Equatable, Sendable {
         if parts.isEmpty { parts.append(rows.isEmpty ? "no tools" : counted(rows.count, "step", "steps")) }
         let name = turns.count == 1 ? "Turn \(turns.lowerBound)" : "Turns \(turns.lowerBound)–\(turns.upperBound)"
         return ([name] + parts).joined(separator: " · ")
+    }
+}
+
+extension AgentUsage {
+    /// Tokens and cost, such as `33k in (18k cached) · 842 out · $0.0041`, or `≈ $0.0041` for an
+    /// estimate. Cached input shows only when reported, and cost only when known.
+    func tokensText(locale: Locale = .current) -> String {
+        var input = SmartSearchStep.tokenCount(inputTokens, locale: locale) + " in"
+        if cachedInputTokens > 0 {
+            input += " (" + SmartSearchStep.tokenCount(cachedInputTokens, locale: locale) + " cached)"
+        }
+        let output = SmartSearchStep.tokenCount(outputTokens, locale: locale) + " out"
+        return ([input, output] + [costText(locale: locale)].compactMap { $0 }).joined(separator: " · ")
+    }
+
+    /// The run summary: the model and the reasoning effort sent, then tokens and cost, such as
+    /// `gpt-6-luna · low effort · 33k in · 842 out`.
+    func summaryText(locale: Locale = .current) -> String {
+        ([model, effortText].compactMap { $0 } + [tokensText(locale: locale)]).joined(separator: " · ")
+    }
+
+    /// The effort sent, such as `high effort` or `reasoning off`; nil when no effort was sent.
+    var effortText: String? {
+        guard let reasoningEffort else { return nil }
+        if reasoningEffort == ReasoningEffort.off.rawValue { return "reasoning off" }
+        return (ReasoningEffort(rawValue: reasoningEffort)?.title.lowercased() ?? reasoningEffort) + " effort"
+    }
+
+    /// Cost in US dollars to two significant digits below a dollar, such as `$0.0041`, marked
+    /// `≈ $0.0041` when estimated from a stored price; nil when unknown.
+    func costText(locale: Locale = .current) -> String? {
+        amountText(locale: locale).map { costIsEstimate ? "≈ " + $0 : $0 }
+    }
+
+    private func amountText(locale: Locale) -> String? {
+        guard let cost else { return nil }
+        let style = FloatingPointFormatStyle<Double>.Currency(code: "USD", locale: locale)
+        return cost >= 1
+            ? cost.formatted(style.precision(.fractionLength(2)))
+            : cost.formatted(style.precision(.significantDigits(1...2)))
+    }
+
+    /// The run summary for VoiceOver, with whole numbers and words.
+    func accessibilityText(locale: Locale = .current) -> String {
+        func count(_ value: Int) -> String { value.formatted(.number.locale(locale)) }
+        var parts = [model.map { "Model \($0)" }, effortText].compactMap { $0 }
+        parts.append("\(count(inputTokens)) input tokens")
+        if cachedInputTokens > 0 { parts.append("\(count(cachedInputTokens)) cached") }
+        parts.append("\(count(outputTokens)) output tokens")
+        if let cost = amountText(locale: locale) { parts.append((costIsEstimate ? "estimated cost " : "cost ") + cost) }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -218,9 +294,12 @@ struct SmartSearchAnswer: Equatable, Sendable {
         /// `TranscriptSpeakerPalette` key: the person ID, or track and label.
         let colorKey: String
     }
+    /// One cited passage. It carries its meeting, because a point may draw on several meetings.
     struct Citation: Identifiable, Equatable, Sendable {
         let id: String
         let meetingID: UUID
+        let title: String
+        var date: Date? = nil
         let kind: LibrarySearchKind
         var start: Double? = nil
         var end: Double? = nil
@@ -235,13 +314,30 @@ struct SmartSearchAnswer: Equatable, Sendable {
             default: start.map(SmartSearchAnswer.time) ?? "Transcript"
             }
         }
+
+        /// Two citations that would show the same chip and open the same place. Summary and notes
+        /// chips open the file, so meeting and kind decide; a transcript chip plays from its exact
+        /// start and opens its segment, so those and the speaker decide too.
+        var chipKey: String {
+            switch kind {
+            case .notes, .summary: "\(meetingID)|\(kind)"
+            default:
+                "\(meetingID)|\(kind)|\(start.map { String($0) } ?? "")|\(segmentID?.uuidString ?? "")|\(speaker?.colorKey ?? "")"
+            }
+        }
+
+        /// The meeting's short date for a chip, such as `7 Dec`; the year shows outside the current one.
+        func dateText(now: Date = .now, locale: Locale = .current, calendar: Calendar = .current) -> String? {
+            guard let date else { return nil }
+            let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            let short = style.day().month(.abbreviated)
+            return calendar.isDate(date, equalTo: now, toGranularity: .year)
+                ? date.formatted(short) : date.formatted(short.year())
+        }
     }
     struct Point: Identifiable, Equatable, Sendable {
         /// The point's position in the model's list, stable from the streamed draft to the final answer.
         let id: Int
-        let meetingID: UUID
-        let title: String
-        let date: Date?
         let text: String
         let citations: [Citation]
     }
@@ -249,6 +345,15 @@ struct SmartSearchAnswer: Equatable, Sendable {
     var points: [Point]
     var passagesRead: Int
     var droppedCitations = 0
+
+    /// Cited meetings in first-cited order.
+    var meetingIDs: [UUID] {
+        var seen: Set<UUID> = []
+        return points.flatMap(\.citations).map(\.meetingID).filter { seen.insert($0).inserted }
+    }
+
+    /// Chips name their meeting's date only when the answer cites more than one meeting.
+    var citesSeveralMeetings: Bool { meetingIDs.count > 1 }
 
     static func time(_ seconds: Double) -> String {
         let total = seconds.isFinite ? max(0, Int(min(seconds, 1e9).rounded(.down))) : 0
@@ -259,13 +364,19 @@ struct SmartSearchAnswer: Equatable, Sendable {
             ? String(format: "%d:%02d:%02d", hours, minutes, rest) : String(format: "%02d:%02d", minutes, rest)
     }
 
-    /// Copy Answer: the lead, then a bullet per point with citations as `[Title 12:34]`.
+    /// Copy Answer: the lead, then a bullet per point with its citations. Several meetings name
+    /// their title in each citation, such as `[Title 12:34]`; one meeting is named once, as the source.
     var markdown: String {
         var lines: [String] = []
         if !lead.isEmpty { lines += [lead, ""] }
+        let several = citesSeveralMeetings
         for point in points {
-            let cites = point.citations.map { "[\(point.title) \($0.label)]" }.joined(separator: " ")
-            lines.append("- **\(point.title)**: \(point.text)" + (cites.isEmpty ? "" : " " + cites))
+            let cites = point.citations.map { "[" + (several ? "\($0.title) " : "") + $0.label + "]" }
+            lines.append((["- " + point.text] + cites).joined(separator: " "))
+        }
+        if !several, let source = points.first?.citations.first {
+            let date = source.date.map { ", " + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""
+            lines += ["", "Source: \(source.title)\(date)"]
         }
         return lines.joined(separator: "\n")
     }
@@ -285,7 +396,8 @@ enum SmartSearchAnswerPhase: Equatable, Sendable {
     case noAnswer
     case stopped
     case limit(AgentLimitKind)
-    case failed
+    /// The run failed before an answer; the error's description.
+    case failed(String)
 }
 
 extension SmartSearchAnswerPhase {

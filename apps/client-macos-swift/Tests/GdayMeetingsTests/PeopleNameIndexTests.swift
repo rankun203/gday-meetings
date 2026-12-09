@@ -93,6 +93,16 @@ struct PeopleNameIndexTests {
         let ordinary = person("Hale")
         #expect(resolve("Hong Li", [ordinary]).confident.isEmpty)
     }
+    @Test func oneChineseCharacterMatchingOneNameWordStaysASuggestion() {
+        let wei = person("Wei Dai")
+        // 待 reads "dai" in pinyin; a to-do search must not identify the person.
+        let todo = resolve("roadmap 待办事项", [wei])
+        #expect(todo.confident.isEmpty)
+        #expect(todo.unambiguousPeople.isEmpty)
+        // The full Chinese name and typed Latin words still identify the record.
+        #expect(resolve("戴伟的预算", [wei]).confident.first?.personID == wei.id)
+        #expect(resolve("dai budget", [wei]).confident.first?.personID == wei.id)
+    }
     @Test func fullNameWinsOverInitialsExpansionAndSegmentsPreventCrossingSyllables() {
         let full = person("Lena Zhao")
         let initials = person("LZ")

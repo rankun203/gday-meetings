@@ -192,6 +192,30 @@ struct SemanticHNSWTests {
         let noBonus = try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0)
         #expect(noBonus.first?.meetingID == content.0.id)
     }
+    /// A tag-only edit changes the fingerprint, so the indexing scan re-persists the meeting and
+    /// the excluded-tag filter applies without new embeddings.
+    @Test func tagOnlyEditReachesTheExcludedTagFilter() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = try SemanticSearchIndex(directory: root, indexDirectory: root, providerKey: ProviderKey.quickSearch)
+        let tag = UUID()
+        let (original, artifact, fingerprint) = try fixture(root: root, title: "Synthetic", count: 3, similarity: 0.9)
+        var meeting = original
+        try await index.persist(artifact, fingerprint: fingerprint)
+        let request = ProviderSearchRequest(query: "Synthetic", mode: .semantic, limit: 10, excludingTagIDs: [tag])
+        let before = try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0)
+        #expect(before.contains { $0.meetingID == meeting.id })
+
+        meeting.tagIDs = [tag]
+        try MeetingFolderStorage.write(meeting, directory: root)
+        let tagged = try SemanticSource.fingerprint(
+            folder: MeetingFolderLocation.resolve(id: meeting.id, directory: root))
+        #expect(tagged != fingerprint)
+        #expect(try await !index.isCurrent(meeting.id, space: artifact.space, fingerprint: tagged))
+        try await index.persist(artifact, fingerprint: tagged)
+        let after = try await index.search(vector: vector(1), model: .granite97M, request: request, boost: 0)
+        #expect(!after.contains { $0.meetingID == meeting.id })
+    }
     @Test func replacementDeletionExternalConnectionAndCorruptSnapshotRecover() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

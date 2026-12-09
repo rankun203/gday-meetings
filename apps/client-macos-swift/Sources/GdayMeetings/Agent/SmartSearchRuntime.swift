@@ -164,15 +164,25 @@ actor SmartSearchReducer {
     /// The glance or finish arguments streaming now; parsed into the draft when a snapshot publishes.
     private var streaming: (tool: String, arguments: String)?
     private var streamingChanged = false
+    /// The checked glance answer shown as the draft, rebuilt when its speakers arrive.
+    private var checkedGlance: AgentJSON?
+    /// The draft shown when the turn began; a retried attempt's streamed draft gives way to it.
+    private var draftBeforeTurn: SmartSearchAnswer?
+    /// Reads transcripts apart from this reducer, so answer streaming never waits on a transcript.
+    private let transcripts: SmartSearchTranscriptDetails
+    private var details: [String: SmartSearchTranscriptDetails.Detail] = [:]
+    private var requestedDetails: Set<String> = []
+    private var ended = false
 
     init(
         library: AgentLibrary, people: [PeopleNameRecord], needsQuickSearchModel: Bool, excludedTags: Set<UUID>,
-        emit: AsyncStream<SmartSearchProgress>.Continuation
+        emit: AsyncStream<SmartSearchProgress>.Continuation, transcripts: SmartSearchTranscriptDetails? = nil
     ) {
         self.library = library
         self.people = Dictionary(people.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
         self.excludedTags = excludedTags
         self.emit = emit
+        self.transcripts = transcripts ?? SmartSearchTranscriptDetails(library: library)
         progress.needsQuickSearchModel = needsQuickSearchModel
     }
 
@@ -185,6 +195,7 @@ actor SmartSearchReducer {
         case .turnStarted(let turn):
             markTurnDone()
             progress.turns = turn
+            draftBeforeTurn = progress.draft
             let title = turn == 1 ? "Planning searches" : "Reviewing \(returnedThisTurn.formatted()) results"
             progress.steps.append(SmartSearchStep(id: "turn.\(turn)", turn: turn, kind: .turn, title: title))
             returnedThisTurn = 0
@@ -197,10 +208,27 @@ actor SmartSearchReducer {
         case .modelWriting(_, let tool, let arguments):
             streaming = (tool, arguments)
             streamingChanged = true
+            checkedGlance = nil
+        case .modelRetrying(let turn):
+            // The failed attempt's streamed answer is discarded; a retry that writes adds its own row.
+            if let index = index("write.\(turn)") {
+                progress.steps.remove(at: index)
+                progress.writing = false
+            }
+            streaming = nil
+            progress.draft = draftBeforeTurn
+            if let index = index("turn.\(turn)") {
+                progress.steps[index].state = .running
+                progress.steps[index].detail = "Retrying…"
+            }
+            immediate = true
         case .modelReplied(let turn, _, let usage):
             markTurnDone()
-            if let usage, usage.inputTokens > 0, let index = index("turn.\(turn)") {
-                progress.steps[index].detail = SmartSearchStep.contextText(usage.inputTokens)
+            if let index = index("turn.\(turn)") {
+                // The context size replaces "Retrying…"; a reply without usage shows none.
+                let tokens = usage?.inputTokens ?? 0
+                progress.steps[index].detail = tokens > 0 ? SmartSearchStep.contextText(tokens) : nil
+                progress.steps[index].usage = usage
             }
         case .toolStarted(let activity):
             started(activity, evidence: evidence)
@@ -216,6 +244,12 @@ actor SmartSearchReducer {
     // MARK: Rows
 
     private func index(_ id: String) -> Int? { progress.steps.firstIndex { $0.id == id } }
+
+    /// Marks a row failed with a few words; the full message shows under the row when shortened.
+    private func fail(_ index: Int, _ message: String) {
+        progress.steps[index].state = .failed(Self.shortReason(message))
+        progress.steps[index].error = Self.fullReason(message)
+    }
 
     private func markTurnDone() {
         if let index = index("turn.\(progress.turns)"), progress.steps[index].state == .running {
@@ -247,10 +281,20 @@ actor SmartSearchReducer {
             progress.searches += queries.count
         case "grep":
             let pattern = arguments["pattern"]?.stringValue ?? ""
-            let scope = arguments["path"]?.stringValue.flatMap { $0.isEmpty ? nil : "in " + folderName($0) }
+            // Everything that tells two calls with the same text apart.
+            var scope: [String] = []
+            if let path = arguments["path"]?.stringValue, !path.isEmpty { scope.append("in " + folderName(path)) }
+            if let name = arguments["name"]?.stringValue, !name.isEmpty { scope.append(name) }
+            if arguments["regex"]?.boolValue == true { scope.append("regular expression") }
+            if arguments["caseSensitive"]?.boolValue == true { scope.append("match case") }
+            let cursor = AgentLibraryTools.cursor(arguments)
+            if cursor > 0 { scope.append("from match \(cursor + 1)") }
             progress.steps.append(
                 SmartSearchStep(
-                    id: activity.id, turn: activity.turn, kind: .text, title: "Exact text “\(pattern)”", detail: scope))
+                    id: activity.id, turn: activity.turn, kind: .text, title: "Exact text “\(pattern)”",
+                    detail: scope.isEmpty ? nil : scope.joined(separator: " · ")))
+            // Exact text is a search the person sees as a row, so the run's search count includes it.
+            progress.searches += 1
         case "commit":
             progress.steps.append(
                 SmartSearchStep(id: activity.id, turn: activity.turn, kind: .keep, title: "Keeping passages"))
@@ -260,7 +304,7 @@ actor SmartSearchReducer {
         case "list":
             progress.steps.append(
                 SmartSearchStep(
-                    id: activity.id, turn: activity.turn, kind: .other,
+                    id: activity.id, turn: activity.turn, kind: .list,
                     title: "Listing " + folderName(arguments["path"]?.stringValue ?? "")))
         case "finish":
             // JSON reply mode doesn't stream call names; the row appears when finish runs.
@@ -289,10 +333,10 @@ actor SmartSearchReducer {
             for (offset, query) in queries.enumerated() {
                 guard let index = index("\(activity.id).\(offset)") else { continue }
                 if let error = errors[query] {
-                    progress.steps[index].state = .failed(Self.shortReason(error))
+                    fail(index, error)
                 }
                 else if result.isError, perQuery.isEmpty {
-                    progress.steps[index].state = .failed(Self.shortReason(result.summary))
+                    fail(index, result.summary)
                 }
                 else {
                     let passages = perQuery.first { $0.query == query }?.passages ?? []
@@ -309,7 +353,7 @@ actor SmartSearchReducer {
         case "commit":
             guard let index = index(activity.id) else { break }
             if result.isError {
-                progress.steps[index].state = .failed(Self.shortReason(result.summary))
+                fail(index, result.summary)
                 break
             }
             let labels = (result.payload?["kept"]?.arrayValue ?? []).compactMap { $0["label"]?.stringValue }
@@ -317,10 +361,17 @@ actor SmartSearchReducer {
             progress.steps[index].title = keptTitle(labels)
             progress.steps[index].count = labels.count
             progress.steps[index].countsPassages = true
+            // Kept passages are what the answer cites; their speakers are ready before it streams.
+            requestDetails(labels.compactMap { evidence?.entry($0) })
             publishProvisionalResults()
         case "glance":
             if let index = index(activity.id) {
-                progress.steps[index].state = result.isError ? .failed(Self.shortReason(result.summary)) : .done
+                if result.isError {
+                    fail(index, result.summary)
+                }
+                else {
+                    progress.steps[index].state = .done
+                }
             }
             streaming = nil
             // The checked glance replaces its streamed text; invalid citations never show.
@@ -328,6 +379,7 @@ actor SmartSearchReducer {
                 let draft = buildAnswer(answer, final: true), !draft.points.isEmpty
             {
                 progress.draft = draft
+                checkedGlance = answer
             }
         case "finish":
             streaming = nil
@@ -343,7 +395,7 @@ actor SmartSearchReducer {
         default:
             guard let index = index(activity.id) else { break }
             if result.isError {
-                progress.steps[index].state = .failed(Self.shortReason(result.summary))
+                fail(index, result.summary)
                 break
             }
             progress.steps[index].state = .done
@@ -407,6 +459,63 @@ actor SmartSearchReducer {
         return evidence.commitsRequired ? evidence.commits.count : evidence.count
     }
 
+    // MARK: Transcript details
+
+    /// A cited passage's speaker and row text when already read; otherwise starts reading it
+    /// and returns nil, and the next snapshot shows it.
+    private func detail(_ entry: AgentEvidenceEntry) -> SmartSearchTranscriptDetails.Detail? {
+        if let detail = details[entry.label] { return detail }
+        requestDetails([entry])
+        return nil
+    }
+
+    private func requestDetails(_ entries: [AgentEvidenceEntry]) {
+        let missing = entries.filter { $0.kind == .transcript && requestedDetails.insert($0.label).inserted }
+        guard !missing.isEmpty else { return }
+        Task { [weak self, transcripts] in
+            let found = await transcripts.details(for: missing)
+            await self?.apply(found)
+        }
+    }
+
+    private func apply(_ found: [String: SmartSearchTranscriptDetails.Detail]) {
+        details.merge(found) { _, new in new }
+        guard !ended else { return }
+        if streaming != nil {
+            streamingChanged = true
+        }
+        else if let checkedGlance, let draft = buildAnswer(checkedGlance, final: true), !draft.points.isEmpty {
+            progress.draft = draft
+        }
+        if evidence?.commitsRequired == true, !(evidence?.commits.isEmpty ?? true) { publishProvisionalResults() }
+        publish(immediately: false)
+    }
+
+    /// Reads, before the final answer is built, every passage it or the kept list may cite.
+    private func awaitDetails(outcome: AgentOutcome) async {
+        var entries = evidence?.commits.map(\.entry) ?? []
+        var answers: [AgentJSON] = []
+        if let answer = outcome.result?["answer"] { answers.append(answer) }
+        if let streaming, let arguments = AgentPartialJSON.parse(streaming.arguments) {
+            answers.append(streaming.tool == "finish" ? arguments["answer"] ?? .null : arguments)
+        }
+        if let checkedGlance { answers.append(checkedGlance) }
+        for answer in answers {
+            for item in answer["points"]?.arrayValue ?? [] {
+                for value in item["cite"]?.arrayValue ?? [] {
+                    if let label = AgentPartialJSON.text(value), label.complete,
+                        let entry = evidence?.entry(label.text)
+                    {
+                        entries.append(entry)
+                    }
+                }
+            }
+        }
+        let missing = entries.filter { $0.kind == .transcript && details[$0.label] == nil }
+        guard !missing.isEmpty else { return }
+        details.merge(await transcripts.details(for: missing)) { _, new in new }
+    }
+
     private func publishProvisionalResults() {
         var results = evidence?.commitsRequired == true ? committedResults(order: nil) : gatheredResults()
         if !excludedTags.isEmpty {
@@ -419,8 +528,10 @@ actor SmartSearchReducer {
 
     // MARK: End
 
-    func finish(_ outcome: AgentOutcome, evidence: AgentEvidence?) -> SmartSearchResult {
+    func finish(_ outcome: AgentOutcome, evidence: AgentEvidence?) async -> SmartSearchResult {
         self.evidence = evidence
+        await awaitDetails(outcome: outcome)
+        ended = true
         let ending: SmartSearchResult.Ending
         switch outcome.ending {
         case .finished, .answered: ending = .finished
@@ -429,6 +540,7 @@ actor SmartSearchReducer {
         case .limit(let kind): ending = .limit(kind)
         }
         let rowEnd: SmartSearchStep.State
+        var rowError: String?
         switch ending {
         case .finished:
             progress.phase = .finished
@@ -439,25 +551,34 @@ actor SmartSearchReducer {
         case .failed(let message):
             progress.phase = .failed
             rowEnd = .failed(Self.shortReason(message))
+            rowError = Self.fullReason(message)
         case .limit(let kind):
             progress.phase = .limit
             rowEnd = .failed(kind.title + " reached")
         }
         let running = progress.steps.indices.filter { progress.steps[$0].state == .running }
-        for index in running { progress.steps[index].state = rowEnd }
+        var ended = running
         // Nothing was running, such as a limit reached between turns: the last turn row shows why.
         if running.isEmpty, case .failed = rowEnd,
             let last = progress.steps.lastIndex(where: { $0.kind == .turn || $0.kind == .write })
         {
-            progress.steps[last].state = rowEnd
+            ended = [last]
         }
         if running.isEmpty, case .failed = rowEnd, progress.steps.isEmpty {
             progress.steps.append(
-                SmartSearchStep(id: "turn.1", turn: 1, kind: .turn, title: "Planning searches", state: rowEnd))
+                SmartSearchStep(id: "turn.1", turn: 1, kind: .turn, title: "Planning searches"))
+            ended = [0]
+        }
+        for index in ended {
+            progress.steps[index].state = rowEnd
+            if progress.steps[index].detail == "Retrying…" { progress.steps[index].detail = nil }
+            if let rowError { progress.steps[index].error = rowError }
         }
         progress.writing = false
         progress.turns = outcome.turns
         progress.passagesRead = Self.passageCount(evidence)
+        // Run details appear only when the provider reported usage.
+        if outcome.contexts.contains(where: { $0.inputTokens != nil }) { progress.usage = outcome.usage }
 
         var results: [FusedSearchResult]
         var answer: SmartSearchAnswerPhase
@@ -472,7 +593,7 @@ actor SmartSearchReducer {
             switch ending {
             case .finished: answer = .noAnswer
             case .stopped: answer = .stopped
-            case .failed: answer = .failed
+            case .failed(let message): answer = .failed(message)
             case .limit(let kind): answer = .limit(kind)
             }
             // What was already shown stays, marked incomplete.
@@ -553,7 +674,6 @@ actor SmartSearchReducer {
             uniquePassages().compactMap { passage in
                 evidence.existingLabel(key: passage.evidenceKey).map { ($0, passage) }
             }, uniquingKeysWith: { first, _ in first })
-        var speakers = SmartSearchSpeakers(library: library)
         var sequence: Int64 = 0
         func make(_ entry: AgentEvidenceEntry, reason: String) -> ProviderSearchResult? {
             guard let folder = entry.meetingFolder, let info = info(folder: folder) else { return nil }
@@ -570,7 +690,7 @@ actor SmartSearchReducer {
                     case .transcript: .transcript
                     case .other: .title
                     }
-                let text = entry.kind == .transcript ? speakers.rowText(for: entry, folder: folder) ?? "" : ""
+                let text = entry.kind == .transcript ? detail(entry)?.rowText ?? "" : ""
                 let created = info.date ?? .distantPast
                 result = ProviderSearchResult(
                     id: "smart:\(entry.path)#\(entry.label)", meetingID: info.id, title: info.title, excerpt: text,
@@ -686,51 +806,51 @@ actor SmartSearchReducer {
         return resolved
     }
 
-    /// Resolves titles, dates and speakers. A checked answer keeps points with citations; a
-    /// streamed one also shows the point being written, with partial text and only citations
-    /// whose labels are complete and match a passage read from that meeting.
+    /// Resolves each citation's meeting, title, date and speaker. A checked answer keeps points
+    /// with citations; a streamed one also shows the point being written, with partial text and
+    /// only citations whose labels are complete and match a passage read. Citations of meetings
+    /// with an excluded tag are dropped, and so are citations that would show an identical chip.
     private func buildAnswer(_ answer: AgentJSON, final: Bool) -> SmartSearchAnswer? {
-        var speakers = SmartSearchSpeakers(library: library)
         var points: [SmartSearchAnswer.Point] = []
-        for (offset, item) in (answer["points"]?.arrayValue ?? []).prefix(SmartSearchTask.maxPoints).enumerated() {
-            guard let meeting = AgentPartialJSON.text(item["meeting"]), meeting.complete,
-                let text = AgentPartialJSON.text(item["text"]), !text.text.isEmpty
-            else { continue }
-            let folder = SmartSearchTask.normalizedFolder(meeting.text)
-            guard let info = info(folder: folder), info.tagIDs.isDisjoint(with: excludedTags) else { continue }
+        for (offset, item) in (answer["points"]?.arrayValue ?? []).enumerated() {
+            guard let text = AgentPartialJSON.text(item["text"]), !text.text.isEmpty else { continue }
             var labels: [String] = []
             for value in item["cite"]?.arrayValue ?? [] {
                 guard let label = AgentPartialJSON.text(value), label.complete else { continue }
                 let normalized = label.text.trimmingCharacters(in: .whitespaces).lowercased()
                 if !labels.contains(normalized) { labels.append(normalized) }
             }
-            let citations = labels.prefix(SmartSearchTask.maxCitations).compactMap { label in
-                evidence?.entry(label).flatMap { entry -> SmartSearchAnswer.Citation? in
-                    guard entry.meetingFolder == folder else { return nil }
-                    // Only kept passages count as evidence where the run stages them.
-                    if evidence?.commitsRequired == true, evidence?.isCommitted(label) != true { return nil }
-                    let kind: LibrarySearchKind =
-                        switch entry.kind {
-                        case .notes: .notes
-                        case .summary: .summary
-                        case .transcript, .other: .transcript
-                        }
-                    return SmartSearchAnswer.Citation(
-                        id: entry.label, meetingID: info.id, kind: kind, start: entry.start, end: entry.end,
-                        segmentID: entry.segmentID,
-                        speaker: kind == .transcript ? speakers.speaker(for: entry, folder: folder) : nil)
-                }
+            var citations: [SmartSearchAnswer.Citation] = []
+            for label in labels.prefix(SmartSearchTask.maxCitations) {
+                guard let citation = citation(label), !citations.contains(where: { $0.chipKey == citation.chipKey })
+                else { continue }
+                citations.append(citation)
             }
             if final, citations.isEmpty { continue }
             let id = final ? (item[SmartSearchTask.positionKey]?.intValue ?? offset) : offset
-            points.append(
-                SmartSearchAnswer.Point(
-                    id: id, meetingID: info.id, title: info.title, date: info.date, text: text.text,
-                    citations: citations))
+            points.append(SmartSearchAnswer.Point(id: id, text: text.text, citations: citations))
         }
         return SmartSearchAnswer(
             lead: AgentPartialJSON.text(answer["lead"])?.text ?? "", points: points,
             passagesRead: Self.passageCount(evidence))
+    }
+
+    /// A cited passage with its meeting, or nil when it isn't a usable citation.
+    private func citation(_ label: String) -> SmartSearchAnswer.Citation? {
+        guard let entry = evidence?.entry(label), let folder = entry.meetingFolder,
+            let info = info(folder: folder), info.tagIDs.isDisjoint(with: excludedTags)
+        else { return nil }
+        // Only kept passages count as evidence where the run stages them.
+        if evidence?.commitsRequired == true, evidence?.isCommitted(label) != true { return nil }
+        let kind: LibrarySearchKind =
+            switch entry.kind {
+            case .notes: .notes
+            case .summary: .summary
+            case .transcript, .other: .transcript
+            }
+        return SmartSearchAnswer.Citation(
+            id: entry.label, meetingID: info.id, title: info.title, date: info.date, kind: kind, start: entry.start,
+            end: entry.end, segmentID: entry.segmentID, speaker: kind == .transcript ? detail(entry)?.speaker : nil)
     }
 
     // MARK: Library lookups
@@ -846,7 +966,15 @@ actor SmartSearchReducer {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// A few words for a row that ended with an error. The full text stays in the trace.
+    /// The full message for a row whose trailing text shortens it; nil when that shows it all.
+    static func fullReason(_ message: String) -> String? {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let short = shortReason(message)
+        return trimmed.isEmpty || trimmed.trimmingCharacters(in: CharacterSet(charactersIn: ". ")) == short
+            ? nil : trimmed
+    }
+
+    /// A few words for a row that ended with an error. `fullReason` keeps the whole message.
     static func shortReason(_ message: String) -> String {
         let lower = message.lowercased()
         if lower.contains("timed out") { return "Timed out" }
@@ -879,6 +1007,35 @@ struct SmartSearchMeetingInfo: Sendable, Equatable {
             id: id, title: json?["title"]?.stringValue ?? "Untitled Meeting",
             date: json?["createdAt"]?.doubleValue.map(Date.init(timeIntervalSinceReferenceDate:)),
             tagIDs: Set((json?["tagIDs"]?.arrayValue ?? []).compactMap { $0.stringValue.flatMap(UUID.init) }))
+    }
+}
+
+/// Speakers and row text of cited transcript passages, read once per meeting in a run.
+/// A long transcript takes long enough to parse that it stays off the reducer's path.
+actor SmartSearchTranscriptDetails {
+    struct Detail: Sendable, Equatable {
+        var speaker: SmartSearchAnswer.Speaker?
+        var rowText: String?
+    }
+
+    private var reader: SmartSearchSpeakers
+    /// Tests hold reads here to show that streaming doesn't wait for them.
+    private let beforeReading: (@Sendable () async -> Void)?
+    init(library: AgentLibrary, beforeReading: (@Sendable () async -> Void)? = nil) {
+        reader = SmartSearchSpeakers(library: library)
+        self.beforeReading = beforeReading
+    }
+
+    func details(for entries: [AgentEvidenceEntry]) async -> [String: Detail] {
+        await beforeReading?()
+        var result: [String: Detail] = [:]
+        for entry in entries where entry.kind == .transcript {
+            guard let folder = entry.meetingFolder else { continue }
+            result[entry.label] = Detail(
+                speaker: reader.speaker(for: entry, folder: folder), rowText: reader.rowText(for: entry, folder: folder)
+            )
+        }
+        return result
     }
 }
 

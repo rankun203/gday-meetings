@@ -15,7 +15,7 @@ The agent core could run a search sub-task only in the live evaluation harness. 
 - **Answer panel:** accepted as proposed:
   - An `.inspector` that opens automatically on windows at least 760 points wide.
   - An answer whenever there are results, without streaming. *Superseded in round 2: the answer streams.*
-  - Fixed limits of 5 points, 30 words and 3 citations.
+  - Fixed limits of 5 points, 30 words and 3 citations. *Superseded in round 17: no point limit or word guideline; 3 citations stay.*
   - A citation opens the meeting and plays. **Copy Answer** is the only export.
 - **Stop:** shows the results found so far, without a partial answer. *Superseded in round 2: Stop keeps the answer shown so far, marked incomplete.*
 - **Search field symbols:** `bolt` for Quick, `sparkles` for Smart, `text.magnifyingglass` for Text.
@@ -50,6 +50,16 @@ User decisions, quoted where available:
 - **Responses API:** "it seems luna only supports response api to support reasoning, so we probably want to use responses api where possible. is it possible for us to support both and detect? fallback to chat completions?"
 - **Time:** "each date time we can also add (last friday morning) or something like that, also current time (including day of week, user computer's time zone, and briefly mention to agent to pay attention to time), but again, do not hard code these instructions … we should use the least amount of instructions to help them behave."
 - **Evaluation:** no paid evaluation this round; a smoke run under $0.10 on both API paths. A separate evaluation agent tunes behavior and instructions on a real-library clone, so the harness must accept any library and query file, API path, reasoning effort, the Quick Search backend, and an injected clock with a `timeContext` ablation.
+
+### Round 17
+
+- **Complete answers:** Claude, reading one meeting directly, listed 8 open issues, while Smart Search answered with 2 points on both gpt-6-luna and gpt-6-sol. On the point limit: "no fixed cap, are there other caps in the smart search agent? besides the ones in settings".
+- **Run details:** "steps should show some details, like model used, input/output tokens" and "if there is cost in response, show them as well".
+- **Ruled out or missed:** the user wasn't sure whether earlier meetings on the topic were ruled out because the search said "现在" (now) or weren't found.
+- **Instructions:** "try to not hard code cases, use general rules that comes from the essence of better usability and communication."
+- **Evaluation:** up to $5 on the private library copy; "for evaluation please use codex with sol 5.6, instead of calling api" (applied to the judge; the agent under test calls the provider API).
+- **Design:** asked to reflect on a guide to unmotivated UI elements (context leakage, filler copy, telemetry badges, tooltips that repeat their row).
+- **Handoff:** after building and testing, a Codex review with gpt-6-astra at high effort, then `make install-macos`.
 
 ## Implemented solution
 
@@ -110,7 +120,7 @@ User decisions, quoted where available:
   - The native **Search With** menu has checkmarks, disabled items with a subtitle naming the missing setup, and **Search Settings…**.
   - Each provider has its own placeholder.
   - Accessibility: label **Search Provider**, value, help, and custom actions **Search with …**.
-  - The field's accent strip shows Smart Search progress.
+  - ~~The field's accent strip shows Smart Search progress.~~ Superseded 2026-12-08: the strip shows only Quick Search model loading; Smart Search progress lives in its steps (user decision).
 - **LibrarySearchResultsView / SmartSearchViews:**
   - The status line shows a spinner and **Stop**, then the completion line.
   - The step list collapses into **Show Steps** 0.4 s after a finished run.
@@ -292,6 +302,119 @@ Tests: `anotherQuerysExcerptOfAPassageIsShownAndKept` (the omega excerpt shows i
 - **Resize cost** (debug build, the results view laid out at alternating widths, 20 times): median 48.2 ms, max 50.7 ms before; median 8.1 ms, max 20.0 ms after.
 - **Validation.** Targeted tests: 134 passed. Lint clean. Release build skipped at the coordinator's request (`make install-macos` runs it). Not checked: live scrolling and trackpad behaviour in the scroll area, VoiceOver navigation into it.
 
+### Round 17: complete answers and run details
+
+#### Run details in steps (delegated to a sub-agent on Opus 5.5)
+
+User report: steps should show the model used and input and output tokens, plus cost when the response includes it. The last row ("Writing answer from 4 passages") had a tooltip that only repeated its title.
+
+- **Implemented solution.**
+  - `AgentUsage` (`AgentModel.swift`) gains `model` and `cost`. Both decoders read `usage.cost` (OpenRouter's USD credits) and the response's `model` (Responses API `response.model`; Chat Completions keeps the last chunk's `model`). `OpenAIAgentModelClient` fills in the configured model when a reply with usage names none. `+` keeps the latest model and sums cost only when both sides know it; `AgentUsage.zero` (cost 0) starts totals.
+  - `AgentLoop`: the outcome's usage starts at `.zero`, and a reply without usage sets the run's cost to unknown. Two lines, outside `AgentLimits`.
+  - The reducer stores each turn's usage on its turn row and, when the provider reported usage on any turn, the run total on `SmartSearchProgress.usage`.
+  - Expanded steps end with one plain secondary-text row, aligned with step titles: model · input (cached) · output · cost, such as "openai/gpt-6-luna · 33k in (18k cached) · 842 out · USD 0.0041" (currency follows the locale; "$0.0041" in en_US). It has no icon, label or tooltip. VoiceOver reads whole numbers ("33,100 input tokens, 17,500 cached …").
+  - Tooltips: turn rows show only that turn's tokens and cost. Other step rows no longer have a tooltip, because it repeated the row's text.
+  - `smart_search_finished` logs `model` and, when known for the whole run, `cost`.
+- **Reasoning.**
+  - Cost for the whole run shows only when every turn reported one. A sum with missing turns would understate the run, and a note explaining that would add UI copy without helping. Prices are never estimated. (Superseded 2026-12-08: runs without a reported cost show an estimate from stored prices; see `2026-12-08-model-prices.md`.)
+  - Model and cost sit in `AgentUsage` because they describe the same billing record as the tokens. This carries them through `AgentEvent.modelReplied` and `AgentOutcome` without new event or outcome fields.
+  - The details row goes in the expanded steps. The status line already fills a 640-pt window (round 17 before renders).
+  - Token counts reuse the turn rows' short form (`SmartSearchStep.tokenCount`, extracted from `contextText`), so 33,100 shows as "33k", as it does on turn rows. The brief's "33.1k" would mean changing the turn-row format, which has its own test.
+  - Removing the repeat tooltips also removes the full text of a long, middle-truncated search query on hover. The coordinator's design rule (a tooltip only adds information) takes precedence.
+- **Technical debt.** None added. When turns report different models, only the latest is shown. Fallback routing isn't configured, so this doesn't happen today.
+- **Validation.**
+  - Renders (offscreen, synthetic 3-turn run, `tmp/smart-search/renders/round17-{before,after}-steps-{900,640}{,-dark}.png`, ignored). Before: the list ends at "Writing answer from 4 passages". After: one secondary row below it, aligned with titles, in both appearances and widths. The status line and Hide Steps are unchanged. A first after render had a `cpu` symbol, removed under the coordinator's design rules.
+  - New tests: `responsesUsageCarriesTheReportedModelAndCost`, `chatUsageCarriesTheStreamedModelAndCost` (zero cost is known), `chatUsageWithoutCostLeavesItUnknown`, `usageTotalsKnowTheirCostOnlyWhenEveryPartReportedOne`, `aReplyWithoutUsageLeavesTheRunsCostUnknown`, `runDetailsNameTheModelTokensAndKnownCost`, `reducerKeepsEachTurnsUsageAndTheRunTotal`. `responsesRequestIsStatelessAndCarriesReasoning` now expects the configured model.
+  - `bash scripts/test-macos.sh --filter "SmartSearchCommitTests|SmartSearchTests|AgentCoreTests|AgentResponsesTests|SmartSearchProgressiveTests|AgentLibraryToolTests|LibrarySearchTests"`: 144 of 145 passed, including the temporary render test. The failure is `evaluationInstructionsMatchTheApp`, which belongs to the concurrent instructions change in `SmartSearchTask.swift`. It came from a trailing newline in `v12.md`, since removed; the full suite then passed (see Complete answers). Plain `swift test` runs tests in parallel; there, `finishStreamingShowsAWritingRow…` and `resultsShowOnlyKeptPassagesAsTheyAreKept` failed with and without this change. They pass under the script's `--no-parallel`.
+  - `swift-format lint --strict` is clean on every file this round changed. Release build and `make install-macos` not run (coordinator's instruction).
+  - Not checked: live tooltips, VoiceOver, and a real OpenRouter response (no live request was made; the parsing follows the documented `usage.cost` field).
+- **Codex review fixes** (gpt-6-astra, high effort; log in `/tmp`): a request that failed, timed out or was stopped after a priced turn left that partial cost as the run's total; `AgentLoop` now marks the run's cost unknown when a request throws (test: `aReplyWithoutUsageLeavesTheRunsCostUnknown` gains a failing request). Removing every repeat tooltip also hid the full text of cut-off query and file rows; `SmartSearchStep.help()` now gives turn rows their tokens and cost, search, exact-text, read and keep rows their full text, and other rows none. The judge counted findings the lead stated as missed; fixed below.
+- **Time spent** (about 07:35 to 08:40, Dec 8).
+
+  | Phase | Work |
+  | --- | --- |
+  | Planning | Read the brief, recent commits, the usage path from decoders to the log |
+  | Coding | Usage fields and parsing, loop total, reducer, details row, tooltips, log, tests |
+  | Reviewing | Before and after renders (about 1.5 min each); targeted tests, 6 runs (one with an expectation fix, two blocked by a test-macro plugin error with plain `swift test`, then `scripts/test-macos.sh`); lint |
+  | Cleanup | Removed the temporary render test; worklog |
+
+
+#### Complete answers
+
+- **Cause.** Retrieval found the earlier meetings on the topic: every agent search in the two logged runs ranked them in its top 6. The model set them aside and answered from the latest one. The 2-point answer came from the instructions, not the model: "one point per meeting, at most 5 points", under 30 words each. Both models answered the same way.
+- **Caps inventory.** Settings: context limit, time limit, turns, tool calls. In code: 5 points (removed), 3 citations per point, 8-word result reasons, 1,500 output tokens per turn (now derived), 8 search phrasings per call, 500-character search excerpts, 36,000 characters and 12 files per read call, 6 concurrent tools, 60,000-character library guide.
+- **Implemented solution.**
+  - `SmartSearchTask.instructions` is `experiments/agent-search/instructions/v12.md`. It changes v7's answer lines to general rules: give what the person asked for, complete and without filler; a lead that answers directly and makes its scope clear; one point per distinct finding, most important first; "Write about what the meetings say, not about your search." It adds v11's line on covering a topic across time. `maxPoints` and its check and display cut are removed.
+  - `AgentLimits.maxOutputTokens` defaults to a twenty-fifth of the context limit, at least 1,500 (4,000 at the default 100,000), so a long cited answer fits the finish turn. Explicit values still win.
+  - `judge.py`: `--judge codex:<model>` runs each verdict in a fresh read-only, ephemeral `codex exec` session; cached verdicts match on judge model; a new count of kept but uncited findings that neither the lead nor any point states; words per answer.
+- **Evaluation** (private library copy, aggregates in `experiments/agent-search/RESULTS.md`, "Real library: complete answers"). Two runs each of v7 and v12 on 105 queries: retrieval unchanged (MRR 0.88–0.90 against 0.88–0.91); answers 2.4–2.5 points against 2.0–2.1 and 115–117 words against 83–87; fact coverage and latest state within run-to-run variation; 14% higher cost; median run 26–27 s against 17–21 s. On the user's search, 4 runs each: v12 leads name the date the answer covers, but answers still group the items into 2–4 long points, from kept summary sections that hold every item. Two general granularity lines (`v13.md`, `v14.md`) didn't change that over 4 runs each and aren't adopted.
+- **Reasoning.**
+  - v12 is the evaluated version with no retrieval loss. It removes the cap the user asked to remove and states scope, which answers "ruled out or missed" in the answer itself.
+  - Further prompt rules to force one item per point were rejected: two general wordings had no effect, and a case-specific rule would go against the user's guidance.
+  - The output cap is derived from the context limit so it scales with the user's setting instead of adding another fixed number.
+- **Technical debt.** None added. The answer still groups related findings; the next lever is the model or its reasoning effort, measured with the same harness.
+- **Validation.**
+  - Full macOS suite (`bash scripts/test-macos.sh`): 2,123 tests in 319 suites passed, before the review fixes. After them: `SmartSearchCommitTests`, `AgentCoreTests`, `SmartSearchTests` and `AgentResponsesTests` (88 tests) passed; `swift-format lint --strict` clean on changed Swift files.
+  - Release build and install: `make install-macos` passed (build 246.8 s, 4 min 17 s in all). Its only warnings are two linker search paths under `/Library/Developer/CommandLineTools`, from the toolchain setup.
+  - Not checked: a live run in the installed app with a real OpenRouter response (cost display), the answer panel with many points, and hover tooltips.
+- **Time spent** (about 07:20 to 10:10, Dec 8, with a 10-minute laptop sleep).
+
+  | Phase | Work |
+  | --- | --- |
+  | Planning | Logs and retrieval ranks for the user's two runs, caps inventory, plan (about 25 min) |
+  | Coding | v12 and the caps, judge backend and metrics, review fixes (about 25 min) |
+  | Reviewing | Full test suite (5.5 min); four evaluation runs (about 6 min each) and a rerun after sleep; Codex judging (about 4 min per run); user-query runs for v7, v12, v13, v14 (about 1 min each); Codex review (about 15 min); targeted tests; release build and install (4 min 17 s) |
+  | Cleanup | RESULTS.md, README, worklog |
+
+### Round 18: complete overviews
+
+#### Compact answers
+
+User report: each answer point repeated its meeting's title and date as a heading, so about five points filled the inspector. The user asked for an overview that is complete at a glance: short items merged across meetings, with the citation chips carrying the detail. Decisions: no heading per point; the lead, then a compact list where each item is its text followed by its chips; when the answer cites more than one meeting, each chip starts with that meeting's short date, and its tooltip names the meeting; with one meeting, chips stay as before. A point may cite passages from several meetings.
+
+- **Implemented solution.**
+  - Schema and check (`SmartSearchTask.swift`): a point is `{text, cite}` (text: "A few words."). The required `meeting` field is gone. A point's meetings come from its citations: each label must exist, come from a meeting folder that exists, and be kept where the run stages passages. The cited meetings join the result items in citation order. `maxCitations` (3) and the last-turn repair stay. The `instructions` literal (v15) is unchanged.
+  - Answer model (`SmartSearchProgress.swift`): each `Citation` carries its meeting ID, title and date; a `Point` has an ID, text and citations. `meetingIDs` lists cited meetings in first-cited order, and `citesSeveralMeetings` decides whether chips show dates. `Citation.dateText` gives a short date, such as "7 Dec", and adds the year outside the current one. Copy Answer writes the lead, then "- text [Title 12:34] [Title Summary]" when several meetings are cited. With one meeting it writes "- text [12:34]" and ends with one "Source: Title, date" line.
+  - Resolution (`SmartSearchRuntime.swift`): `buildAnswer` resolves each citation separately (`citation(_:)`), including its title, date, speaker, the kept check and the excluded-tag check. A streamed point shows as soon as its text starts, and gains each citation once its label is complete. The off-reducer transcript details from the streaming-stall fix are unchanged.
+  - Panel (`SmartSearchViews.swift`): the lead, then a list with 10-pt spacing. Each item has a secondary bullet, its text, and its chips 4 pt below. Chips start with "30 Nov ·" only when several meetings are cited. Missing-meeting disabling, help, VoiceOver labels and play and open actions now use each citation's meeting. The writing placeholder lines are short items. The narrow-window summary row shows only the lead, so it needed no change.
+  - `LibrarySearchResultsView.answerMeetings` now reads `meetingIDs`. This one-line change was needed because the old `points.map(\.meetingID)` no longer compiles; that file belongs to the concurrent header work.
+  - `judge.py`: `point_folders` takes a point's meetings from its `meeting` field in older records, and otherwise from the paths of its cited passages. `judge_input` gives one meeting heading per cited meeting, and the "about a gold meeting" metric counts a point when any of its meetings is gold or acceptable. Verified on a synthetic record of each shape.
+- **Reasoning.**
+  - Identical chips: two citations of the same meeting, kind and label (for example, two summary sections, both "Summary") are merged into the first. A summary or notes citation opens the file without a section anchor, and a transcript citation seeks to its whole second. Two such chips therefore do exactly the same thing, so merging loses nothing. Section names would add width and words for no navigation gain. Merging happens during resolution, so the panel and Copy Answer agree.
+  - Chips stay on their own line below the item. Putting them after the text would need the text's natural width, and the Markdown text view always fills its proposed width. Stacking keeps a one-line item with one chip line to about 48 pt.
+  - Dates show only when several meetings are cited, as the user decided; one meeting would repeat the same date on every chip. Two meetings on the same day show the same date; the tooltip and VoiceOver label still name each meeting.
+  - The check no longer rejects a passage "from another meeting", because merged items are now allowed. A label from outside the meetings folder is rejected with "Passage pN isn't from a meeting."
+- **Technical debt.** None added. The one-line change in `LibrarySearchResultsView.swift` is noted above so the header work can merge it.
+- **Validation.**
+  - Renders (offscreen, synthetic 8-item answer across three meetings, inspector height 760 pt; `tmp/smart-search/renders/round18-{before,after}-{280,340,440}{,-dark}.png`, plus `round18-after-single-{280,340,440}{,-dark}.png` with every citation in one meeting; ignored). Before: each point took about 89 pt, 7 of 8 points fit, and the eighth and the footer were cut off. After: all 8 items and the footer fit at every width, in both appearances, at about 58 pt per item. At 280 and 340 pt, an item with two dated chips wraps to two chip lines. In the single-meeting render, chips have no dates and look as before. The temporary render test is deleted.
+  - New tests: `aPointCitingTwoMeetingsPassesAndBothJoinTheItems`, `streamedPointCitingTwoMeetingsShowsEachCompleteCitationWithItsMeeting`, `citationsThatWouldShowTheSameChipMergeIntoTheFirst`, `copiedAnswerNamesMeetingsInCitationsOnlyWhenThereAreSeveral`, `chipDatesAreShortAndNameTheYearOutsideTheCurrentOne`. Updated: `validAnswerPassesAndUnknownCitationsAreRejectedWithRepair` (a citation from another meeting is now kept; an all-invalid point is still dropped), the point fixtures without `meeting`, and the runtime test's Copy Answer and citation title checks. The instruction-text expectation in `finishedRunPublishesStepsResultsAndACitedAnswer` now matches v15 ("cites 1-3 kept passages").
+  - `bash scripts/test-macos.sh --filter "SmartSearchTests|SmartSearchCommitTests|SmartSearchProgressiveTests|AgentLibraryToolTests|AgentCoreTests|AgentResponsesTests|…"`: 139 of 140 passed. The failure was that stale v12 instruction expectation, since fixed; the rerun of the affected suites passed (48 tests). Full suite: 2,128 tests in 319 suites passed (5.6 min). `swift-format lint --strict` is clean on every changed Swift file.
+  - Not checked: release build (`make install-macos` not run, at the coordinator's instruction), live hover tooltips and VoiceOver in the running app, and a live model run with v15 producing merged items.
+- **Time spent** (about 10:05 to 10:45, Dec 8).
+
+  | Phase | Work |
+  | --- | --- |
+  | Planning | Brief, Rounds 16–17, answer path from check to panel and judge |
+  | Coding | Schema and check, model, resolution, panel, judge, tests |
+  | Reviewing | Before render (about 4 min with a concurrent build), targeted tests and after renders (about 3 min), rerun (about 1 min), full suite (5.6 min), lint |
+  | Cleanup | Removed the temporary render test; worklog |
+
+
+#### Overview instructions (v15)
+
+- **User intention.** After v12, the user found answers still constrained: "it should say who needs to do what, and aim for a complete list, completeness is important (not just what's shown in the summary, but also what's inferred, across meetings, deduplicated, inferred priority and time urgency)". An answer that shows only part should acknowledge the full list, as learned behavior rather than fixed phrasing. Items can be compressed to a few words, because the references carry the detail. Decisions: compact list with chips carrying the meeting; grounded inference allowed; up to $5 of evaluation.
+- **Cause.** Four general constraints: one meeting per point, reading only when relevance was unsettled, "State only what the cited passages say", and one or two sentences per point.
+- **Implemented solution.** `SmartSearchTask.instructions` is `experiments/agent-search/instructions/v15.md`: read whatever the answer needs; an overview the person can take in at a glance and act on; combine meetings, merge duplicates, include what follows from the discussion, say who and when where the meetings show it, order by importance and urgency; a few words per point; say what's left out and where; each point cites the passages that show its basis, inference included.
+- **Quick check** (private library copy, 3 runs each of the two real overview searches, scored against a hand-made reference list of 12 current to-dos, Codex judge): v12 gave 3.7 points and 138 words per answer and covered 42% of the reference items; v15 gave 5.0 points and 137 words, covered 40%, and took a median of 22 s against 30 s. v15 names owners where the summaries do and adds open items from the earlier meeting, but it still bundles items into some points and no answer acknowledged what it left out. The full comparison waits for the new private dataset (see [2026-12-08-smart-search-real-dataset](2026-12-08-smart-search-real-dataset.md)).
+- **Codex review** (gpt-6-astra, high effort; log in `/tmp`), four findings, all fixed:
+  - Chip merging used the displayed whole-second label, so two transcript passages within one second merged despite different playback points and segments. `Citation.chipKey` now merges summary and notes citations by meeting and kind, and transcript citations only when start, segment and speaker agree. Test: `transcriptChipsWithinOneSecondStayApartWhenTheyPlayDifferentPlaces`.
+  - VoiceOver labels lost the dates that the dated chips show; recurring meetings with one title read the same. The label now includes the long date when chips show dates.
+  - The judge listed a point's meetings once, so citations from different meetings were indistinguishable. Each cited passage line now names its meeting and date.
+  - The judge's "missed" count covered only uncited kept passages, so an answer that stated one of three actions from its cited summary never counted as leaving anything out. It now counts findings in all passages shown. Judge version bumped.
+- **Technical debt.** None added. The remaining gap (bundled points, no acknowledgement) is model behavior; the next lever is the model and reasoning effort, measured on the new dataset.
+- **Validation.** Targeted suites after the fixes: 69 passed; `swift-format lint --strict` clean on changed files. The compact-answer sub-agent's full suite: 2,128 passed. `make install-macos`: release build 256 s, no Swift warnings (only the toolchain's two linker search-path warnings). Not checked: a live run in the installed app, VoiceOver.
+- **Time spent** (about 10:20 to 12:40, Dec 8, coordinating three sub-agents and a Codex harvest in parallel): planning and design questions about 20 min; v15 and judge changes about 15 min; quick check runs about 2 min each and judging about 3 min each; Codex review about 15 min; fixes and tests about 15 min; release build and install 4.5 min.
+
 ## Reasoning
 
 - **Labels in tool output, with a task-local table.** The model cites what it saw by short label. Validation stays exact (label → meeting) without asking the model to copy long IDs. The tools stay generic: they label only when the run asks, so the registry and its descriptions remain one stable, cacheable prefix.
@@ -316,7 +439,7 @@ Tests: `anotherQuerysExcerptOfAPassageIsShownAndKept` (the omega excerpt shows i
 - **Session-only API detection.** `AgentAPIMemory` forgets the fallback at quit, so a Chat-only endpoint costs one failed request per launch. Accepted because the connection schema belongs to the providers work this round. Remediation: store the detected API on the connection.
 - **Endpoint heuristics.** Telling a missing Responses API from a rejected request relies on status codes and a few error phrases. A compatible server with unusual errors falls back late (as a tool rejection) or not at all. Remediation: widen the phrases from field reports, or let the connection pin the API.
 - **Temporary Quick Search provider lookup.** Smart Search's meaning search uses `store.selectedSearchProvider`, which the settings work now defines as the single Quick Search provider. If the settings work renames this, LibraryView needs a one-line change. No other debt was added.
-- **Passage read positions (round 5).** A notes or summary passage records the first 24 characters of its shown excerpt, and a label read searches for them in the file. The index's passage text can differ from the stored Markdown (formatting), so such a read may start at the top of the file. Accepted to keep the index unchanged. Remediation: store passage character offsets in the index and carry them in search results.
+- **Passage read positions (round 5).** A notes or summary passage records the first 24 characters of its shown excerpt, and a label read searches for them in the file. The index's passage text can differ from the stored Markdown (formatting), so such a read may start at the top of the file. Accepted to keep the index unchanged. Remediation: store passage character offsets in the index and carry them in search results. **Resolved** without an index change: the Markdown reader matches the quote against the same rendering and reads from its source line. See [2026-12-07-tech-debt-fixes](2026-12-07-tech-debt-fixes.md).
 - Rounds 3 and 4 added no debt.
 - **Context estimate after compaction (round 9).** Removed text is counted at 4 bytes per token, so after compaction the estimate errs high until the next reply reports usage. Accepted: one turn of conservative estimate. Remediation: none needed unless evaluation shows early finish-only turns.
 - **Tool result text kept twice (round 9).** A staged result holds its text and its segments until compaction. Accepted: at most two turns of results. No other debt was added; settings needed no migration.

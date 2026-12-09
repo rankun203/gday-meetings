@@ -13,6 +13,12 @@ struct SmartSearchConfiguration: Sendable, Equatable {
     var model: String
     var apiKey: String?
     var limits: AgentLimits
+    /// The effort the person chose for Smart Search or its connection; nil keeps the task default.
+    var reasoningEffort: ReasoningEffort? = nil
+    /// Store Requests as chosen for Smart Search or its connection; sent only to OpenAI endpoints.
+    var storesRequests = false
+    /// The model's stored price, for estimating cost when the endpoint reports none.
+    var price: ModelPrice? = nil
 }
 
 // Contract between the settings work (connections and providers) and the search work
@@ -63,6 +69,8 @@ extension AppSettings {
         let key = provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return SmartSearchConfiguration(
             providerID: provider.id, providerKey: provider.key, endpoint: endpoint, model: model,
-            apiKey: key.isEmpty ? nil : key, limits: provider.searchLimits.agentLimits)
+            apiKey: key.isEmpty ? nil : key, limits: provider.searchLimits.agentLimits,
+            reasoningEffort: provider.reasoningEffort, storesRequests: provider.storesRequests == true,
+            price: modelPrice(for: stored))
     }
 }

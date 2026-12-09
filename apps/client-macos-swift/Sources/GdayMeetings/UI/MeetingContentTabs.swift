@@ -16,6 +16,14 @@ struct MeetingContentTabs: View {
     }
 }
 
+/// Observes the tab selection itself, so a tab change updates only the views inside.
+struct ObservedMeetingTab<Content: View>: View {
+    @ObservedObject var selection: MeetingTabSelection
+    @ViewBuilder let content: (Binding<Int>) -> Content
+
+    var body: some View { content($selection.tab) }
+}
+
 /// One glass surface around a group, never a glass layer for every segment.
 /// https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass
 struct MeetingGlassSurface: ViewModifier {

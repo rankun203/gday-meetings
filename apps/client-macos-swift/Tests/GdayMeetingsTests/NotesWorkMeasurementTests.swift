@@ -47,7 +47,7 @@ import Testing
         var published = ""
         var editor = MarkdownNotesEditor(
             meetingID: UUID(), markdown: "", editable: true, clock: { 30 }, canPlay: { false }, play: { _ in },
-            changed: { published = $0 }, flush: {})
+            changed: { published = $0 }, edited: {}, flush: {})
         let source = Self.syntheticNotes(bytes: bytes)
         editor.markdown = source
         text.editor = editor
@@ -144,6 +144,60 @@ import Testing
 }
 
 extension NotesWorkMeasurementTests {
+    /// The app's editor defers serialization to the save; typing visits only the edited lines.
+    @Test func typingDefersMarkdownSerializationToTheSave() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500), styleMask: [.titled], backing: .buffered,
+            defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let source = Self.syntheticNotes(bytes: 102_400)
+        var published: [String] = []
+        var edits = 0
+        var editor = MarkdownNotesEditor(
+            meetingID: UUID(), markdown: source, editable: true, clock: { 30 }, canPlay: { false }, play: { _ in },
+            changed: { published.append($0) }, edited: { edits += 1 }, flush: {})
+        let text = NotesTextView(usingTextLayoutManager: true)
+        text.editor = editor
+        text.isEditable = true
+        text.allowsUndo = true
+        text.frame = window.contentView!.bounds
+        window.contentView = text
+        window.makeFirstResponder(text)
+        text.delegate = text
+        text.textStorage?.delegate = text
+        text.load(source)
+        text.layoutSubtreeIfNeeded()
+        // Warm one edit so one-time work (first normalization) is outside the window.
+        text.insertText("w", replacementRange: NSRange(location: text.string.utf16.count / 2, length: 0))
+        text.publishIfEdited()
+        let base = try #require(published.last)
+        editor.markdown = base
+        editor.update(text)
+        published = []
+        edits = 0
+        let counters = NotesWorkCounters()
+        NotesWorkCounters.$current.withValue(counters) {
+            for offset in 0..<5 {
+                text.insertText("x", replacementRange: NSRange(location: 2000 + offset, length: 0))
+                // SwiftUI re-renders with the unchanged draft; that must not reload over the keystrokes.
+                editor.markdown = base
+                editor.update(text)
+            }
+        }
+        #expect(edits == 5)
+        #expect(published.isEmpty)
+        #expect(counters[.markdownSerializations] == 0)
+        #expect(counters[.lineVisits] < 100, "lineVisits=\(counters[.lineVisits])")
+        #expect(text.string.contains("xxxxx"))
+        text.publishIfEdited()
+        text.publishIfEdited()
+        #expect(published.count == 1)
+        #expect(published.last == text.document.markdown)
+        #expect(published.last?.contains("xxxxx") == true)
+    }
+
     /// Records how native typing undo groups interact with document metadata undo.
     @Test func separatelyGroupedTypingUndoProbe() throws {
         _ = NSApplication.shared

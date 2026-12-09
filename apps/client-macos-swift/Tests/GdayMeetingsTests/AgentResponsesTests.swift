@@ -9,6 +9,7 @@ final class MockAgentTransport: AgentHTTPTransport, @unchecked Sendable {
         var status = 200
         var mimeType = "text/event-stream"
         var body: String
+        var retryAfter: Duration? = nil
     }
     private let lock = NSLock()
     private var responses: [Response]
@@ -25,14 +26,15 @@ final class MockAgentTransport: AgentHTTPTransport, @unchecked Sendable {
 
     func exchange<T>(
         _ request: URLRequest, trace: NetworkTrace,
-        consume: (Int, String?, AgentBytes) async throws -> (value: T, receivedBytes: Int)
+        consume: (AgentHTTPHead, AgentBytes) async throws -> (value: T, receivedBytes: Int)
     ) async throws -> T {
         let response: Response = try lock.withLock {
             requests.append(request)
             guard !responses.isEmpty else { throw URLError(.badServerResponse) }
             return responses.removeFirst()
         }
-        return try await consume(response.status, response.mimeType, AgentBytes(Data(response.body.utf8))).value
+        let head = AgentHTTPHead(status: response.status, mimeType: response.mimeType, retryAfter: response.retryAfter)
+        return try await consume(head, AgentBytes(Data(response.body.utf8))).value
     }
 }
 
@@ -106,8 +108,60 @@ struct AgentResponsesTests {
 
         #expect(reply.toolCalls == [AgentToolCall(id: "call_2", name: "finish", arguments: #"{"answer":"Friday"}"#)])
         #expect(reply.finishReason == "tool_calls")
-        #expect(reply.usage == AgentUsage(inputTokens: 1200, outputTokens: 40, cachedInputTokens: 1024))
+        // The response names no model and reports no cost: the configured model fills in, cost stays
+        // unknown. The usage records the effort the request sent.
+        #expect(
+            reply.usage
+                == AgentUsage(
+                    inputTokens: 1200, outputTokens: 40, cachedInputTokens: 1024, model: "gpt-6-luna",
+                    reasoningEffort: "low"))
         #expect(reply.reasoning.first?["encrypted_content"] == "next")
+    }
+
+    @Test func responsesUsageCarriesTheReportedModelAndCost() throws {
+        let body = #"""
+            {"model":"openai/gpt-6-luna-0601","status":"completed","usage":{"input_tokens":2000,"output_tokens":50,"input_tokens_details":{"cached_tokens":1500},"cost":0.0041},"output":[{"type":"message","content":[{"type":"output_text","text":"Done."}]}]}
+            """#
+        let reply = try AgentResponsesDecoder.decodeComplete(Data(body.utf8))
+        #expect(
+            reply.usage
+                == AgentUsage(
+                    inputTokens: 2000, outputTokens: 50, cachedInputTokens: 1500, model: "openai/gpt-6-luna-0601",
+                    cost: 0.0041))
+    }
+
+    @Test func chatUsageCarriesTheStreamedModelAndCost() throws {
+        var decoder = AgentStreamDecoder()
+        let stream = Self.sse([
+            #"{"model":"openai/gpt-6-luna","choices":[{"index":0,"delta":{"content":"Done."}}]}"#,
+            #"{"model":"openai/gpt-6-luna","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            #"{"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":12,"cost":0}}"#,
+            "[DONE]",
+        ])
+        for byte in Array(stream.utf8) { try decoder.receive(byte) }
+        let reply = try decoder.reply()
+        // A free model reports zero, which is a known cost.
+        #expect(reply.usage == AgentUsage(inputTokens: 900, outputTokens: 12, model: "openai/gpt-6-luna", cost: 0))
+    }
+
+    @Test func chatUsageWithoutCostLeavesItUnknown() throws {
+        let body =
+            #"{"choices":[{"index":0,"message":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#
+        let reply = try AgentStreamDecoder.decodeComplete(Data(body.utf8))
+        #expect(reply.usage?.cost == nil)
+        #expect(reply.usage?.model == nil)
+    }
+
+    @Test func usageTotalsKnowTheirCostOnlyWhenEveryPartReportedOne() {
+        let first = AgentUsage(inputTokens: 1000, outputTokens: 10, cachedInputTokens: 400, model: "a", cost: 0.001)
+        let second = AgentUsage(inputTokens: 2000, outputTokens: 20, model: "b", cost: 0.002)
+        let total = AgentUsage.zero + first + second
+        #expect(total.inputTokens == 3000 && total.outputTokens == 30 && total.cachedInputTokens == 400)
+        #expect(abs((total.cost ?? -1) - 0.003) < 1e-12)
+        #expect(total.model == "b")
+        #expect((total + AgentUsage(inputTokens: 5)).cost == nil)
+        #expect((AgentUsage(inputTokens: 5) + first).cost == nil)
+        #expect(AgentUsage.zero.cost == 0)
     }
 
     @Test func responsesStreamReportsArgumentsAsTheyGrow() async throws {
@@ -142,6 +196,7 @@ struct AgentResponsesTests {
         #expect(memory.choice(for: client.memoryKey) == .chatCompletions)
         // Chat Completions keeps its behavior: reasoning off for gpt-6, as tools require there.
         #expect(transport.body(1)["reasoning_effort"] as? String == "none")
+        // Hosts other than OpenAI may reject `store`, so Chat Completions leaves it out there.
         #expect(transport.body(1)["store"] == nil)
     }
 
@@ -152,7 +207,9 @@ struct AgentResponsesTests {
         ])
         let client = OpenAIAgentModelClient(
             connection: Self.connection(), transport: transport, memory: AgentAPIMemory())
-        await #expect(throws: ServiceHTTPStatusError.self) { _ = try await client.respond(Self.request()) }
+        await #expect(
+            throws: AgentModelError.httpStatus(statusCode: 401, message: "Invalid key", retryAfter: nil)
+        ) { _ = try await client.respond(Self.request()) }
         #expect(transport.paths == ["/v1/responses"])
         #expect(OpenAIAgentModelClient.responsesMissing(statusCode: 405, message: ""))
         #expect(OpenAIAgentModelClient.responsesMissing(statusCode: 400, message: "Unrecognized request URL"))
@@ -205,7 +262,7 @@ struct AgentResponsesTests {
         ])
         let client = OpenAIAgentModelClient(
             connection: Self.connection(api: .responses), transport: transport, memory: AgentAPIMemory())
-        await #expect(throws: AgentModelError.invalidResponse("The model returned an error: Server overloaded")) {
+        await #expect(throws: AgentModelError.providerFailed(code: nil, message: "Server overloaded")) {
             _ = try await client.respond(Self.request())
         }
     }
@@ -219,7 +276,7 @@ struct AgentResponsesTests {
         let transport = MockAgentTransport([.init(body: cut)])
         let client = OpenAIAgentModelClient(
             connection: Self.connection(api: .responses), transport: transport, memory: AgentAPIMemory())
-        await #expect(throws: AgentModelError.invalidResponse("The model stream ended before the reply finished.")) {
+        await #expect(throws: AgentModelError.streamEnded) {
             _ = try await client.respond(Self.request())
         }
         // Chat Completions: a call without a finish reason or [DONE] is cut off too.
@@ -229,7 +286,7 @@ struct AgentResponsesTests {
         let chat = OpenAIAgentModelClient(
             connection: Self.connection(api: .chatCompletions), transport: MockAgentTransport([.init(body: chatCut)]),
             memory: AgentAPIMemory())
-        await #expect(throws: AgentModelError.invalidResponse("The model stream ended before the reply finished.")) {
+        await #expect(throws: AgentModelError.streamEnded) {
             _ = try await chat.respond(Self.request())
         }
     }

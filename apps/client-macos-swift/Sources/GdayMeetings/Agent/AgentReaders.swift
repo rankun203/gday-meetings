@@ -516,6 +516,14 @@ struct AgentMarkdownReader: AgentContentReader {
         ["md", "markdown"].contains((entry.path as NSString).pathExtension.lowercased())
     }
     func read(_ entry: AgentEntry, selector: AgentSelector?, context: AgentReadContext) throws -> AgentReadOutput {
+        var selector = selector
+        // A passage quotes rendered text; its source line can differ in formatting.
+        if case .around(.quote(let quote), let before, let after)? = selector,
+            let text = try context.library.text(entry),
+            let line = NotesReadingDocument.sourceLine(ofSearchableQuote: quote, in: text)
+        {
+            selector = .around(.line(line), before: before, after: after)
+        }
         let output = try readSection(entry, selector: selector, context: context)
         // Meeting notes and summaries are citable by section when the run labels passages.
         guard let evidence = AgentRunContext.evidence,
@@ -990,15 +998,25 @@ struct AgentAudioReader: AgentContentReader {
 
 /// `meetings/<folder>`: title and date from `metadata.json`.
 struct AgentMeetingFolderDescriber: AgentEntryDescriber {
+    /// A meeting folder's parsed `metadata.json` and its library-relative path.
+    static func metadata(_ folder: String, library: AgentLibrary) -> (json: AgentJSON, source: String)? {
+        guard let metadata = try? library.entry(AgentText.join(folder, MeetingFile.metadata.relativePath)),
+            let text = try? library.text(metadata), let json = AgentJSON.parse(text)
+        else { return nil }
+        return (json, metadata.path)
+    }
+
+    static func created(_ json: AgentJSON) -> Date? {
+        json["createdAt"]?.doubleValue.map { Date(timeIntervalSinceReferenceDate: $0) }
+    }
+
     func describe(_ entry: AgentEntry, library: AgentLibrary) -> (text: String, source: String)? {
         let parts = entry.path.split(separator: "/")
         guard entry.isDirectory, parts.count == 2, parts[0] == AgentLibrary.meetingsFolder,
-            let metadata = try? library.entry(AgentText.join(entry.path, MeetingFile.metadata.relativePath)),
-            let text = try? library.text(metadata), let json = AgentJSON.parse(text)
+            let (json, source) = Self.metadata(entry.path, library: library)
         else { return nil }
         var label = json["title"]?.stringValue ?? ""
-        if let created = json["createdAt"]?.doubleValue {
-            let date = Date(timeIntervalSinceReferenceDate: created)
+        if let date = Self.created(json) {
             label += " · " + AgentText.shown(date)
         }
         if let duration = json["duration"]?.doubleValue, duration > 0 { label += " · " + AgentText.time(duration) }
@@ -1008,7 +1026,7 @@ struct AgentMeetingFolderDescriber: AgentEntryDescriber {
         let people = (json["personIDs"]?.arrayValue ?? []).compactMap { $0.stringValue.flatMap { names.people[$0] } }
         if !tags.isEmpty { label += " · tags: " + tags.joined(separator: ", ") }
         if !people.isEmpty { label += " · people: " + people.joined(separator: ", ") }
-        return label.isEmpty ? nil : (label, metadata.path)
+        return label.isEmpty ? nil : (label, source)
     }
 }
 

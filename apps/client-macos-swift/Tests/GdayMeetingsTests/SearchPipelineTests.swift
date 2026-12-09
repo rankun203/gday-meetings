@@ -160,7 +160,7 @@ struct SearchPipelineTests {
                 == "Found 1,234 matches in 1.500 seconds.")
         #expect(
             SearchCompletionSummary(matches: 36, seconds: 4.12, turns: 3, searches: 8).text(locale: locale)
-                == "Searched in 3 turns and 8 searches, found 36 matches in 4.120 seconds.")
+                == "Found 36 matches in 4.120 seconds (3 turns, 8 searches).")
     }
 }
 

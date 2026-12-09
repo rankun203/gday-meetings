@@ -21,9 +21,13 @@ final class ProviderDraftCoordinator: ObservableObject {
     }
     private var isConfirming = false
 
-    func draft(for saved: ServiceProvider) -> ServiceProvider { drafts[saved.id] ?? saved }
+    func draft(for saved: ServiceProvider) -> ServiceProvider {
+        drafts[saved.id]?.keepingRecorded(of: saved) ?? saved
+    }
     func update(_ provider: ServiceProvider) { drafts[provider.id] = provider }
-    func draft(for saved: ServiceConnection) -> ServiceConnection { connectionDrafts[saved.id] ?? saved }
+    func draft(for saved: ServiceConnection) -> ServiceConnection {
+        connectionDrafts[saved.id]?.keepingFacts(of: saved) ?? saved
+    }
     func update(_ connection: ServiceConnection) { connectionDrafts[connection.id] = connection }
     func clear(_ id: UUID) {
         drafts.removeValue(forKey: id)
@@ -53,8 +57,12 @@ final class ProviderDraftCoordinator: ObservableObject {
         connection.setImageSupport(draft.supportsImages, endpoint: draft.endpoint, model: draft.model)
         return connection
     }
+    /// The trimmed endpoint and model, as saves store them, so a choice made while a name is padded
+    /// matches the provider after saving.
     private func imageTarget(for provider: ServiceProvider, in settings: AppSettings) -> ImageInputDraft? {
-        let resolved = settings.resolved(provider)
+        var normalized = provider
+        normalized.normalizeOverrides()
+        let resolved = settings.resolved(normalized)
         guard let connection = settings.connection(for: provider), !resolved.model.isEmpty else { return nil }
         return ImageInputDraft(
             connectionID: connection.id, endpoint: resolved.endpoint, model: resolved.model, supportsImages: nil)
@@ -64,9 +72,11 @@ final class ProviderDraftCoordinator: ObservableObject {
         selection = id
     }
     func hasChanges(in settings: AppSettings) -> Bool {
-        settings.providers.contains { provider in drafts[provider.id].map { $0 != provider } ?? false }
+        settings.providers.contains { provider in
+            drafts[provider.id].map { $0.keepingRecorded(of: provider) != provider } ?? false
+        }
             || settings.connections.contains { connection in
-                connectionDrafts[connection.id].map { $0 != connection } ?? false
+                connectionDrafts[connection.id].map { $0.keepingFacts(of: connection) != connection } ?? false
             }
             || settings.providers.contains { provider in
                 imageInputChange(for: draft(for: provider), in: settings) != nil
@@ -77,15 +87,16 @@ final class ProviderDraftCoordinator: ObservableObject {
     func applied(to saved: AppSettings) -> AppSettings? {
         var settings = saved
         settings.providers = saved.providers.map { provider in
-            guard var value = drafts[provider.id] else { return provider }
+            guard var value = drafts[provider.id]?.keepingRecorded(of: provider) else { return provider }
             value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-            value.endpoint = value.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            value.normalizeOverrides()
             return value
         }
         settings.connections = saved.connections.map { connection in
-            guard var value = connectionDrafts[connection.id] else { return connection }
+            guard var value = connectionDrafts[connection.id]?.keepingFacts(of: connection) else { return connection }
             value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
             value.endpoint = value.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            value.model = value.model.trimmingCharacters(in: .whitespacesAndNewlines)
             return value
         }
         // Image Input applies to the endpoint and model the edited provider resolves to.
@@ -134,7 +145,8 @@ final class ProviderDraftCoordinator: ObservableObject {
         var error: String?
         let accepted = resolve(decision, saved: store.settings) { settings in
             let previous = store.settings
-            store.settings = settings
+            // One write: newly chosen models get the prices retrieved with their lists.
+            store.settings = store.withModelPrices(settings)
             guard store.saveSettings() else {
                 store.settings = previous
                 error = store.errorMessage ?? "Couldn’t save provider settings. Try again."

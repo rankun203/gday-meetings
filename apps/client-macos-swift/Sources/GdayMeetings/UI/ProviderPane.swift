@@ -10,12 +10,14 @@ extension MeetingStore {
         guard let index = settings.providers.firstIndex(where: { $0.id == draft.id }) else {
             return "This provider was removed."
         }
-        var value = draft
+        var value = draft.keepingRecorded(of: settings.providers[index])
         value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        value.endpoint = value.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.normalizeOverrides()
         if !value.usesCustomEndpoint { value.apiKey = "" }
         let previous = settings
         settings.providers[index] = value
+        // One write: a newly chosen model gets the price retrieved with the list it was chosen from.
+        settings = withModelPrices(settings)
         guard saveSettings() else {
             settings = previous
             return errorMessage ?? "Couldn’t save provider settings. Try again."
@@ -28,11 +30,14 @@ extension MeetingStore {
         guard let index = settings.connections.firstIndex(where: { $0.id == draft.id }) else {
             return "This connection was removed."
         }
-        var value = draft
+        var value = draft.keepingFacts(of: settings.connections[index])
         value.name = value.name.trimmingCharacters(in: .whitespacesAndNewlines)
         value.endpoint = value.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        value.model = value.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let previous = settings
         settings.connections[index] = value
+        // One write: a newly chosen model gets the price retrieved with the list it was chosen from.
+        settings = withModelPrices(settings)
         guard saveSettings() else {
             settings = previous
             return errorMessage ?? "Couldn’t save connection settings. Try again."
@@ -144,6 +149,12 @@ struct ProviderSaveSection: View {
     }
 }
 
+/// Store Requests wording shared by the connection and provider panes.
+enum StoreRequestsText {
+    static let description =
+        "OpenAI keeps the content of each request and response, including meeting text, and lists it in Logs."
+}
+
 /// Connection choice for providers that send requests. LLM features may also use their own
 /// endpoint (with its own API key) or model; worker providers use their connection as is.
 struct ProviderConnectionSection<Footer: View>: View {
@@ -152,7 +163,7 @@ struct ProviderConnectionSection<Footer: View>: View {
     @ViewBuilder var footer: () -> Footer
     @ViewState private var useCustomEndpoint = false
     @ViewState private var useCustomModel = false
-    @ViewState private var models: [ProviderModel] = []
+    @ViewState private var displayed = DisplayedModelList()
 
     private var kind: ConnectionKind { draft.kind.connectionKind ?? .openAICompatible }
     private var candidates: [ServiceConnection] { store.settings.connections.filter { $0.kind == kind } }
@@ -194,7 +205,25 @@ struct ProviderConnectionSection<Footer: View>: View {
                 }
                 .pickerStyle(.radioGroup).horizontalRadioGroupLayout()
                 if useCustomModel {
-                    LabeledContent("Custom Model") { ModelComboBox(text: $draft.model, models: models) }
+                    LabeledContent("Custom Model") { ModelComboBox(text: $draft.model, models: displayed.models) }
+                    if let customModelPrice { ModelPriceText(price: customModelPrice) }
+                }
+                Picker("Reasoning Effort", selection: $draft.reasoningEffort) {
+                    Text(connectionEffortTitle).tag(nil as ReasoningEffort?)
+                    Divider()
+                    ForEach(ReasoningEffort.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
+                }
+                // Shown for the endpoint this provider sends to; only OpenAI receives `store`.
+                if ProviderEndpoint.isOpenAI(useCustomEndpoint ? draft.endpoint : resolvedConnection?.endpoint ?? "") {
+                    Picker(selection: $draft.storesRequests) {
+                        Text(connectionStoreTitle).tag(nil as Bool?)
+                        Divider()
+                        Text("On").tag(Optional(true))
+                        Text("Off").tag(Optional(false))
+                    } label: {
+                        Text("Store Requests")
+                        Text(StoreRequestsText.description)
+                    }
                 }
             }
             footer()
@@ -209,6 +238,15 @@ struct ProviderConnectionSection<Footer: View>: View {
     private var connectionModelTitle: String {
         let model = useCustomEndpoint ? "" : resolvedConnection?.model ?? ""
         return model.isEmpty ? "Use Connection" : "Use Connection: \(model)"
+    }
+
+    /// Names the connection's effort, which applies even with a custom model.
+    private var connectionEffortTitle: String {
+        "Use Connection: \(resolvedConnection?.reasoningEffort?.title ?? "Automatic")"
+    }
+
+    private var connectionStoreTitle: String {
+        "Use Connection: \(resolvedConnection?.storesRequests == true ? "On" : "Off")"
     }
 
     private var customEndpointBinding: Binding<Bool> {
@@ -232,20 +270,37 @@ struct ProviderConnectionSection<Footer: View>: View {
             })
     }
 
+    /// The list the custom model menu belongs to now: its owner and endpoint.
+    private var listIdentity: String {
+        DisplayedModelList.identity(
+            listID: store.modelListID(for: draft), endpoint: store.settings.resolved(draft).endpoint)
+    }
+
+    /// The custom model's price: from the shown list when it is this endpoint's, else the stored one.
+    private var customModelPrice: ModelPrice? {
+        var normalized = draft
+        normalized.normalizeOverrides()
+        guard !normalized.model.isEmpty else { return nil }
+        if let listed = displayed.model(normalized.model, identity: listIdentity) { return listed.price }
+        return store.settings.modelPrice(for: normalized)
+    }
+
     private var modelListKey: String? {
         guard draft.kind.allowsOverrides, useCustomModel else { return nil }
-        let target = store.settings.resolved(draft)
-        return [target.endpoint, target.apiKey].joined(separator: "\n")
+        return [listIdentity, store.settings.resolved(draft).apiKey].joined(separator: "\n")
     }
 
     /// Lists models for the custom model menu from the cache, or once from the endpoint. Free metadata.
+    /// A list for another endpoint is cleared first, so a failed or cancelled retrieval shows none.
     private func loadModels() async {
         guard modelListKey != nil else { return }
         let target = store.settings.resolved(draft)
-        let id = store.modelListID(for: target)
+        let id = store.modelListID(for: draft)
+        let identity = listIdentity
+        displayed.begin(identity)
         let fingerprint = ProviderModelList.fingerprint(endpoint: target.endpoint)
         if let cached = store.providerModelCache.entry(providerID: id, fingerprint: fingerprint) {
-            models = cached.value
+            displayed.show(cached.value, for: identity)
             return
         }
         guard target.isEnabled || draft.usesCustomEndpoint, (try? ProviderEndpoint.base(target.endpoint)) != nil else {
@@ -254,12 +309,11 @@ struct ProviderConnectionSection<Footer: View>: View {
         do { try await Task.sleep(for: ProviderModelListPolicy.debounce) }
         catch { return }
         guard
-            let fetched = try? await ProviderModelList.fetch(
-                targetID: draft.id, name: draft.name, endpoint: target.endpoint, apiKey: target.apiKey),
+            let fetched = try? await store.retrieveModelList(
+                targetID: draft.id, name: draft.name, endpoint: target.endpoint, apiKey: target.apiKey, listID: id),
             !Task.isCancelled
         else { return }
-        models = fetched.value
-        store.storeModelList(fetched.value, id: id, fingerprint: fingerprint)
+        displayed.show(fetched, for: identity)
     }
 }
 

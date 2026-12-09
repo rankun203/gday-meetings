@@ -3,12 +3,25 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum SummaryImageSupport {
-    /// The person's saved choice for this endpoint and model wins; otherwise the model list decides.
-    static func resolve(saved: Bool?, model: String, models: [ProviderModel]) -> Bool? {
-        if let saved { return saved }
-        guard let modalities = models.first(where: { $0.id == model })?.inputModalities, !modalities.isEmpty
-        else { return nil }
-        return modalities.contains("image")
+    enum Source: Equatable { case choice, endpoint, priceList }
+
+    /// The person's saved choice for this endpoint and model wins; then the endpoint's model list
+    /// (OpenRouter's input modalities); then the price list (`learned` is its stored value). Nil
+    /// when none says.
+    static func resolution(saved: Bool?, learned: Bool? = nil, model: String, models: [ProviderModel]) -> (
+        supported: Bool, source: Source
+    )? {
+        if let saved { return (saved, .choice) }
+        let listed = models.first { $0.id == model }
+        if let modalities = listed?.inputModalities, !modalities.isEmpty {
+            return (modalities.contains("image"), .endpoint)
+        }
+        if let supported = listed?.listImageSupport ?? learned { return (supported, .priceList) }
+        return nil
+    }
+
+    static func resolve(saved: Bool?, learned: Bool? = nil, model: String, models: [ProviderModel]) -> Bool? {
+        resolution(saved: saved, learned: learned, model: model, models: models)?.supported
     }
 }
 
@@ -61,10 +74,8 @@ enum SummaryImages {
 }
 
 @MainActor extension MeetingStore {
-    /// Model lists belong to the endpoint: a connection's list, or a provider's own for a custom endpoint.
-    func modelListID(for resolved: ServiceProvider) -> UUID {
-        resolved.usesCustomEndpoint ? resolved.id : settings.connection(for: resolved)?.id ?? resolved.id
-    }
+    /// See `AppSettings.modelListID(for:)`. Pass the provider as stored or drafted, not resolved.
+    func modelListID(for provider: ServiceProvider) -> UUID { settings.modelListID(for: provider) }
 
     func storeModelList(_ models: [ProviderModel], id: UUID, fingerprint: String) {
         providerModelCache.store(
@@ -79,19 +90,27 @@ enum SummaryImages {
             provider: provider, meeting: meeting, people: people, instructions: instructions)
         guard !NotesImageReference.parse(in: NotesDocument(meeting.notes).text).isEmpty else { return messages }
         let saved = settings.imageSupport(for: provider)
-        let listID = modelListID(for: provider)
+        // `provider` is resolved; the list and learned facts belong to the provider as stored.
+        let stored = settings.provider(provider.id) ?? provider
+        let learned = settings.listFact(for: stored)?.learnedImageSupport
+        let listID = modelListID(for: stored)
         let fingerprint = ProviderModelList.fingerprint(endpoint: provider.endpoint)
         var models = providerModelCache.entry(providerID: listID, fingerprint: fingerprint)?.value ?? []
-        if SummaryImageSupport.resolve(saved: saved, model: provider.model, models: models) == nil {
-            if let fetched = try? await ProviderModelList.fetch(
-                targetID: provider.id, name: provider.name, endpoint: provider.endpoint, apiKey: provider.apiKey)
+        if SummaryImageSupport.resolve(saved: saved, learned: learned, model: provider.model, models: models) == nil {
+            // Image support is unknown, so this retrieves the model list; like every model-list
+            // retrieval it may refresh the price list, which also says which models accept images.
+            if let fetched = try? await retrieveModelList(
+                targetID: provider.id, name: provider.name, endpoint: provider.endpoint, apiKey: provider.apiKey,
+                listID: listID, downloadingPrices: true)
             {
-                models = fetched.value
-                storeModelList(fetched.value, id: listID, fingerprint: fingerprint)
+                models = fetched
             }
         }
         try Task.checkCancellation()
-        guard let supported = SummaryImageSupport.resolve(saved: saved, model: provider.model, models: models) else {
+        guard
+            let supported = SummaryImageSupport.resolve(
+                saved: saved, learned: learned, model: provider.model, models: models)
+        else {
             throw ServiceError(
                 "This model’s image support is unknown. Choose Supports Images or Text Only under Image Input in the Summarization provider, then generate the summary again."
             )

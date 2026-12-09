@@ -36,12 +36,6 @@ struct LibrarySearchResultsView: View {
         session.peopleResolution.candidates.filter { !session.peopleResolution.unambiguousPeople.contains($0.personID) }
     }
 
-    /// Partial counts while providers finish; the timed summary once results are final.
-    private var status: String {
-        if !session.isLoading, let completion = session.completion { return completion.text() }
-        return session.total.map { "\($0.formatted()) \($0 == 1 ? "match" : "matches")" } ?? "Searching…"
-    }
-
     private var isSmart: Bool { session.provider == .smart }
 
     var body: some View {
@@ -52,7 +46,8 @@ struct LibrarySearchResultsView: View {
                     play: selectMatch,
                     navigate: navigate, retry: retry, searchWithQuickSearch: searchWithQuickSearch
                 )
-                .inspectorColumnWidth(min: 280, ideal: 340, max: 440)
+                // Wide enough that a compact answer item reads in two or three lines; people can drag it wider.
+                .inspectorColumnWidth(min: 280, ideal: 400, max: 560)
             }
             // Measures the whole detail column, inspector included.
             .onGeometryChange(for: Bool.self) {
@@ -63,7 +58,9 @@ struct LibrarySearchResultsView: View {
             // Initial too: a search from another screen creates this view with its run already started.
             .onChange(of: session.smart.runID, initial: true) {
                 // Each Smart Search opens the answer beside wide results, unless hidden this session.
-                guard isSmart else { return }
+                // Once per run: returning to Search restores the inspector as it was left.
+                guard isSmart, session.smart.answerOpenedRunID != session.smart.runID else { return }
+                session.smart.answerOpenedRunID = session.smart.runID
                 answerPresented.wrappedValue = fitsAnswer && !SearchProviderSwitch.shared.answerHidden
             }
             .onChange(of: isSmart) { _, smart in if !smart { answerPresented.wrappedValue = false } }
@@ -105,7 +102,7 @@ struct LibrarySearchResultsView: View {
                         }
                     }
                     else {
-                        Text(status).font(.headline)
+                        if let status = session.status { Text(status).font(.headline) }
                         if session.isLoading { ProgressView().controlSize(.small) }
                     }
                     Spacer()
@@ -224,7 +221,7 @@ struct LibrarySearchResultsView: View {
     }
 
     /// Keyed by meetings so a streaming draft checks the library only when a meeting is added.
-    private var answerMeetings: Set<UUID> { Set(session.smart.answer.shownAnswer?.points.map(\.meetingID) ?? []) }
+    private var answerMeetings: Set<UUID> { Set(session.smart.answer.shownAnswer?.meetingIDs ?? []) }
 
     private struct AnswerMeetingsKey: Equatable {
         let meetings: Set<UUID>

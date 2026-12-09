@@ -265,6 +265,20 @@ struct AgentGrepTool: AgentTool {
     /// returns what it found, so it can't consume the run's time limit.
     var timeLimit: Duration = .seconds(20)
     var capability: AgentToolCapability { .read }
+    /// Output tokens per call, about one search query's 10–15 passages. Grep output stays in
+    /// every later request, so each token here is paid again on every remaining turn. It is fixed:
+    /// given a size parameter, models asked for 1.5–3.5 times this in almost every call. More
+    /// comes from the cursor or a narrower search.
+    static let tokens = 2_000
+    /// Bytes one matching line may use, so a long line can't take the whole budget.
+    static let lineLimit = 600
+    /// Matching lines counted before the scan stops, newest meetings first: the earlier default
+    /// line limit, so a scan costs what it did. Counting every match of a common term reads the
+    /// whole library: at 1,000, the slowest quarter of recorded calls took 6–14 seconds instead
+    /// of 1–6. A fixed number keeps the scan, and so the order cursors page through, the same
+    /// on every call.
+    static let countLimit = 200
+
     var spec: AgentToolSpec {
         AgentToolSpec(
             name: "grep",
@@ -279,25 +293,68 @@ struct AgentGrepTool: AgentTool {
                     "name": AgentSchema.string("Glob limiting file names, such as transcript.jsonl or *.md."),
                     "regex": AgentSchema.boolean("Treat pattern as a regular expression."),
                     "caseSensitive": AgentSchema.boolean("Match case."),
-                    "limit": AgentSchema.integer("Matching lines to return, up to 1000. Default 200."),
+                    "cursor": AgentSchema.string("Cursor from the previous page."),
                 ], required: ["pattern"]))
     }
 
+    /// The pattern and whatever else tells two calls apart, such as `grep “budget” *.md in notes.md`.
     func summarize(_ arguments: AgentJSON) -> String {
-        "grep " + AgentLibraryTools.quoted(arguments["pattern"]?.stringValue ?? "")
+        var parts = ["grep " + AgentLibraryTools.quoted(arguments["pattern"]?.stringValue ?? "")]
+        if let name = arguments["name"]?.stringValue, !name.isEmpty { parts.append(name) }
+        if let path = arguments["path"]?.stringValue?.trimmingCharacters(in: CharacterSet(charactersIn: "/ .")),
+            !path.isEmpty
+        {
+            parts.append("in " + (path as NSString).lastPathComponent)
+        }
+        if arguments["regex"]?.boolValue == true { parts.append("regex") }
+        if arguments["caseSensitive"]?.boolValue == true { parts.append("match case") }
+        let cursor = AgentLibraryTools.cursor(arguments)
+        if cursor > 0 { parts.append("from \(cursor + 1)") }
+        return parts.joined(separator: " ")
     }
 
     func execute(_ arguments: AgentJSON) async throws -> AgentToolResult {
         let pattern = try arguments.requiredString("pattern")
         let start = try library.entry(arguments["path"]?.stringValue ?? "")
         let glob = arguments["name"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
-        let limit = arguments.optionalInt("limit", default: 200, range: 1...1000)
-        let matcher = try AgentGrepMatcher(
-            pattern: pattern, regex: arguments["regex"]?.boolValue == true,
-            caseSensitive: arguments["caseSensitive"]?.boolValue ?? false)
+        let regex = arguments["regex"]?.boolValue == true
+        let caseSensitive = arguments["caseSensitive"]?.boolValue ?? false
+        let matcher = try AgentGrepMatcher(pattern: pattern, regex: regex, caseSensitive: caseSensitive)
+        let offset = AgentLibraryTools.cursor(arguments)
+        let search = { @Sendable in
+            try await self.search(start, glob: glob, matcher: matcher, offset: offset)
+        }
+        guard let evidence = AgentRunContext.evidence else { return try await search() }
+        // An identical call in this run, even a concurrent one, reuses the first scan instead of
+        // reading the library again. It returns the whole output: the loop may have cut the
+        // first one to fit the context, and the tool can't tell what reached the model.
+        let key = ["grep", pattern, start.path, glob ?? "", "\(regex)", "\(caseSensitive)", "\(offset)"]
+            .joined(separator: "\u{1F}")
+        var (result, repeated) = try await evidence.shared(key, search)
+        if repeated { result.counts["repeated"] = 1 }
+        return result
+    }
+
+    /// One file's matching lines, after the secret rule.
+    private struct FileMatches {
+        let entry: AgentEntry
+        let structural: Bool
+        let lines: [Int]
+    }
+
+    /// One block's matches in a meeting folder, or in a file outside meetings, in sequence order.
+    private struct Group {
+        let key: String
+        var items: [(file: Int, line: Int)] = []
+        var created: Date? = nil
+        var label: String? = nil
+    }
+
+    private func search(
+        _ start: AgentEntry, glob: String?, matcher: AgentGrepMatcher, offset: Int
+    ) async throws -> AgentToolResult {
         let deadline = ContinuousClock.now + timeLimit
         let shouldStop = { Task.isCancelled || ContinuousClock.now >= deadline }
-
         var files: [AgentEntry] = []
         if start.isDirectory {
             try library.walk(start, maxDepth: 12) { entry, _ in
@@ -310,80 +367,284 @@ struct AgentGrepTool: AgentTool {
         else {
             files = [start]
         }
-        var output: [String] = []
-        var paths: [String] = []
-        var matched = 0
-        var truncated = false
+
+        // Matches form one sequence: files newest first (meeting folder names begin with their
+        // date), lines in file order. Counting stops at a fixed number, within the time limit, and
+        // a cursor past it counts the next block of that size. A block therefore holds the same
+        // matches on every call, and its order depends on nothing else.
+        let block = offset / Self.countLimit
+        let cap = (block + 1) * Self.countLimit
+        var found: [FileMatches] = []
+        var sequence: [(file: Int, line: Int)] = []
         var searched = 0
         var stoppedEarly = false
-        // Output shares the read tool's per-call cap, so one grep can't fill the token budget.
-        var characters = 0
-        var omitted: (count: Int, path: String, line: Int)? = nil
-        for entry in files {
+        var capped = false
+        for entry in files.reversed() {
+            guard sequence.count < cap else {
+                capped = true
+                break
+            }
             try Task.checkCancellation()
             guard !shouldStop() else {
                 stoppedEarly = true
                 break
             }
             searched += 1
-            let reader = formats.reader(for: entry)
             // Matching runs on the file as stored; only the lines shown are redacted. A file
             // re-rendered by structural redaction is searched in its redacted form instead.
             let structural = library.isStructurallyRedacted(entry)
-            guard !(reader is AgentAudioReader), entry.size <= AgentLibrary.textLimit,
+            guard !(formats.reader(for: entry) is AgentAudioReader), entry.size <= AgentLibrary.textLimit,
                 let text = try? (structural ? library.text(entry) : library.unredactedText(entry))
             else { continue }
-            // One extra line tells whether the limit cut the results.
-            let found = matcher.matchingLines(in: text, limit: limit - matched + 1, shouldStop: shouldStop)
+            let scan = matches(
+                in: text, structural: structural, matcher: matcher, wanted: cap - sequence.count,
+                shouldStop: shouldStop)
             try Task.checkCancellation()
-            if !found.lines.isEmpty {
-                let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-                var fileLines: [String] = []
-                characters += entry.path.count + 1
-                for (position, index) in found.lines.enumerated() where index < lines.count {
-                    guard matched < limit else {
-                        truncated = true
-                        break
+            if !scan.lines.isEmpty {
+                sequence += scan.lines.map { (found.count, $0) }
+                found.append(FileMatches(entry: entry, structural: structural, lines: scan.lines))
+            }
+            if scan.more { capped = true }
+            if scan.stopped { stoppedEarly = true }
+            if scan.more || scan.stopped { break }
+        }
+        let total = sequence.count
+
+        // Lines are reread only for the files a page shows.
+        var texts: [Int: [Substring]] = [:]
+        var rendered: [Int: [Int: String]] = [:]
+        func shown(_ file: Int, _ index: Int) -> String {
+            if let line = rendered[file]?[index] { return line }
+            let match = found[file]
+            if texts[file] == nil {
+                let text =
+                    (try? (match.structural ? library.text(match.entry) : library.unredactedText(match.entry))) ?? ""
+                texts[file] = text.split(separator: "\n", omittingEmptySubsequences: false)
+            }
+            let raw = texts[file].flatMap { $0.indices.contains(index) ? String($0[index]) : nil } ?? ""
+            let line = match.structural ? raw : AgentSecrets.redactText(raw)
+            let text = formats.reader(for: match.entry).renderLine(line[...])
+            let result = "  \(index + 1): " + Self.excerpt(text, around: matcher.firstMatch(in: text))
+            rendered[file, default: [:]][index] = result
+            return result
+        }
+        // The header is written last; its room is kept from the start.
+        let room = Self.tokens * AgentLoop.bytesPerToken - 300
+
+        // Every match counted and everything fits: files in path order, as before.
+        if offset == 0 && !capped {
+            var used = 0
+            var fits = true
+            outer: for (file, match) in found.enumerated() {
+                used += match.entry.path.utf8.count + 1
+                for index in match.lines {
+                    used += shown(file, index).utf8.count + 1
+                    if used > room {
+                        fits = false
+                        break outer
                     }
-                    let line = structural ? String(lines[index]) : AgentSecrets.redactText(String(lines[index]))
-                    // A match inside a redacted secret doesn't count, so grep can't probe secret values.
-                    guard structural || matcher.matches(line) else { continue }
-                    matched += 1
-                    var rendered = reader.renderLine(line[...])
-                    if rendered.count > 400 { rendered = String(rendered.prefix(400)) + "…" }
-                    let shown = "  \(index + 1): \(rendered)"
-                    guard characters + shown.count < AgentReadTool.totalLimit else {
-                        matched -= 1
-                        omitted = (found.lines.count - position, entry.path, index + 1)
-                        break
-                    }
-                    characters += shown.count + 1
-                    fileLines.append(shown)
-                }
-                if !fileLines.isEmpty {
-                    output.append(entry.path + "\n" + fileLines.joined(separator: "\n"))
-                    paths.append(entry.path)
                 }
             }
-            if found.stopped {
-                stoppedEarly = true
-                break
+            if fits {
+                let blocks = found.indices.reversed().map { file in
+                    ([found[file].entry.path] + found[file].lines.map { shown(file, $0) }).joined(separator: "\n")
+                }
+                var header = total == 0 ? "No matches." : "\(total) matching lines in \(found.count) files"
+                header += stopNote(stoppedEarly, searched: searched, of: files.count)
+                return AgentToolResult(
+                    text: header + "\n" + blocks.joined(separator: "\n"), summary: "\(total) matches", count: total,
+                    counts: ["files": found.count, "shown": total],
+                    paths: found.reversed().map(\.entry.path))
             }
-            if truncated || omitted != nil { break }
         }
-        var header = matched == 0 ? "No matches." : "\(matched) matching lines in \(paths.count) files"
-        if let omitted {
-            header +=
-                ". Output limit reached; at least \(omitted.count) more matches from \(omitted.path) line \(omitted.line) on were left out. Narrow pattern, path or name, or read around that line"
-            truncated = false
+
+        // This block's matches by meeting, most first, then most recent.
+        let first = block * Self.countLimit
+        let members = Array(sequence[min(first, total)..<total])
+        var groups: [Group] = []
+        var groupIndex: [String: Int] = [:]
+        for item in members {
+            let key = AgentText.meetingFolder(found[item.file].entry.path) ?? found[item.file].entry.path
+            if groupIndex[key] == nil {
+                groupIndex[key] = groups.count
+                groups.append(Group(key: key))
+            }
+            groups[groupIndex[key]!].items.append(item)
         }
-        if truncated { header += ". Limit reached; narrow path or name, or raise limit" }
-        if stoppedEarly {
-            header +=
-                ". Stopped after \(timeLimit.components.seconds) seconds with \(searched) of \(files.count) files searched; narrow path or name to search the rest"
+        var sources: [String] = []
+        if groups.count > 1 {
+            for index in groups.indices where AgentText.meetingFolder(groups[index].key) == groups[index].key {
+                guard let (json, source) = AgentMeetingFolderDescriber.metadata(groups[index].key, library: library)
+                else { continue }
+                groups[index].created = AgentMeetingFolderDescriber.created(json)
+                groups[index].label = json["title"]?.stringValue
+                sources.append(source)
+            }
         }
+        groups.sort {
+            if $0.items.count != $1.items.count { return $0.items.count > $1.items.count }
+            if $0.created != $1.created { return ($0.created ?? .distantPast) > ($1.created ?? .distantPast) }
+            return $0.key < $1.key
+        }
+
+        // The overview leads the first page and uses at most half of it.
+        var overview: [String] = []
+        var used = 0
+        if offset == 0 && groups.count > 1 {
+            overview.append("Matches by meeting, most first:")
+            used += overview[0].utf8.count + 1
+            var listed = 0
+            for group in groups {
+                var line =
+                    "  \(group.key)\(group.key == AgentText.meetingFolder(group.key) ? "/" : "")  \(group.items.count)"
+                if let label = group.label, !label.isEmpty { line += "  " + label }
+                if let created = group.created { line += " · " + AgentText.shown(created) }
+                guard used + line.utf8.count + 1 <= room / 2 else { break }
+                overview.append(line)
+                used += line.utf8.count + 1
+                listed += 1
+            }
+            if listed < groups.count {
+                let rest = groups[listed...].reduce(0) { $0 + $1.items.count }
+                overview.append("  \(groups.count - listed) more with \(rest) matches")
+                used += overview[overview.count - 1].utf8.count + 1
+            }
+            overview.append("Lines:")
+            used += 7
+        }
+        else {
+            sources = []
+        }
+
+        // Lines spread across meetings: the first match of each meeting in rank order, then the
+        // second, and so on. A cursor is a position in this order; a page ends with its block.
+        var order: [(file: Int, line: Int)] = []
+        var active = Array(groups.indices)
+        var round = 0
+        while !active.isEmpty {
+            active.removeAll { round >= groups[$0].items.count }
+            for group in active { order.append(groups[group].items[round]) }
+            round += 1
+        }
+        var selected: [(file: Int, line: Int)] = []
+        var onPage: Set<Int> = []
+        for item in order.dropFirst(offset - first) {
+            let cost =
+                shown(item.file, item.line).utf8.count + 1
+                + (onPage.contains(item.file) ? 0 : found[item.file].entry.path.utf8.count + 1)
+            if !selected.isEmpty, used + cost > room { break }
+            used += cost
+            selected.append(item)
+            onPage.insert(item.file)
+        }
+        var rank: [Int: Int] = [:]
+        for (position, group) in groups.enumerated() {
+            for item in group.items where rank[item.file] == nil { rank[item.file] = position }
+        }
+        var blocks: [String] = []
+        var paths: [String] = []
+        for file in onPage.sorted(by: { (rank[$0] ?? 0, -$0) < (rank[$1] ?? 0, -$1) }) {
+            let lines = selected.filter { $0.file == file }.map(\.line).sorted()
+            blocks.append(([found[file].entry.path] + lines.map { shown(file, $0) }).joined(separator: "\n"))
+            paths.append(found[file].entry.path)
+        }
+
+        let next = offset + selected.count
+        var header = "\(total) matching lines in \(found.count) files"
+        if capped {
+            header =
+                "At least \(total) matching lines in \(found.count) files; counting stopped in the newest \(searched) of \(files.count) files"
+        }
+        if selected.isEmpty {
+            header += "; none after cursor \(offset)"
+        }
+        else {
+            header += "; lines \(offset + 1)-\(next) shown"
+        }
+        // While counting stopped early, more may follow the counted block.
+        if next < total || (capped && !selected.isEmpty) {
+            header += ". More: cursor \"\(next)\", or narrow pattern, path or name"
+        }
+        header += stopNote(stoppedEarly, searched: searched, of: files.count)
+        let text = ([header] + overview + blocks).joined(separator: "\n")
         return AgentToolResult(
-            text: header + "\n" + output.joined(separator: "\n"), summary: "\(matched) matches", count: matched,
-            counts: ["files": paths.count], paths: paths)
+            text: text, summary: "\(total) matches", count: total,
+            counts: ["files": found.count, "shown": selected.count], paths: paths + sources)
+    }
+
+    /// One file's matching lines in file order, after the secret rule, up to `wanted`; `more`
+    /// says that further matching lines remain. Lines are requested in a bounded number, so a
+    /// long transcript stops at the count limit too; lines the secret rule drops are made up by
+    /// requesting more, which keeps the sequence the same whatever the limit.
+    private func matches(
+        in text: String, structural: Bool, matcher: AgentGrepMatcher, wanted: Int, shouldStop: () -> Bool
+    ) -> (lines: [Int], more: Bool, stopped: Bool) {
+        var request = wanted + 1
+        var all: [Substring]? = nil
+        // Each line's secret verdict is computed once, however many times the file is rescanned.
+        var verdicts: [Int: Bool] = [:]
+        while true {
+            let scan = matcher.matchingLines(in: text, limit: request, shouldStop: shouldStop)
+            var kept: [Int] = []
+            if !scan.lines.isEmpty && !structural {
+                if all == nil { all = text.split(separator: "\n", omittingEmptySubsequences: false) }
+                for (position, index) in scan.lines.enumerated() where index < all!.count {
+                    // Redaction runs several expressions per line, so it checks the deadline too.
+                    if position % 256 == 255, shouldStop() {
+                        return (Array(kept.prefix(wanted)), false, true)
+                    }
+                    // A match inside a redacted secret doesn't count, so grep can't probe secret values.
+                    let counts =
+                        verdicts[index]
+                        ?? {
+                            let verdict = matcher.matches(AgentSecrets.redactText(String(all![index])))
+                            verdicts[index] = verdict
+                            return verdict
+                        }()
+                    if counts { kept.append(index) }
+                }
+            }
+            else {
+                kept = scan.lines
+            }
+            if scan.stopped { return (Array(kept.prefix(wanted)), false, true) }
+            if kept.count > wanted { return (Array(kept.prefix(wanted)), true, false) }
+            // Fewer lines than requested: the file has no more.
+            if scan.lines.count < request { return (kept, false, false) }
+            // The request at least doubles, so a run of dropped lines costs a few rescans, not one per line.
+            request = max(request * 2, request + wanted + 1 - kept.count)
+        }
+    }
+
+    private func stopNote(_ stopped: Bool, searched: Int, of files: Int) -> String {
+        guard stopped else { return "" }
+        return
+            ". Stopped after \(timeLimit.components.seconds) seconds with \(searched) of \(files) files searched; narrow path or name to search the rest"
+    }
+
+    /// A line within `lineLimit` bytes, around the first match when the line is longer.
+    static func excerpt(_ line: String, around match: String.Index?, limit: Int = lineLimit) -> String {
+        guard line.utf8.count > limit else { return line }
+        var start = line.startIndex
+        if let match {
+            // A quarter of the room shows what leads up to the match.
+            var before = 0
+            start = match
+            while start > line.startIndex {
+                let previous = line.index(before: start)
+                before += line[previous].utf8.count
+                if before > limit / 4 { break }
+                start = previous
+            }
+        }
+        var end = start
+        var used = 0
+        while end < line.endIndex {
+            let size = line[end].utf8.count
+            if used + size > limit { break }
+            used += size
+            end = line.index(after: end)
+        }
+        return (start > line.startIndex ? "…" : "") + line[start..<end] + (end < line.endIndex ? "…" : "")
     }
 }

@@ -105,4 +105,83 @@ private final class NotesWriteGate: @unchecked Sendable {
         #expect(storage.pending[id] == nil)
         #expect(try String(contentsOf: storage.url(id), encoding: .utf8) == "Keep this draft")
     }
+
+    /// Stands in for the editor: typing marks the draft, and the save asks for the Markdown once.
+    @MainActor private final class DeferredEditor {
+        var text: String
+        var commits = 0
+        init(_ text: String, storage: NotesStorage, id: UUID) {
+            self.text = text
+            let draft = storage.draft(id, fallback: text)
+            draft.commitEdits = { [unowned self, unowned storage] in
+                commits += 1
+                draft.edit(self.text)
+                storage.schedule(id, text: self.text)
+            }
+        }
+    }
+
+    @Test func unpublishedEditsCommitOnceAndWinOverAnExternalChange() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = NotesStorage(directory: root)
+        let id = UUID()
+        try await storage.write(id, text: "Saved line")
+        let editor = DeferredEditor("Saved line", storage: storage, id: id)
+        editor.text = "Saved line, typed"
+        storage.scheduleEdited(id)
+        editor.text = "Saved line, typed more"
+        storage.scheduleEdited(id)
+        #expect(editor.commits == 0)
+        #expect(storage.draft(id, fallback: "").hasLocalChanges)
+        // Unpublished keystrokes keep the meeting loaded and block external reloads.
+        #expect(storage.hasUnsavedEdits(id))
+        #expect(storage.unsavedIDs == [id])
+
+        try Data("External line".utf8).write(to: storage.url(id))
+        #expect(try await storage.reloadExternal(id) == nil)
+        #expect(editor.commits == 1)
+        #expect(try String(contentsOf: storage.url(id), encoding: .utf8) == "Saved line, typed more")
+        let copy = MeetingPaths(storage.url(id).deletingLastPathComponent()).notesConflictCopy()
+        #expect(try String(contentsOf: copy, encoding: .utf8) == "External line")
+        try await storage.flushAll()
+        #expect(editor.commits == 1)
+        #expect(!storage.hasUnsavedEdits(id))
+    }
+
+    @Test func delayedSaveAndCanonicalSnapshotCommitUnpublishedEdits() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let storage = NotesStorage(directory: root)
+        var meeting = Meeting(title: "Synthetic notes")
+        meeting.notes = "First line"
+        let editor = DeferredEditor("First line", storage: storage, id: meeting.id)
+        editor.text = "First line, edited"
+        storage.scheduleEdited(meeting.id)
+        #expect(storage.applyingDraft(to: meeting).notes == "First line, edited")
+        #expect(editor.commits == 1)
+
+        editor.text = "First line, edited twice"
+        storage.scheduleEdited(meeting.id)
+        #expect(
+            try await waitForMainActorTestCondition { storage.saved[meeting.id] == "First line, edited twice" })
+        #expect(editor.commits == 2)
+        #expect(storage.pending[meeting.id] == nil)
+    }
+
+    @Test func unpublishedNotesKeepTheirMeetingLoaded() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = MeetingStore(dataDirectory: root)
+        var ids: [UUID] = []
+        for index in 0..<30 { ids.append(await store.createMeeting(title: "Synthetic meeting \(index)")) }
+        #expect(store.meetings.count == 30)
+        // New meetings come first, so the newest after the kept one is the first eviction candidate.
+        let edited = ids[28]
+        _ = store.notesStorage.draft(edited, fallback: "")
+        store.notesEdited(id: edited)
+        store.evictLoadedMeetings(keeping: ids[29])
+        #expect(store.meetings.count < 30)
+        #expect(store.meetings.contains { $0.id == edited })
+    }
 }

@@ -35,6 +35,9 @@ struct NativeMarkdownReadingView: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let text = scroll.documentView as? MarkdownReadingTextView else { return }
+        // A hidden view leaves the key view loop and gives up first responder.
+        let hidden = context.environment.meetingContentHidden
+        if scroll.isHidden != hidden { scroll.isHidden = hidden }
         text.configuration = self
         text.requestRender(
             markdown,

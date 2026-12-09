@@ -74,14 +74,12 @@ struct LibraryView: View {
     @StateObject private var searchSession = LibrarySearchSession()
     @StateObject private var transcriptLayout = TranscriptLayoutService()
     @StateObject private var workspace = LibraryWorkspaceState()
-    @ViewState private var showsSearchResults = false
     @ViewState private var openedSearchResult: SearchDisplayResult?
     @ViewState private var presentedSearchResult: SearchDisplayResult?
     @ViewState private var searchFocused = false
     @ViewState private var searchModelNotice: ServiceProvider?
     /// The Smart Search answer inspector; kept here so it survives opening a result.
     @ViewState private var answerPresented = false
-    @ViewState private var smartSearchStartedAt: TimeInterval?
     @ViewState private var promptedSearchModels: Set<String> = []
     @ViewState private var deleting: Meeting?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -99,7 +97,6 @@ struct LibraryView: View {
     }
     private func showMeeting(_ id: UUID) {
         workspace.selectMeeting(id)
-        showsSearchResults = false
         openedSearchResult = nil
         selectedMeeting = id
         destination = .meetings
@@ -111,7 +108,6 @@ struct LibraryView: View {
         workspace.tags.viewport.reset()
         workspace.tags.refresh(index: store.directoryIndex, kind: .tags, revision: store.directoryRevision)
         workspace.tags.page.reveal(id, query: "", expectedName: tag.name)
-        showsSearchResults = false
         openedSearchResult = nil
         focusedTaskID = nil
         selectedTag = id
@@ -151,7 +147,10 @@ struct LibraryView: View {
             librarySidebar
         } detail: {
             Group {
-                if showsSearchResults {
+                if destination == .search && searchSession.query.isEmpty {
+                    searchLanding.navigationTitle("Search")
+                }
+                else if destination == .search {
                     LibrarySearchResultsView(
                         session: searchSession,
                         open: openSearchResult, retry: retrySearch,
@@ -165,10 +164,8 @@ struct LibraryView: View {
                             workspace.people.refresh(
                                 index: store.directoryIndex, kind: .people, revision: store.directoryRevision)
                             workspace.people.page.reveal(id, query: "", expectedName: person?.name)
-                            showsSearchResults = false
                             destination = .people
                             selectedPeople = [id]
-                            search = ""
                         },
                         play: openSearchResult, navigate: navigateToSearchResult, selectMatch: playSearchResult,
                         canPlay: !recordingActive, index: store.libraryIndex, answerPresented: $answerPresented,
@@ -179,13 +176,12 @@ struct LibraryView: View {
                     )
                     .navigationTitle("Search Results")
                     .onExitCommand {
-                        // Escape stops a running Smart Search before it leaves the results.
+                        // Escape stops a running Smart Search; otherwise it clears the search, like the field.
                         if searchSession.isSmartSearchRunning {
                             searchSession.stopSmart()
                             return
                         }
-                        showsSearchResults = false
-                        search = ""
+                        endSearch()
                     }
                 }
                 else if destination == .tasks {
@@ -235,13 +231,17 @@ struct LibraryView: View {
     private var librarySidebar: some View {
         NativeLibrarySidebar(
             selection: Binding(
-                get: { showsSearchResults ? nil : destination },
+                get: { destination },
                 set: { value in
                     if let value {
                         focusedTaskID = nil
-                        showsSearchResults = false
                         openedSearchResult = nil
-                        destination = value
+                        if value == .search {
+                            showSearch()
+                        }
+                        else {
+                            destination = value
+                        }
                     }
                 })
         )
@@ -271,13 +271,15 @@ struct LibraryView: View {
     @ViewBuilder private var selectedDetail: some View {
         if destination == .meetings, let id = selectedMeeting {
             VStack(spacing: 0) {
-                MeetingDetailView(
-                    meetingID: id,
-                    initialTranscriptRowID: openedSearchResult?.segmentID,
-                    initialContentTab: searchContentTab,
-                    usesWindowToolbar: true,
-                    retainedTab: $workspace.meetingTab
-                ).id(id)
+                ObservedMeetingTab(selection: workspace.meetingTabs) { tab in
+                    MeetingDetailView(
+                        meetingID: id,
+                        initialTranscriptRowID: openedSearchResult?.segmentID,
+                        initialContentTab: searchContentTab,
+                        usesWindowToolbar: true,
+                        retainedTab: tab
+                    ).id(id)
+                }
             }
         }
         else if destination == .people, selectedPeople.count == 1,
@@ -377,18 +379,18 @@ struct LibraryView: View {
     }
 
     @ToolbarContentBuilder private var meetingToolbar: some ToolbarContent {
-        if !showsSearchResults && openedSearchResult != nil && (destination != .meetings || !showsMeetingTabs) {
+        if destination != .search && openedSearchResult != nil && (destination != .meetings || !showsMeetingTabs) {
             ToolbarItem(placement: .navigation) {
                 backToSearchResultsButton
             }
         }
-        if !showsSearchResults && destination == .meetings {
+        if destination == .meetings {
             if showsMeetingTabs {
                 ToolbarItemGroup(placement: .principal) {
                     if openedSearchResult != nil {
                         backToSearchResultsButton
                     }
-                    MeetingContentTabs(selection: $workspace.meetingTab)
+                    ObservedMeetingTab(selection: workspace.meetingTabs) { MeetingContentTabs(selection: $0) }
                 }
             }
             ToolbarSpacer(.flexible, placement: .primaryAction)
@@ -396,10 +398,8 @@ struct LibraryView: View {
     }
 
     private var backToSearchResultsButton: some View {
-        Button("Back to Search Results", systemImage: "chevron.left") {
-            showsSearchResults = true
-            search = searchSession.query
-        }.help("Back to Search Results").keyboardShortcut("[", modifiers: .command)
+        Button("Back to Search Results", systemImage: "chevron.left", action: showSearch)
+            .help("Back to Search Results").keyboardShortcut("[", modifiers: .command)
     }
 
     @ToolbarContentBuilder private var recordingToolbar: some ToolbarContent {
@@ -421,7 +421,6 @@ struct LibraryView: View {
                 controller: store.quickSearch, text: $search, focused: $searchFocused,
                 provider: activeSearchChoice, listed: listedSearchChoices, menuItems: searchMenuItems,
                 selectProvider: selectSearchProvider, openSearchSettings: { openProviderSettings(activeSearchChoice) },
-                searchingSince: searchSession.isSmartSearchRunning ? smartSearchStartedAt : nil,
                 activate: activateLibrarySearch,
                 submit: submitSearch)
         }
@@ -453,12 +452,11 @@ struct LibraryView: View {
                 workspace.tasks.selection = nil
                 workspace.tasks.selectedRow = nil
                 focusedTaskID = nil
-                showsSearchResults = false
                 openedSearchResult = nil
                 destination = .tasks
             } transport: {
                 if recordingActive
-                    && (store.isStartingRecording || showsSearchResults || destination != .meetings
+                    && (store.isStartingRecording || destination != .meetings
                         || selectedMeeting != store.recordingID)
                 {
                     recordingStrip
@@ -487,7 +485,6 @@ struct LibraryView: View {
         .environment(\.showManagedTask) { id in
             focusedTaskRequest = UUID()
             focusedTaskID = id
-            showsSearchResults = false
             openedSearchResult = nil
             destination = .tasks
         }
@@ -516,7 +513,7 @@ struct LibraryView: View {
             workspace.selectMeeting(id)
             if openedSearchResult?.meetingID != id { openedSearchResult = nil }
         }
-        .onChange(of: showsSearchResults ? nil : destination) { previous, selection in
+        .onChange(of: destination) { previous, selection in
             sidebarNavigation.cancelReveal()
             if previous == .meetings && selection != .meetings && !sidebarExpanded {
                 sidebarNavigation.reveal()
@@ -527,6 +524,10 @@ struct LibraryView: View {
             searchSession.cancel()
         }
         .onChange(of: search) { _, query in
+            // Clearing the field on Search ends the search and returns to the landing screen.
+            if query.isEmpty, destination == .search, !searchSession.query.isEmpty {
+                endSearch()
+            }
             if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                 let provider = store.selectedSearchProvider
             {
@@ -682,7 +683,7 @@ struct LibraryView: View {
         let query = submittedQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
         searchSession.updatePeople(store.people.map { .init(id: $0.id, name: $0.name) })
-        showsSearchResults = true
+        destination = .search
         openedSearchResult = nil
         searchFocused = false
         switch provider {
@@ -694,7 +695,6 @@ struct LibraryView: View {
     }
 
     private func submitSmartSearch(_ query: String) {
-        smartSearchStartedAt = ProcessInfo.processInfo.systemUptime
         // The Quick Search provider serves Smart Search's meaning search.
         let quickProvider = store.selectedSearchProvider
         searchSession.submitSmart(
@@ -716,7 +716,9 @@ struct LibraryView: View {
             let connection = AgentConnection(
                 providerID: configuration.providerID, name: SmartSearchTask.name,
                 endpoint: configuration.endpoint.absoluteString, apiKey: configuration.apiKey ?? "",
-                model: configuration.model)
+                model: configuration.model, selectedReasoningEffort: configuration.reasoningEffort,
+                storesRequests: configuration.storesRequests,
+                price: configuration.price)
             let environment = SmartSearchEnvironment(
                 library: library, model: OpenAIAgentModelClient(connection: connection), search: backend,
                 recorder: store.libraryWritable ? AgentMeetingDataRecorder(library: library) : nil,
@@ -787,7 +789,6 @@ struct LibraryView: View {
         selectedMeeting = result.meetingID
         destination = .meetings
         openedSearchResult = result
-        showsSearchResults = false
         playSearchResult(result)
     }
 
@@ -814,6 +815,33 @@ struct LibraryView: View {
 
     private func focusLibrarySearch() {
         searchFocused = true
+    }
+
+    // MARK: Search destination
+
+    /// Search keeps its session while other destinations show; a query means results, none the landing screen.
+    private var showsSearchResults: Bool { destination == .search && !searchSession.query.isEmpty }
+
+    /// Returns to the kept results as they were left, without searching again.
+    private func showSearch() {
+        destination = .search
+        if !searchSession.query.isEmpty { search = searchSession.query }
+    }
+
+    /// Stops any running search and shows the landing screen.
+    private func endSearch() {
+        search = ""
+        searchSession.clear()
+    }
+
+    private var searchLanding: some View {
+        ContentUnavailableView {
+            Label("Search Your Meetings", systemImage: "magnifyingglass")
+        } description: {
+            Text("Type in the search field at the top right.")
+        } actions: {
+            Button("Find Meetings…", action: focusLibrarySearch)
+        }
     }
 
     private var sidebarExpanded: Bool { columnVisibility == .all }
@@ -1069,7 +1097,7 @@ private struct LibraryMeetingListColumn<AddMenu: View>: View {
                 entries: entries, selection: $selection, revealID: store.latestCreatedMeetingID,
                 recordingID: store.recordingID, isFinalizing: store.isFinalizingRecording,
                 playingID: playback.meetingID, isPlaying: playback.isPlaying, canPlay: !recordingActive,
-                archiveStatuses: store.archiveStatuses,
+                archiveStatuses: store.archiveStatuses, deletingIDs: store.deletingMeetingIDs,
                 displaySummaryTitle: displaySummaryTitleOnMeetings,
                 viewportChanged: { store.prefetchMeetings($0) },
                 play: { id in

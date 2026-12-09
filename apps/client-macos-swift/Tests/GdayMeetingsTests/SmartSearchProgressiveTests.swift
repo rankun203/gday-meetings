@@ -51,7 +51,7 @@ struct SmartSearchProgressiveTests {
 
     static func partials(_ fixture: AgentLibraryFixture) -> [String] {
         let head = #"{"items":[],"answer":{"lead":"The budget rev"#
-        let point = #"iew moved.","points":[{"meeting":"\#(fixture.meeting)","text":"Alex said Fri"#
+        let point = #"iew moved.","points":[{"text":"Alex said Fri"#
         let cites = #"day.","cite":["p1","p4"#
         return [head, head + point, head + point + cites, head + point + cites + #"0"]"#]
     }
@@ -90,7 +90,7 @@ struct SmartSearchProgressiveTests {
         defer { fixture.remove() }
         let glance: AgentJSON = [
             "lead": "Early: the review moved.",
-            "points": [["meeting": .string(fixture.meeting), "text": "Moved to Friday.", "cite": ["p1", "p40"]]],
+            "points": [["text": "Moved to Friday.", "cite": ["p1", "p40"]]],
         ]
         let model = ScriptedAgentModel([
             ScriptedAgentModel.calls([("search", ["query": "budget"])]),
@@ -136,6 +136,159 @@ struct SmartSearchProgressiveTests {
         }
         #expect(answer.points.first?.text == "Alex said Friday.")
         #expect(answer.points.first?.citations.map(\.id) == ["p1"])
+    }
+
+    /// A long transcript takes a while to parse; the streamed answer must not wait for it.
+    @Test func streamedAnswerDoesNotWaitForTranscriptReads() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let gate = AsyncStream.makeStream(of: Void.self)
+        let transcripts = SmartSearchTranscriptDetails(library: fixture.library) {
+            for await _ in gate.stream { return }
+        }
+        let (progress, emit) = AsyncStream.makeStream(of: SmartSearchProgress.self)
+        let reducer = SmartSearchReducer(
+            library: fixture.library, people: [], needsQuickSearchModel: false, excludedTags: [], emit: emit,
+            transcripts: transcripts)
+        let evidence = AgentEvidence()
+        _ = evidence.label(key: "row-65") {
+            AgentEvidenceEntry(
+                label: $0, meetingID: fixture.meetingID, path: fixture.meeting + "/transcript.jsonl", kind: .transcript,
+                start: 65, end: 120)
+        }
+        var snapshots = progress.makeAsyncIterator()
+        let arguments = #"{"lead":"Moved.","points":[{"text":"Alex said Fri"#
+        await reducer.receive(.modelWriting(turn: 1, tool: "glance", arguments: arguments), evidence: evidence)
+        let first = try #require(await snapshots.next())
+        #expect(first.draft?.points.first?.text == "Alex said Fri")
+        // The citation shows while its transcript is still unread; the speaker follows.
+        await reducer.receive(
+            .modelWriting(turn: 1, tool: "glance", arguments: arguments + #"day.","cite":["p1"]"#),
+            evidence: evidence)
+        var cited = try #require(await snapshots.next())
+        while cited.draft?.points.first?.citations.isEmpty != false { cited = try #require(await snapshots.next()) }
+        #expect(cited.draft?.points.first?.citations.first?.speaker == nil)
+        gate.continuation.yield()
+        var named = cited
+        while named.draft?.points.first?.citations.first?.speaker == nil {
+            named = try #require(await snapshots.next())
+        }
+        #expect(named.draft?.points.first?.citations.first?.speaker?.name == "Alex Sample")
+    }
+
+    @Test func streamedPointCitingTwoMeetingsShowsEachCompleteCitationWithItsMeeting() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let (progress, emit) = AsyncStream.makeStream(of: SmartSearchProgress.self)
+        let reducer = SmartSearchReducer(
+            library: fixture.library, people: [], needsQuickSearchModel: false, excludedTags: [], emit: emit)
+        let evidence = AgentEvidence()
+        _ = evidence.label(key: "summary") {
+            AgentEvidenceEntry(
+                label: $0, meetingID: fixture.meetingID, path: fixture.meeting + "/summary.md", kind: .summary)
+        }
+        _ = evidence.label(key: "notes") {
+            AgentEvidenceEntry(label: $0, meetingID: fixture.otherID, path: fixture.other + "/notes.md", kind: .notes)
+        }
+        var snapshots = progress.makeAsyncIterator()
+        let head = #"{"lead":"Two meetings.","points":[{"text":"Alex sends the notes","cite":["p1","p"#
+        await reducer.receive(.modelWriting(turn: 1, tool: "glance", arguments: head), evidence: evidence)
+        let first = try #require(await snapshots.next())
+        // The partial second label doesn't show yet.
+        #expect(first.draft?.points.first?.citations.map(\.id) == ["p1"])
+        #expect(first.draft?.citesSeveralMeetings == false)
+        await reducer.receive(.modelWriting(turn: 1, tool: "glance", arguments: head + #"2"]"#), evidence: evidence)
+        var both = try #require(await snapshots.next())
+        while both.draft?.points.first?.citations.count != 2 { both = try #require(await snapshots.next()) }
+        let draft = try #require(both.draft)
+        let citations = try #require(draft.points.first?.citations)
+        #expect(citations.map(\.meetingID) == [fixture.meetingID, fixture.otherID])
+        #expect(citations.map(\.title) == ["Synthetic planning sync", "Synthetic retro"])
+        #expect(draft.citesSeveralMeetings)
+        #expect(citations.allSatisfy { $0.dateText() != nil })
+    }
+
+    @Test func citationsThatWouldShowTheSameChipMergeIntoTheFirst() async throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let (progress, emit) = AsyncStream.makeStream(of: SmartSearchProgress.self)
+        let reducer = SmartSearchReducer(
+            library: fixture.library, people: [], needsQuickSearchModel: false, excludedTags: [], emit: emit)
+        let evidence = AgentEvidence()
+        // Two sections of one summary: both chips would read "Summary" and open the same summary.
+        for section in ["Decisions", "Next steps"] {
+            _ = evidence.label(key: section) {
+                AgentEvidenceEntry(
+                    label: $0, meetingID: fixture.meetingID, path: fixture.meeting + "/summary.md", kind: .summary,
+                    section: section)
+            }
+        }
+        var snapshots = progress.makeAsyncIterator()
+        let arguments = #"{"lead":"One meeting.","points":[{"text":"Alex sends the notes","cite":["p1","p2"]}]}"#
+        await reducer.receive(.modelWriting(turn: 1, tool: "glance", arguments: arguments), evidence: evidence)
+        let snapshot = try #require(await snapshots.next())
+        #expect(snapshot.draft?.points.first?.citations.map(\.id) == ["p1"])
+    }
+
+    @Test func transcriptChipsWithinOneSecondStayApartWhenTheyPlayDifferentPlaces() {
+        let meeting = UUID()
+        let early = SmartSearchAnswer.Citation(
+            id: "p1", meetingID: meeting, title: "Synthetic sync", kind: .transcript, start: 30.1, segmentID: UUID())
+        let late = SmartSearchAnswer.Citation(
+            id: "p2", meetingID: meeting, title: "Synthetic sync", kind: .transcript, start: 30.8, segmentID: UUID())
+        // Both read "00:30", but they play from different points and open different segments.
+        #expect(early.label == late.label)
+        #expect(early.chipKey != late.chipKey)
+        let first = SmartSearchAnswer.Citation(id: "p3", meetingID: meeting, title: "Synthetic sync", kind: .summary)
+        let second = SmartSearchAnswer.Citation(id: "p4", meetingID: meeting, title: "Synthetic sync", kind: .summary)
+        #expect(first.chipKey == second.chipKey)
+    }
+
+    @Test func copiedAnswerNamesMeetingsInCitationsOnlyWhenThereAreSeveral() {
+        let first = UUID()
+        let second = UUID()
+        let summary = SmartSearchAnswer.Citation(id: "p1", meetingID: first, title: "Synthetic sync", kind: .summary)
+        let timed = SmartSearchAnswer.Citation(
+            id: "p2", meetingID: second, title: "Synthetic retro", kind: .transcript, start: 1342)
+        let several = SmartSearchAnswer(
+            lead: "Two follow-ups.",
+            points: [
+                .init(id: 0, text: "Alex sends the notes", citations: [summary, timed]),
+                .init(id: 1, text: "Sam books the room", citations: [timed]),
+            ], passagesRead: 4)
+        #expect(
+            several.markdown == """
+                Two follow-ups.
+
+                - Alex sends the notes [Synthetic sync Summary] [Synthetic retro 22:22]
+                - Sam books the room [Synthetic retro 22:22]
+                """)
+        let one = SmartSearchAnswer(
+            lead: "One follow-up.", points: [.init(id: 0, text: "Alex sends the notes", citations: [summary])],
+            passagesRead: 1)
+        #expect(
+            one.markdown == """
+                One follow-up.
+
+                - Alex sends the notes [Summary]
+
+                Source: Synthetic sync
+                """)
+        #expect(several.meetingIDs == [first, second])
+        #expect(!one.citesSeveralMeetings)
+    }
+
+    @Test func chipDatesAreShortAndNameTheYearOutsideTheCurrentOne() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "UTC"))
+        let locale = Locale(identifier: "en_GB")
+        let date = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 10)))
+        let citation = SmartSearchAnswer.Citation(
+            id: "p1", meetingID: UUID(), title: "Synthetic sync", date: date, kind: .summary)
+        let now = date.addingTimeInterval(86_400 * 3)
+        #expect(citation.dateText(now: now, locale: locale, calendar: calendar) == "7 Dec")
+        let nextYear = date.addingTimeInterval(86_400 * 40)
+        #expect(citation.dateText(now: nextYear, locale: locale, calendar: calendar) == "7 Dec 2026")
     }
 
     @Test func resultsArriveWhenPassagesAreKeptBeforeTheAnswer() async throws {
@@ -344,16 +497,18 @@ struct SmartSearchProgressiveTests {
         #expect(time.format(lastMonday).hasSuffix(", last Monday morning"))
     }
 
-    @Test func grepOutputIsBoundedInCharacters() async throws {
+    @Test func grepOutputIsBoundedInTokens() async throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
         let line = "Synthetic budget line " + String(repeating: "x", count: 300)
         try fixture.write(fixture.meeting + "/notes.md", Array(repeating: line, count: 1_000).joined(separator: "\n"))
-        let result = try await fixture.run("grep", ["pattern": "budget", "limit": 1000])
-        #expect(result.text.count <= AgentReadTool.totalLimit + 400)
-        #expect(result.text.contains("Output limit reached; at least "))
-        #expect(result.text.contains("Narrow pattern, path or name"))
-        #expect((result.count ?? 0) > 50 && (result.count ?? 0) < 1_000)
+        let result = try await fixture.run("grep", ["pattern": "budget"])
+        #expect(result.text.utf8.count <= AgentGrepTool.tokens * AgentLoop.bytesPerToken)
+        #expect(result.text.contains("More: cursor"))
+        #expect(result.text.contains("narrow pattern, path or name"))
+        // Matches are counted up to the count limit, though fewer are shown.
+        #expect((result.count ?? 0) >= AgentGrepTool.countLimit)
+        #expect((result.counts["shown"] ?? 0) > 5 && (result.counts["shown"] ?? 0) < 100)
     }
 
     // MARK: Exclusions
@@ -531,11 +686,12 @@ struct SmartSearchProgressiveTests {
             }
             let points = parts.dropFirst().enumerated().filter { !$0.element.isEmpty }.map { index, text in
                 SmartSearchAnswer.Point(
-                    id: index, meetingID: meeting, title: "Synthetic meeting \(index + 1)", date: nil, text: text,
+                    id: index, text: text,
                     citations: text.count > 40
                         ? [
                             SmartSearchAnswer.Citation(
-                                id: "p\(index + 1)", meetingID: meeting, kind: .transcript, start: 30)
+                                id: "p\(index + 1)", meetingID: meeting, title: "Synthetic meeting \(index + 1)",
+                                kind: .transcript, start: 30)
                         ]
                         : [])
             }

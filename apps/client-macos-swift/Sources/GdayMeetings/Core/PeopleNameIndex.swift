@@ -300,9 +300,13 @@ struct PeopleNameIndex: Sendable {
                 accept(index, score: 1, kind: .exact)
             }
         }
+        // One Chinese character read as pinyin is weak evidence: 待 reads "dai" like the surname
+        // Dai. When it matches only one word of a name, it stays a suggestion.
+        let converted = !forms.contains(normalized)
         for form in forms {
             for index in exactLookup[form] ?? [] where form != normalized || postings[index].alias.pinyin {
-                accept(index, score: 0.97, kind: .pinyin)
+                let weak = syllables == 1 && converted && !postings[index].alias.full
+                accept(index, score: weak ? 0.85 : 0.97, kind: .pinyin)
             }
         }
         let characters = Array(normalized)

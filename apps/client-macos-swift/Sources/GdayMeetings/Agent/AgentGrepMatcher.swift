@@ -40,6 +40,16 @@ struct AgentGrepMatcher: Sendable {
         return needles.contains { folded.contains($0) }
     }
 
+    /// Where the first match in one line starts, so a long line can be shown around it.
+    func firstMatch(in line: String) -> String.Index? {
+        if let expression {
+            return expression.firstMatch(in: line, range: NSRange(line.startIndex..., in: line))
+                .flatMap { Range($0.range, in: line)?.lowerBound }
+        }
+        let options: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+        return needles.compactMap { line.range(of: $0, options: options)?.lowerBound }.min()
+    }
+
     /// Zero-based indexes of the first `limit` matching lines in file order, and whether
     /// `shouldStop` ended the scan before the end of the file.
     func matchingLines(in text: String, limit: Int, shouldStop: () -> Bool) -> (lines: [Int], stopped: Bool) {

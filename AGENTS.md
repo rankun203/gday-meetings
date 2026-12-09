@@ -1,7 +1,7 @@
 ---
 title: Repository instructions
 date: 2026-09-26
-updated: 2026-10-22
+updated: 2026-12-07
 status: active
 scope: repository-workflow
 ---
@@ -11,6 +11,13 @@ scope: repository-workflow
 - If `~/AGENTS.md` exists, read and follow its instructions in addition to this file.
 - Push back on user requests when implementing them would require hacks that introduce technical debt.
 - Scale planning, review, and validation to the change. Keep small tasks lightweight while completing the checks needed to support the result.
+
+## Confidentiality
+
+This repository is public. Everything in the user's meeting library is confidential: titles, attendee and speaker names, transcripts, notes, summaries, project and product names, internal terms, decisions, dates tied to them, folder names, and IDs.
+
+- Keep library content out of everything tracked or published: code, comments, tests, fixtures, prompts, experiment files, worklogs, commit messages, screenshots, and issue or pull request text. Describe findings in generic terms or as aggregate numbers.
+- Before committing, check the diff for library content, including screenshots. Remove anything found and tell the user; if it is already in Git history, report it and ask before rewriting history.
 
 ## Understand the task and preserve intent
 
@@ -25,6 +32,7 @@ scope: repository-workflow
 - For bugs, reproduce the failure when practical and distinguish observed evidence from hypotheses. Trace ownership, dependencies, state transitions, and persistence before choosing a fix. Record reproduction limits when the failure cannot be reproduced.
 - Fix the cause at the layer that owns the behavior. When several surfaces disagree about the same fact, inspect their shared model and queries before patching each surface separately.
 - Define relevant lifecycle states and transitions: initialization, updates, cancellation, failure, retry, completion, dismissal, reopening, and restoration. Include concurrent background work and stale results where applicable.
+- Every new change must follow the conventions and practices of recent development. Before writing code, read recent commits, worklogs, and tests in the same area, and match how they structure state, concurrency, persistence, naming, UI, and tests. Where older code differs, follow the recent pattern. If a change needs a new pattern, record why in the worklog.
 - Keep changes focused. Prefer supported platform behavior and existing abstractions when they fit; avoid new infrastructure or fixed-value workarounds without evidence that they solve the underlying problem.
 - When consolidating or removing an interface or subsystem, inventory its capabilities and preserve the ones users still need. Add regression coverage for behavior at risk.
 
@@ -50,7 +58,7 @@ scope: repository-workflow
 - Every document must include front matter.
 - All UI text and documentation across every app must follow Apple's clarity guidance as summarized in that document. This includes labels, messages, accessibility text, examples, design documents, and worklogs.
 - Review all added or changed wording against the guide before finishing. When editing an existing document or UI flow, check its surrounding wording for consistency. Use concrete descriptions and actions; remove vague reassurance and promotional filler.
-- Use synthetic, generic content in code, tests, previews, comments, and documentation. Never copy real meeting titles, attendee names, transcript passages, project details, or library identifiers from the user's data into the repository. Reproduce bugs with the smallest synthetic example that preserves the relevant structure.
+- Use synthetic, generic content in code, tests, previews, comments, and documentation, following [Confidentiality](#confidentiality). Reproduce bugs with the smallest synthetic example that preserves the relevant structure.
 
 ## UI design before implementation
 
@@ -70,6 +78,7 @@ scope: repository-workflow
 
 ### Real-library trial data
 
+- Evaluate Smart Search with its one private dataset in `experiments/agent-search/private/` (local only; see `experiments/agent-search/README.md`).
 - While the user uses the main app, validate library-dependent changes with an isolated copy of the latest 20 completed meetings. Exclude active captures and incomplete finalization. Preserve the main app, its library, and active work.
 - Follow the preparation practice recorded in `docs/worklogs/2026-10-21-people-review.md`: copy relevant voice examples, representations, decisions, and legacy person references restricted to those meetings; omit copied pending tasks, resumable jobs, Undo history, and disposable indexes. Disable remote providers and automatic processing in the copy.
 - Use independent files (APFS clones or copies, never hard links or symlinks), a distinct app bundle identity, and an explicit isolated data directory. Check for pending source transactions and verify source files stayed unchanged during capture; discard an inconsistent fixture and retry later. Keep a reproducible baseline and back up trial work before an authorized reset.

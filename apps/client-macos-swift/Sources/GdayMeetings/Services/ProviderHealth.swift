@@ -125,16 +125,15 @@ extension ThisMacProvider {
         let providers: [ServiceProvider]
         let language: String
         init(_ settings: AppSettings) {
-            // A detected API is a learned fact; recording it must not discard readiness results.
+            // Only image support affects readiness. Detected APIs and prices are learned facts;
+            // recording them must not discard readiness results.
             connections = settings.connections.map { connection in
                 var connection = connection
-                connection.modelFacts = connection.modelFacts.map { fact in
-                    var fact = fact
-                    fact.api = nil
-                    fact.apiCheckedAt = nil
-                    return fact
+                connection.modelFacts = connection.modelFacts.compactMap { fact in
+                    fact.supportsImages.map {
+                        ModelFact(endpoint: fact.endpoint, model: fact.model, supportsImages: $0)
+                    }
                 }
-                .filter { !$0.isEmpty }
                 return connection
             }
             providers = settings.providers

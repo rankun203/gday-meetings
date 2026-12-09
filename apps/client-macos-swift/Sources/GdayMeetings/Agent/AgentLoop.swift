@@ -1,16 +1,27 @@
 import Foundation
+import OSLog
 
 struct AgentLimits: Sendable, Equatable {
     /// Turns and tool calls are safety nets; context size and time are the working limits.
     var maxTurns = 24
     var maxToolCalls = 128
     var wallClock: Duration = .seconds(90)
-    /// Output tokens per model turn. Calls and final reasons are meant to be short.
-    var maxOutputTokens = 1_500
+    /// Output tokens per model turn, a safety net: a twenty-fifth of the context limit (4,000 at
+    /// the default), so a finish turn fits a complete cited answer. Billing follows what the
+    /// model writes, so the cap costs only the context it reserves.
+    var maxOutputTokens: Int {
+        get { outputTokens ?? max(1_500, maxTotalTokens / 25) }
+        set { outputTokens = newValue }
+    }
+    private var outputTokens: Int?
     /// Tool calls from one turn run concurrently up to this many at a time.
     var maxConcurrentTools = 6
     /// Unusable replies, such as unparseable JSON, tolerated before the run stops.
     var maxMalformedReplies = 2
+    /// Times one turn's request is sent again after a transient failure, such as HTTP 503.
+    var maxRetries = 2
+    /// The first retry's wait, doubling after; a provider's `Retry-After` replaces it.
+    var retryDelay: Duration = .seconds(1)
     /// Context size: the tokens of one request, its input plus the output cap. Never summed across
     /// turns; passages that weren't kept leave the context, so a run can go deeper.
     var maxTotalTokens = 100_000
@@ -75,7 +86,7 @@ struct AgentOutcome: Sendable, Equatable {
     var toolCalls = 0
     /// Calls per tool name, such as `["search": 8, "read": 3]`.
     var toolCounts: [String: Int] = [:]
-    var usage = AgentUsage()
+    var usage = AgentUsage.zero
     var duration: Duration = .zero
     var mode: AgentToolMode = .native
     var trace: [AgentTraceEntry] = []
@@ -122,6 +133,8 @@ enum AgentEvent: Sendable, Equatable {
     /// A streaming tool's arguments so far, usually incomplete JSON, such as an answer being written.
     case modelWriting(turn: Int, tool: String, arguments: String)
     case modelReplied(turn: Int, toolCalls: Int, usage: AgentUsage?)
+    /// The turn's request failed transiently and is sent again; anything it streamed is discarded.
+    case modelRetrying(turn: Int)
     case toolStarted(AgentToolActivity)
     case toolFinished(AgentToolActivity, AgentToolResult)
     case finished(AgentOutcome)
@@ -254,9 +267,13 @@ struct AgentLoop: Sendable {
             state.outcome.ending = .limit(.time)
         }
         catch {
-            state.outcome.ending =
-                Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
-                ? .cancelled : .failed(error.localizedDescription)
+            let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            state.outcome.ending = cancelled ? .cancelled : .failed(error.localizedDescription)
+            if !cancelled {
+                NetworkLog.logger.error(
+                    "\(task.name, privacy: .public) failed on turn \(state.outcome.turns): \(AgentRetry.kind(error), privacy: .public)"
+                )
+            }
         }
         state.outcome.duration = state.started.duration(to: .now)
         state.trace("end", String(describing: state.outcome.ending))
@@ -295,7 +312,14 @@ struct AgentLoop: Sendable {
             let offered = finalTurn ? tools.finishSpecs : tools.specs
             var profile = AgentContextProfile(
                 turn: turn, estimatedTokens: estimatedInput(state), bytes: Self.contextBytes(state.messages, offered))
-            let reply = try await request(state, turn: turn, offered: offered, deadline: deadline)
+            let reply: AgentModelReply
+            do { reply = try await request(state, turn: turn, offered: offered, deadline: deadline) }
+            catch {
+                // A failed, timed-out or stopped request may still be billed, and its usage is
+                // unknown, so the run's cost is too.
+                state.outcome.usage.cost = nil
+                throw error
+            }
             state.lastRequestBytes = conversationBytes(state)
             profile.inputTokens = reply.usage?.inputTokens
             profile.cachedTokens = reply.usage?.cachedInputTokens
@@ -310,7 +334,8 @@ struct AgentLoop: Sendable {
                 state.lastInputTokens = usage.inputTokens
             }
             else {
-                // No usage reported: estimate the request by size, erring high.
+                // No usage reported: estimate the request by size, erring high. The run's cost is now unknown.
+                state.outcome.usage.cost = nil
                 state.lastInputTokens = Self.tokens(bytes: state.lastRequestBytes + Self.specBytes(tools.specs))
             }
             var calls = reply.toolCalls
@@ -544,7 +569,11 @@ struct AgentLoop: Sendable {
                 emit.yield(event)
             }
         }
+        var retries = 0
         while true {
+            // A backoff can resume late; a stopped or expired run sends nothing more.
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw AgentDeadlineError() }
             let mode = state.outcome.mode
             let unfinished = AgentTransferReceipt()
             let request = AgentModelRequest(
@@ -567,11 +596,29 @@ struct AgentLoop: Sendable {
                     record(flow, state: state)
                     state.pendingPaths = []
                 }
-                guard case AgentModelError.toolsRejected(let code, let detail) = error, mode == .native else {
+                if case AgentModelError.toolsRejected(let code, let detail) = error, mode == .native {
+                    state.trace("fallback", "tools rejected with HTTP \(code): \(detail) Using JSON replies.")
+                    state.outcome.mode = .json
+                    continue
+                }
+                // A transient failure sends the same request again, so earlier turns' work stays.
+                // Nothing from the failed attempt joined the conversation, and no tool ran.
+                guard retries < task.limits.maxRetries, !Task.isCancelled, AgentRetry.isTransient(error) else {
                     throw error
                 }
-                state.trace("fallback", "tools rejected with HTTP \(code): \(detail) Using JSON replies.")
-                state.outcome.mode = .json
+                retries += 1
+                let wait = AgentRetry.delay(after: error, retry: retries, base: task.limits.retryDelay)
+                // Never wait past the run's deadline; the failure is more useful than a time limit.
+                guard ContinuousClock.now.advanced(by: wait) < deadline else { throw error }
+                // A reply that started streaming may be billed, and its usage is unknown.
+                if AgentRetry.mayHaveBilled(error) { state.outcome.usage.cost = nil }
+                let waited = Int(wait / .milliseconds(1))
+                state.trace("retry", "turn \(turn): \(AgentRetry.kind(error)); retry \(retries) after \(waited) ms")
+                NetworkLog.logger.notice(
+                    "\(task.name, privacy: .public) turn \(turn): \(AgentRetry.kind(error), privacy: .public); retry \(retries) after \(waited) ms"
+                )
+                emit.yield(.modelRetrying(turn: turn))
+                try await Task.sleep(for: wait)
             }
         }
     }

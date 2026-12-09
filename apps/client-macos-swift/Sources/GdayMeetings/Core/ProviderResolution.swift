@@ -35,8 +35,8 @@ extension AppSettings {
         return automaticConnection(for: provider)
     }
 
-    /// A copy ready for requests: the connection's endpoint, key and model fill the values the
-    /// provider leaves empty. A provider with a connection is turned off in the copy while that
+    /// A copy ready for requests: the connection's endpoint, key, model, reasoning effort and Store
+    /// Requests fill the values the provider leaves empty. A provider with a connection is turned off in the copy while that
     /// connection is off, unless it sends to its own endpoint.
     func resolved(_ provider: ServiceProvider) -> ServiceProvider {
         guard provider.kind.connectionKind != nil else { return provider }
@@ -49,9 +49,15 @@ extension AppSettings {
         }
         if provider.kind.allowsOverrides {
             if provider.model.isEmpty { value.model = connection?.model ?? "" }
+            // Provider, then connection; nil leaves each task's own default.
+            value.reasoningEffort = provider.reasoningEffort ?? connection?.reasoningEffort
+            // Requests send it only to OpenAI endpoints; see `ProviderEndpoint.isOpenAI`.
+            value.storesRequests = provider.storesRequests ?? connection?.storesRequests ?? false
         }
         else {
             value.model = ""
+            value.reasoningEffort = nil
+            value.storesRequests = nil
         }
         value.uploadProviderID = connection?.uploadConnectionID
         return value

@@ -59,7 +59,7 @@ struct SmartSearchTests {
                 "lead": "The budget review moved to Friday.",
                 "points": [
                     [
-                        "meeting": .string(fixture.meeting), "text": "Alex Sample said the review moves to Friday.",
+                        "text": "Alex Sample said the review moves to Friday.",
                         "cite": .array(cite.map(AgentJSON.string)),
                     ]
                 ],
@@ -69,7 +69,7 @@ struct SmartSearchTests {
 
     // MARK: Citation validation
 
-    @Test func validAnswerPassesAndUnknownOrForeignCitationsAreRejectedWithRepair() throws {
+    @Test func validAnswerPassesAndUnknownCitationsAreRejectedWithRepair() throws {
         let fixture = try AgentLibraryFixture()
         defer { fixture.remove() }
         let evidence = AgentEvidence()
@@ -84,18 +84,17 @@ struct SmartSearchTests {
         #expect(valid["answer"]?["points"]?.arrayValue?.first?["cite"] == ["p1"])
         #expect(valid[SmartSearchTask.droppedKey] == nil)
 
-        // p2 belongs to another meeting and p9 was never shown: both go back to the model.
+        // p9 was never shown: it goes back to the model, and the repair keeps p1 and p2.
         do {
             _ = try SmartSearchTask.check(
                 Self.answer(fixture, cite: ["p1", "p2", "p9"]), library: fixture.library, evidence: evidence)
             Issue.record("Expected a rejection")
         }
         catch let rejection as AgentFinishRejection {
-            #expect(rejection.message.contains("Unknown passage p9."))
-            #expect(rejection.message.contains("Passage p2 is from another meeting"))
+            #expect(rejection.message == "Unknown passage p9.")
             let repaired = try #require(rejection.repaired)
-            #expect(repaired["answer"]?["points"]?.arrayValue?.first?["cite"] == ["p1"])
-            #expect(repaired[SmartSearchTask.droppedKey]?.intValue == 2)
+            #expect(repaired["answer"]?["points"]?.arrayValue?.first?["cite"] == ["p1", "p2"])
+            #expect(repaired[SmartSearchTask.droppedKey]?.intValue == 1)
         }
 
         // A point left without valid citations is dropped, and so is an answer without points.
@@ -108,6 +107,30 @@ struct SmartSearchTests {
             #expect(rejection.repaired?["answer"] == nil)
             #expect(rejection.repaired?["items"]?.arrayValue?.count == 1)
         }
+    }
+
+    @Test func aPointCitingTwoMeetingsPassesAndBothJoinTheItems() throws {
+        let fixture = try AgentLibraryFixture()
+        defer { fixture.remove() }
+        let evidence = AgentEvidence()
+        _ = evidence.label(key: "a") {
+            AgentEvidenceEntry(
+                label: $0, meetingID: fixture.meetingID, path: fixture.meeting + "/transcript.jsonl",
+                kind: .transcript, start: 30)
+        }
+        _ = evidence.label(key: "b") {
+            AgentEvidenceEntry(label: $0, meetingID: fixture.otherID, path: fixture.other + "/notes.md", kind: .notes)
+        }
+        let arguments: AgentJSON = [
+            "items": [],
+            "answer": ["lead": "Lead.", "points": [["text": "Alex sends the notes", "cite": ["p2", "p1"]]]],
+        ]
+        let checked = try SmartSearchTask.check(arguments, library: fixture.library, evidence: evidence)
+        #expect(checked["answer"]?["points"]?.arrayValue?.first?["cite"] == ["p2", "p1"])
+        #expect(checked["answer"]?["points"]?.arrayValue?.first?["meeting"] == nil)
+        // Cited meetings join the results in citation order.
+        #expect(
+            checked["items"]?.arrayValue?.compactMap { $0["meeting"]?.stringValue } == [fixture.other, fixture.meeting])
     }
 
     @Test func limitsTrimPointsAndCitationsAndPointMeetingsJoinTheItems() throws {
@@ -124,10 +147,8 @@ struct SmartSearchTests {
         _ = evidence.label(key: "other") {
             AgentEvidenceEntry(label: $0, meetingID: fixture.otherID, path: fixture.other + "/notes.md", kind: .notes)
         }
-        let point: AgentJSON = [
-            "meeting": .string(fixture.meeting), "text": "Synthetic point.", "cite": ["p1", "p2", "p3", "p4"],
-        ]
-        let otherPoint: AgentJSON = ["meeting": .string(fixture.other), "text": "Other point.", "cite": ["p6"]]
+        let point: AgentJSON = ["text": "Synthetic point.", "cite": ["p1", "p2", "p3", "p4"]]
+        let otherPoint: AgentJSON = ["text": "Other point.", "cite": ["p6"]]
         let arguments: AgentJSON = [
             "items": [["meeting": .string(fixture.meeting), "reason": "r"]],
             "answer": ["lead": "Lead.", "points": .array([otherPoint] + Array(repeating: point, count: 5))],
@@ -137,11 +158,12 @@ struct SmartSearchTests {
             Issue.record("Expected a rejection")
         }
         catch let rejection as AgentFinishRejection {
-            #expect(rejection.message.contains("Use at most 5 points."))
+            #expect(!rejection.message.contains("points."))
             #expect(rejection.message.contains("Cite at most 3 passages per point."))
             let repaired = try #require(rejection.repaired)
             let points = try #require(repaired["answer"]?["points"]?.arrayValue)
-            #expect(points.count == 5)
+            // Every point stays: the answer covers as many findings as the search needs.
+            #expect(points.count == 6)
             #expect(points[1]["cite"]?.arrayValue?.count == 3)
             // The other meeting's point added its meeting after the existing item.
             #expect(
@@ -230,7 +252,8 @@ struct SmartSearchTests {
         #expect(result.ending == .finished)
         #expect(result.progress.phase == .finished)
         #expect(result.progress.turns == 3)
-        #expect(result.progress.searches == 2)
+        // Two Quick Search queries and one exact-text search.
+        #expect(result.progress.searches == 3)
         let steps = result.progress.steps
         #expect(steps.first?.title == "Planning searches")
         #expect(steps.contains { $0.title == "“budget review”" && $0.count == 3 && $0.state == .done })
@@ -239,7 +262,7 @@ struct SmartSearchTests {
         #expect(steps.allSatisfy { $0.state == .done })
         #expect(snapshots.last == result.progress)
         // The model sees labels and the task prompt asks for the answer.
-        #expect(model.requests[0].messages[0].content.contains("cites 1-3 passage labels"))
+        #expect(model.requests[0].messages[0].content.contains("cites 1-3 kept passages"))
         #expect(model.requests[1].messages.contains { $0.content.contains("p1. " + fixture.meeting) })
 
         // Results are the kept passages, following the finish items, nearest the item's start first.
@@ -251,15 +274,18 @@ struct SmartSearchTests {
             return
         }
         #expect(answer.lead == "The budget review moved to Friday.")
-        #expect(answer.points.first?.title == "Synthetic planning sync")
         let citation = try #require(answer.points.first?.citations.first)
+        #expect(citation.title == "Synthetic planning sync")
+        #expect(citation.meetingID == fixture.meetingID)
         #expect(citation.label == "01:05")
         #expect(citation.kind == .transcript)
         // The speaker comes from the saved association, with the person's color key.
         #expect(citation.speaker?.name == "Alex Sample")
         #expect(citation.speaker?.colorKey == fixture.personID.uuidString)
         #expect(answer.passagesRead == 2)
-        #expect(answer.markdown.contains("[Synthetic planning sync 01:05]"))
+        // One meeting: plain citations, and the meeting named once as the source.
+        #expect(answer.markdown.contains("- Alex Sample said the review moves to Friday. [01:05]"))
+        #expect(answer.markdown.contains("\n\nSource: Synthetic planning sync"))
     }
 
     @Test func finishStreamingShowsAWritingRowAndARejectedAnswerRemovesIt() async throws {
@@ -332,16 +358,22 @@ struct SmartSearchTests {
             return
         }
         #expect(first.results.isEmpty)
-        #expect(first.answer == .failed)
+        #expect(first.answer == .failed("The Internet connection appears to be offline."))
         #expect(first.progress.steps.map(\.title) == ["Planning searches"])
         #expect(first.progress.steps.first?.state == .failed("Couldn’t connect"))
 
-        let late = ScriptedAgentModel([
-            ScriptedAgentModel.calls([("search", ["query": "budget"])]),
-            { _ in throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "The request timed out."]) },
-        ])
+        // A timeout is retried; one that persists through every retry fails the run.
+        let late = ScriptedAgentModel(
+            [ScriptedAgentModel.calls([("search", ["query": "budget"])])],
+            fallback: { _ in
+                throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "The request timed out."])
+            })
+        var quick = AgentLimits()
+        quick.retryDelay = .milliseconds(1)
         let (_, second) = await collectSmartSearch(
-            SmartSearchRuntime.start(query: "budget", people: [], environment: Self.environment(fixture, model: late)))
+            SmartSearchRuntime.start(
+                query: "budget", people: [], environment: Self.environment(fixture, model: late, limits: quick)))
+        #expect(late.requests.count == 2 + quick.maxRetries)
         #expect(second.results.count == 3)
         #expect(second.progress.steps.first { $0.kind == .search }?.state == .done)
         #expect(second.progress.steps.last?.state == .failed("Timed out"))
@@ -552,10 +584,10 @@ struct SmartSearchTests {
         let locale = Locale(identifier: "en_US")
         #expect(
             SearchCompletionSummary(matches: 36, seconds: 4.12, turns: 3, searches: 8).text(locale: locale)
-                == "Searched in 3 turns and 8 searches, found 36 matches in 4.120 seconds.")
+                == "Found 36 matches in 4.120 seconds (3 turns, 8 searches).")
         #expect(
             SearchCompletionSummary(matches: 0, seconds: 4.12, turns: 1, searches: 1).text(locale: locale)
-                == "Searched in 1 turn and 1 search, found no matches in 4.120 seconds.")
+                == "No matches found in 4.120 seconds (1 turn, 1 search).")
         #expect(
             SearchCompletionSummary(matches: 14, seconds: 2, turns: 2, searches: 5, stopped: true).text(locale: locale)
                 == "Stopped after 2 turns and 5 searches. Showing 14 matches found so far.")
@@ -588,7 +620,7 @@ struct SmartSearchTests {
     @Test func evaluationInstructionsMatchTheApp() throws {
         // The live evaluation measures the app's prompt; a drift would make RESULTS.md stale.
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .appendingPathComponent("../../../../experiments/agent-search/instructions/v7.md").standardized
+            .appendingPathComponent("../../../../experiments/agent-search/instructions/v15.md").standardized
         #expect(try String(contentsOf: file, encoding: .utf8) == SmartSearchTask.instructions)
     }
 

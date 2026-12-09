@@ -162,6 +162,37 @@ final class AgentEvidence: @unchecked Sendable {
 
     var count: Int { lock.withLock { order.count } }
     var all: [AgentEvidenceEntry] { lock.withLock { order.compactMap { entries[$0] } } }
+
+    /// Shared tool executions in this run, by tool and normalized arguments.
+    private var calls: [String: Task<AgentToolResult, any Error>] = [:]
+
+    /// Runs `operation` once per `key` in this run. An identical call, including one running
+    /// concurrently, waits for the first and gets its result with `repeated` set. The result
+    /// still needs sending in full: the loop may have cut the first copy to fit the context. A
+    /// failed call is forgotten so a repeat runs again.
+    func shared(_ key: String, _ operation: @escaping @Sendable () async throws -> AgentToolResult) async throws
+        -> (result: AgentToolResult, repeated: Bool)
+    {
+        let (task, first) = lock.withLock {
+            if let task = calls[key] { return (task, false) }
+            let task = Task { try await operation() }
+            calls[key] = task
+            return (task, true)
+        }
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                if first { task.cancel() }
+            }
+            if result.isError { lock.withLock { _ = calls.removeValue(forKey: key) } }
+            return (result, !first)
+        }
+        catch {
+            lock.withLock { _ = calls.removeValue(forKey: key) }
+            throw error
+        }
+    }
 }
 
 /// Values scoped to one agent run. Tools read them, so one registry serves every run,

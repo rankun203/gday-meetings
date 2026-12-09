@@ -24,6 +24,7 @@ final class QuickSearchController: ObservableObject {
     private var indexingPreparation: Task<SemanticSearchProvider, Error>?
     private var retirements: [UUID: Task<Void, Never>] = [:]
     private var indexingRelease: Task<Void, Never>?
+    private var removals: Task<Void, Never>?
     var deferredRecordingChanges = false
     /// Index tasks cancelled because a newer saved revision replaced them.
     var restartedIndexTasks: Set<UUID> = []
@@ -322,7 +323,26 @@ final class QuickSearchController: ObservableObject {
         }
     }
 
-    func removeMeeting(_ id: UUID) async {
+    /// Deleting a meeting does not wait for this cleanup: index writes can queue behind indexing
+    /// for seconds. Search already skips and purges meetings whose folder is gone, and indexing
+    /// rechecks the folder before it commits, so a trashed meeting cannot return meanwhile.
+    func scheduleRemoval(_ id: UUID) {
+        let previous = removals
+        removals = Task { [weak self] in
+            await previous?.value
+            await self?.removeMeeting(id)
+        }
+    }
+
+    /// Waits for scheduled removals, such as before shutdown releases the index.
+    func awaitRemovals() async {
+        while let pending = removals {
+            await pending.value
+            if removals == pending { removals = nil }
+        }
+    }
+
+    private func removeMeeting(_ id: UUID) async {
         do {
             let directory = directory
             let indexDirectory = indexDirectory
@@ -343,6 +363,8 @@ final class QuickSearchController: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
     func shutdown() async {
+        // Finish deletion cleanup while its index is still available.
+        await awaitRemovals()
         // Detach this generation before awaiting retirement. New requests may safely
         // acquire their own resources while old cancellation finishes.
         generation = UUID()
@@ -475,26 +497,18 @@ extension MeetingStore {
                     // Meetings that changed but still have processing to finish. The settlement of
                     // their last content writer requests another scan.
                     var awaitingContent = 0
-                    // Children are recoverable from the task journal (`refreshSearchIndexRebuild`), so
-                    // the request records them once per page and writes them every 200 children.
+                    // Children are recovered from the task journal (`refreshSearchIndexRebuild`) and are
+                    // not written, so the request records them in memory once per page.
                     var queuedChildren: [(batch: UUID, meeting: UUID, task: UUID)] = []
-                    var unsavedChildren = 0
-                    @MainActor func recordChildren(flush: Bool = false) async throws {
+                    @MainActor func recordChildren() {
                         let queued = queuedChildren
                         queuedChildren = []
                         guard var request = controller.rebuildRequest, request.isActive else { return }
                         // A child of a replaced request stays in the journal under its own batch.
                         for child in queued where child.batch == request.id {
                             request.children[child.meeting] = child.task
-                            unsavedChildren += 1
                         }
-                        if unsavedChildren >= 200 || (flush && unsavedChildren > 0) {
-                            unsavedChildren = 0
-                            try await controller.saveRebuild(request)
-                        }
-                        else if request != controller.rebuildRequest {
-                            controller.rebuildRequest = request
-                        }
+                        if request != controller.rebuildRequest { controller.rebuildRequest = request }
                     }
                     // One scheduling pass admits each page of queued tasks.
                     @MainActor func scheduleQueuedTasks() async {
@@ -550,11 +564,11 @@ extension MeetingStore {
                                 }
                             }
                         }
-                        try await recordChildren()
+                        recordChildren()
                         await scheduleQueuedTasks()
                         cursor = entries.last
                     }
-                    try await recordChildren(flush: true)
+                    recordChildren()
                     await scheduleQueuedTasks()
                     try await self.refreshSearchIndexRebuild()
                     if let request = controller.rebuildRequest, request.isActive {

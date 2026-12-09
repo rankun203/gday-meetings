@@ -31,6 +31,20 @@ final class LibraryIndex: @unchecked Sendable {
         MeetingFolderLocation.registerIndex(self)
     }
     private func execute(_ sql: String) throws { try connection.execute(sql) }
+    /// Opens a write savepoint. Outside a transaction it takes the write lock first: a deferred
+    /// transaction that reads before writing gets "database is locked" at once while another
+    /// connection writes, without waiting for the busy timeout.
+    private func beginWrite(_ name: String) throws -> Bool {
+        let outermost = sqlite3_get_autocommit(connection.handle) != 0
+        try execute(outermost ? "BEGIN IMMEDIATE; SAVEPOINT \(name)" : "SAVEPOINT \(name)")
+        return outermost
+    }
+    private func commitWrite(_ name: String, outermost: Bool) throws {
+        try execute(outermost ? "RELEASE \(name); COMMIT" : "RELEASE \(name)")
+    }
+    private func rollbackWrite(_ name: String, outermost: Bool) throws {
+        try execute(outermost ? "ROLLBACK" : "ROLLBACK TO \(name); RELEASE \(name)")
+    }
     private func failure() -> Error { connection.failure() }
     private func statement(_ sql: String) throws -> OpaquePointer { try connection.prepare(sql) }
     private func release(_ statement: OpaquePointer) { connection.release(statement) }
@@ -62,7 +76,7 @@ final class LibraryIndex: @unchecked Sendable {
     func quarantine(id: UUID) throws {
         lock.lock()
         defer { lock.unlock() }
-        try execute("SAVEPOINT quarantine_row")
+        let outermost = try beginWrite("quarantine_row")
         do {
             try remove(id: id)
             let query = try statement("INSERT INTO meeting_folders VALUES(?,'') ON CONFLICT(id) DO UPDATE SET name=''")
@@ -70,11 +84,11 @@ final class LibraryIndex: @unchecked Sendable {
             bind(id.uuidString, 1, query)
             guard sqlite3_step(query) == SQLITE_DONE else { throw failure() }
             MeetingFolderLocation.block(id: id, directory: directory)
-            try execute("RELEASE quarantine_row")
+            try commitWrite("quarantine_row", outermost: outermost)
             mutationRevision += 1
         }
         catch {
-            try execute("ROLLBACK TO quarantine_row; RELEASE quarantine_row")
+            try rollbackWrite("quarantine_row", outermost: outermost)
             MeetingFolderLocation.forget(id: id, directory: directory)
             throw error
         }
@@ -126,7 +140,7 @@ final class LibraryIndex: @unchecked Sendable {
         {
             return
         }
-        try execute("SAVEPOINT upsert_row")
+        let outermost = try beginWrite("upsert_row")
         do {
             let location = try statement(
                 "INSERT INTO meeting_folders VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name")
@@ -202,14 +216,14 @@ final class LibraryIndex: @unchecked Sendable {
                     guard sqlite3_step(relation) == SQLITE_DONE else { throw failure() }
                 }
             }
-            try execute("RELEASE upsert_row")
+            try commitWrite("upsert_row", outermost: outermost)
             mutationRevision += 1
             if !connection.isStaging {
                 MeetingFolderLocation.remember(folder, id: entry.id, directory: directory)
             }
         }
         catch {
-            try execute("ROLLBACK TO upsert_row; RELEASE upsert_row")
+            try rollbackWrite("upsert_row", outermost: outermost)
             MeetingFolderLocation.forget(id: entry.id, directory: directory)
             throw error
         }
@@ -269,7 +283,7 @@ final class LibraryIndex: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         guard try entry(id: id) != nil || folderName(id: id) != nil else { return }
-        try execute("SAVEPOINT remove_row")
+        let outermost = try beginWrite("remove_row")
         do {
             MeetingFolderLocation.forget(id: id, directory: directory)
             let passages = try statement(
@@ -287,11 +301,11 @@ final class LibraryIndex: @unchecked Sendable {
                 bind(id.uuidString, 1, stmt)
                 guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
             }
-            try execute("RELEASE remove_row")
+            try commitWrite("remove_row", outermost: outermost)
             mutationRevision += 1
         }
         catch {
-            try execute("ROLLBACK TO remove_row; RELEASE remove_row")
+            try rollbackWrite("remove_row", outermost: outermost)
             MeetingFolderLocation.forget(id: id, directory: directory)
             throw error
         }

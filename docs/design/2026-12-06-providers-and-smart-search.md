@@ -27,7 +27,7 @@ Recorded verbatim from the request (`tmp/agent-core/request.md`) and follow-up m
 - "smart search is a provider that's added by default, providing search capability, settings configured by user, it also uses the OpenAI-compatible LLM connection, inherit or override with its own endpoint url or model. if OpenAI-compatible LLM is configured, then smart search should already work by default. the OpenAI-compatible LLM should only configure the connection, while summarization is a separate provider, with its own settings, like prompt. rename local search (from every where, all code) to quick search."
 - "consistent, at a given layer of the app stack, similar features should be configured similarly. for other features I haven't pointed out if they have issues, propose and update them too."
 - "the search interface should show agent execution progress, what keywords is it searching, how many results returned and reviewing, once completed search collapse the steps. elegant, animated, and take as little main thread resource as possible while elegant and beautiful, use apple's built in animation instead of asking main thread to do the work."
-- Status line: "Searched in 3 turns and 8 searches, found 36 matches in x.xxx seconds."
+- Status line: "Found 36 matches in x.xxx seconds (3 turns, 8 searches)."
 - "each search provider should have a very small icon on the right, inside the search bar, I can switch between them, default can be adjusted in general capability providers"
 - "a switch should go back to the default selected in general for the next start (if I didn't close the app the choice should stay). if user wants to change the selected in general they can do it too"
 - Smart Search answer, with the person's name replaced by a synthetic one: "however our smart search at the moment only shows a list of candidate results, just like quick search, but we should probably provide a design to show an answer as well. so for example if I ask \"Mira talks about user study topics\", it should just list show Mira talked about user study topics, maybe as a side panel? like AI Overview. with links to trigger play."
@@ -123,10 +123,11 @@ Every connection has the same fields:
 | `endpoint` | Validated by `ProviderEndpoint` per kind |
 | API key | Keychain, keyed by connection ID |
 | `model` | OpenAI-compatible only: the default model features inherit |
-| `modelFacts` | OpenAI-compatible only: image support per model, keyed by endpoint and model (replaces `summaryImageOverride`) |
+| `reasoningEffort` | OpenAI-compatible only: the default reasoning effort features inherit; absent means Automatic (see [Reasoning Effort](#reasoning-effort)) |
+| `modelFacts` | OpenAI-compatible only: image support, detected API and price per model, keyed by endpoint and model (replaces `summaryImageOverride`; see [Model prices](#model-prices)) |
 | `uploadConnectionID` | RunPod only: a Filedrop connection |
 
-The connection pane contains Name, **Enable This Connection**, Connection (endpoint, API key, model with the model list), a status line with **Check Connection**, and **Used By**, which lists providers that use this connection and links to them. Checks send credentials only, as today.
+The connection pane contains Name, **Enable This Connection**, Connection (endpoint, API key, model with the model list, **Reasoning Effort**), a status line with **Check Connection**, and **Used By**, which lists providers that use this connection and links to them. Checks send credentials only, as today.
 
 Connections own no library folders, so they have no provider key.
 
@@ -138,7 +139,7 @@ Every provider has the same shape:
 | --- | --- |
 | `id`, `key`, `kind`, `name`, `isEnabled` | Key rules from the storage contract |
 | `capabilities` | Capabilities this provider offers, from its kind. One provider may offer several when they run as one job, such as This Mac (live and recorded) and RunPod (transcription with diarization). |
-| `connection` | `nil` for providers that run on this Mac. Otherwise a reference: `connectionID` (`nil` means **Automatic**, the default connection of the required kind), optional `endpoint` override, optional `model` override. An endpoint override also needs its own API key, stored in Keychain under the provider ID. |
+| `connection` | `nil` for providers that run on this Mac. Otherwise a reference: `connectionID` (`nil` means **Automatic**, the default connection of the required kind), optional `endpoint` override, optional `model` override, optional `reasoningEffort` override. An endpoint override also needs its own API key, stored in Keychain under the provider ID. |
 | `settings` | Kind-specific, typed |
 
 Every provider pane uses the same sections, in this order. Sections without content are omitted.
@@ -152,6 +153,7 @@ Every provider pane uses the same sections, in this order. Sections without cont
 │ Connection      [Automatic (Office LLM)       ▾]            │
 │ Endpoint URL    (•) Use Connection  ( ) Custom [         ]  │
 │ Model           (•) Use Connection: model-a  ( ) Custom [ ] │
+│ Reasoning Effort [Use Connection: Automatic   ▾]            │
 ├ <Feature settings> ─────────────────────────────────────────┤
 │ …prompt, model downloads, ranking…                          │
 ├ Readiness ──────────────────────────────────────────────────┤
@@ -165,6 +167,35 @@ Every provider pane uses the same sections, in this order. Sections without cont
 ```
 
 Local providers show "Runs on this Mac" in Connection, followed by their model downloads. Worker providers (RunPod, Gday website) show their connection picker without overrides, because the worker defines the endpoint.
+
+### Reasoning Effort
+
+Added 2026-12-08 ([worklog](../worklogs/2026-12-08-reasoning-effort.md)). OpenAI-compatible connections and the LLM providers (Smart Search, Summarization) have a **Reasoning Effort** menu below Model.
+
+| Where | Choices | Stored |
+| --- | --- | --- |
+| Connection | **Automatic**, then None, Low, Medium, High, Extra High | `reasoningEffort` on the connection, written only when chosen |
+| Provider | **Use Connection: <connection's choice>**, then the same five levels | `connection.reasoningEffort` on the provider, written only when chosen |
+
+- **Resolution.** Provider, then connection, then the task's own default. The effort override is independent of the model override, so a provider can run the connection's model at its own effort. `AppSettings.resolved(_:)` puts the effective choice on the resolved provider.
+- **Automatic** keeps each task's default: Smart Search sends `low` on the Responses API, and on Chat Completions `none` for gpt-6 and gpt-5.6 (tools need it there) or nothing for other models. Summarization sends nothing.
+- **Values** are the API values `none`, `low`, `medium`, `high` and `xhigh`, which OpenAI's Responses and Chat Completions APIs and OpenRouter accept. Each model accepts a subset. `minimal` (older GPT-5 models only) and `max` are not offered. An unknown stored value reads as Automatic.
+- **A chosen effort is always sent.** On the Responses API, Automatic retries without reasoning when a model rejects it; a chosen effort instead fails with "<model> doesn’t accept Reasoning Effort <level>. Choose another effort in Service Providers." On Chat Completions, gpt-6 and gpt-5.6 reject tools with any effort other than None, so Smart Search continues with JSON replies at the chosen effort after one rejected request. Summarization declares no tools, so its Chat Completions requests take any effort the model accepts.
+- **Show Steps** names the effort each run sent in its run details, such as "gpt-6-luna · high effort · 33k in · 842 out", or "reasoning off" for None.
+
+### Model prices
+
+Added 2026-12-08 ([worklog](../worklogs/2026-12-08-model-prices.md)). OpenAI reports tokens but no cost; OpenRouter reports `usage.cost`. To show a cost for direct OpenAI runs, the app keeps prices from LiteLLM's public price list (`model_prices_and_context_window.json`, the source ccusage uses).
+
+- **When.** Only when the app retrieves an endpoint's model list (`MeetingStore.retrieveModelList`): the connection pane and a provider's Custom Model list. Panes share one download, and a list retrieved within the last hour is reused (the file is about 5 MB). Summarization's image check retrieves the model list without prices. Launch, health checks and searches never download prices. If the download fails, models keep their stored prices and the model list still loads.
+- **Matching.** Exact names only. On `api.openai.com`, the listed ID with LiteLLM provider `openai`. On `openrouter.ai`, LiteLLM's `openrouter/<id>` entry, else for `vendor/name` or `~vendor/name` the entry for `name` whose provider is that vendor. Other endpoints get no price, because gateways and other hosts may charge their own rates.
+- **Storage.** The in-memory model list carries a price for every listed model that matches. Settings store input, cached input and output prices per token with the retrieval date, only for models settings use (the connection's model and each LLM provider's resolved model), on the record that owns the endpoint: the connection's `modelFacts`, or the provider's own fact for a custom endpoint. Prices are written in the same settings write as a save, so a newly chosen model gets the price retrieved with the list it was chosen from; after a retrieval, a failed write restores the previous settings.
+- **No erasing without a fresh answer.** Only a model looked up in a freshly retrieved price list can lose its stored price. A failed download, a summary's retrieval or a list that omits the model keeps it.
+- **Model list ownership.** A provider shares its connection's model list only when it inherits the connection's endpoint and key; a custom endpoint, even at the same URL, has its own list. Model names are stored trimmed.
+- **Image support.** The same lookup reads LiteLLM's `supports_vision` and stores it as a learned fact beside the price, under the same rules. Summarization's Image Input resolves: the person's choice, then the endpoint's model list (OpenRouter's input modalities), then the learned fact, else unknown. Its description adds "Detected from the endpoint’s model list." or "Detected from the LiteLLM model list." for automatic results. A summary's own model list retrieval never downloads the price list; it uses one retrieved within the hour, if any.
+- **Settings.** Below the connection's **Model** and a provider's **Custom Model**: "USD 1.25 in · 0.125 cached · 10 out per 1M tokens". The tooltip names the source and retrieval date. No price, no row.
+- **Run details.** A reported charge wins for each request. Otherwise the request's cost is estimated from the configured model's stored price: uncached input × input price, plus cached input × cached price (the input price when none), plus output × output price (output includes reasoning tokens). A run with any estimated request shows its total as an estimate, "≈ $0.035" (VoiceOver: "estimated cost $0.035"); a request with neither leaves the run's cost unknown. `smart_search_finished` logs `cost` or `estimatedCost`.
+- **Limits.** Tiered prices above 272k tokens and priority or flex service tiers are not modeled.
 
 ### Provider catalog
 
@@ -190,7 +221,7 @@ Notes:
 
 ### Smart Search
 
-- Connection: OpenAI-compatible, Automatic by default. Endpoint URL and Model each offer **Use Connection** or **Custom**. A custom endpoint shows its own **API Key** field.
+- Connection: OpenAI-compatible, Automatic by default. Endpoint URL and Model each offer **Use Connection** or **Custom**. A custom endpoint shows its own **API Key** field. **Reasoning Effort** offers **Use Connection** or a level.
 - Tools: the Quick Search provider chosen as default, exact text search, and library reads (meetings, transcripts by time range, notes, summaries, people, tags, AGENTS.md), as defined by the agent core.
 - Readiness: Ready when the resolved connection is enabled and a model is set. When Quick Search is not ready, Smart Search still runs and reports "Searching by meaning needs the Quick Search model." in its pane and as a step note.
 - Settings: none at first. Turn, tool-call and time limits stay fixed in the agent core (`AgentLimits`: 6 turns, 32 tool calls, 90 seconds), because the person can stop a search at any time and the status line reports what it used. Add a setting only if logs show people need different limits. The search sub-task uses the library's AGENTS.md; no separate prompt field.
@@ -198,7 +229,7 @@ Notes:
 
 ### Summarization
 
-- Connection: OpenAI-compatible, Automatic, with endpoint and model overrides.
+- Connection: OpenAI-compatible, Automatic, with endpoint, model and reasoning effort overrides.
 - **Summary Prompt** editor with **Restore Default**, moved from the connection.
 - **Image Input** (Automatic, Supports Images, Text Only), moved from the connection. It applies to the resolved endpoint and model and is stored in the connection's `modelFacts`, so another feature that uses the same model sees the same fact.
 - Automatic behavior: "Automatically Summarize" and "Automatically Extract To-Dos" stay in General. The pane's **Used in General** section shows their state.
@@ -378,7 +409,7 @@ People: [Zora Vale]
 Finished (collapsed):
 
 ```
-Searched in 3 turns and 8 searches, found 36 matches in 4.120 seconds.   ☐ Show Ranking Details
+Found 36 matches in 4.120 seconds (3 turns, 8 searches).   ☐ Show Ranking Details
 › Show Steps
 People: [Zora Vale]
 ──────────────────────────────────────────────────────────────────────────────
@@ -413,13 +444,13 @@ At most six rows are visible. When a seventh arrives, the earliest completed tur
 | State | Text |
 | --- | --- |
 | Running | "Searching… 2 turns · 5 searches" (counts update in place) |
-| Finished | "Searched in 3 turns and 8 searches, found 36 matches in 4.120 seconds." |
-| Finished, no matches | "Searched in 3 turns and 8 searches, found no matches in 4.120 seconds." |
+| Finished | "Found 36 matches in 4.120 seconds (3 turns, 8 searches)." |
+| Finished, no matches | "No matches found in 4.120 seconds (3 turns, 8 searches)." |
 | Stopped | "Stopped after 2 turns and 5 searches. Showing 14 matches found so far." |
 | Failed | "Couldn’t finish Smart Search after 2 turns and 4 searches." with **Try Again** and **Search with Quick Search** |
 | Quick Search | Unchanged: "Found 100 matches in 0.412 seconds." |
 
-Singular forms follow `SearchCompletionSummary` ("1 turn", "1 search", "1 match"). The finished Smart wording follows the user's latest phrasing, which replaces the earlier "…, using 3 turns and 8 searches."
+Singular forms follow `SearchCompletionSummary` ("1 turn", "1 search", "1 match"). The finished Smart line repeats the Quick Search sentence and adds the turn and search counts in parentheses. It replaces the earlier "Searched in 3 turns and 8 searches, found 36 matches in 4.120 seconds."
 
 ### Collapse and expand
 
@@ -564,7 +595,7 @@ The answer lives in a native trailing **inspector** on Search Results, titled **
 
 ```
 ┌ Search Results ───────────────────────────────── [🔍 Mira user study topics ⓧ ✦] [▯] ┐
-│ Searched in 3 turns and 4 searches, found 9 matches…  ☐ Show Ranking │ ✦ Answer          ⧉ │
+│ Found 9 matches in 4.120 seconds (3 turns, 4 searches) ☐ Show Ranking │ ✦ Answer          ⧉ │
 │ › Show Steps                                                          │ Mira Castell discussed │
 │ People: [Mira Castell]                                                │ user studies in 3      │
 │ ───────────────────────────────────────────────────────────────────── │ meetings.              │

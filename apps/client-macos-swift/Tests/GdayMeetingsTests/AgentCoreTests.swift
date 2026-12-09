@@ -138,6 +138,7 @@ struct AgentCoreTests {
             case .started: "started"
             case .turnStarted(let turn): "turn\(turn)"
             case .modelReplied(_, let calls, _): "reply\(calls)"
+            case .modelRetrying(let turn): "retry\(turn)"
             case .modelCalling(_, let tool): "calling:" + tool
             case .modelWriting(_, let tool, _): "writing:" + tool
             case .toolStarted(let activity): "start:" + activity.summary
@@ -499,6 +500,39 @@ struct AgentCoreTests {
         #expect(second.hasSuffix("Safety limits: turn 2 of 6, 9 tool calls left.]"))
         // The budget never enters the system prompt, which stays cacheable.
         #expect(!model.requests[1].messages[0].content.contains("[Budget:"))
+    }
+
+    @Test func aReplyWithoutUsageLeavesTheRunsCostUnknown() async throws {
+        let priced: ScriptedAgentModel.Step = { _ in
+            AgentModelReply(
+                content: "", toolCalls: [AgentToolCall(id: "c0", name: "probe", arguments: "{}")],
+                finishReason: "tool_calls", usage: AgentUsage(inputTokens: 100, outputTokens: 10, cost: 0.001),
+                dataFlow: nil)
+        }
+        let unreported: ScriptedAgentModel.Step = { _ in
+            AgentModelReply(
+                content: "", toolCalls: [AgentToolCall(id: "c1", name: "finish", arguments: #"{"answer":"x"}"#)],
+                finishReason: "tool_calls", usage: nil, dataFlow: nil)
+        }
+        let pricedFinish: ScriptedAgentModel.Step = { request in
+            var reply = try await unreported(request)
+            reply.usage = AgentUsage(inputTokens: 100, outputTokens: 10, cost: 0.001)
+            return reply
+        }
+        // Runs are held until they finish; a released run cancels.
+        let knownRun = try await Self.runner(ScriptedAgentModel([priced, pricedFinish])).start(Self.task())
+        let known = await knownRun.outcome.value
+        #expect(known.usage.cost.map { abs($0 - 0.002) < 1e-12 } == true)
+        let unknownRun = try await Self.runner(ScriptedAgentModel([priced, unreported])).start(Self.task())
+        let unknown = await unknownRun.outcome.value
+        #expect(unknown.usage.inputTokens == 100)
+        #expect(unknown.usage.cost == nil)
+        // A request that fails after a priced turn leaves the total unknown, not understated.
+        let failing: ScriptedAgentModel.Step = { _ in throw URLError(.networkConnectionLost) }
+        let failedRun = try await Self.runner(ScriptedAgentModel([priced, failing])).start(Self.task())
+        let failed = await failedRun.outcome.value
+        #expect(failed.usage.inputTokens == 100)
+        #expect(failed.usage.cost == nil)
     }
 
     @Test func contextLimitBoundsEachRequestAndIsNeverSummedAcrossTurns() async throws {

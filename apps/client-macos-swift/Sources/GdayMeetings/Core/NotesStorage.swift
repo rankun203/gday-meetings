@@ -77,7 +77,11 @@ actor NotesFileWorker {
     @Published private(set) var text: String
     private(set) var hasLocalChanges = false
     var prepareForSave: (@MainActor () async -> Void)?
+    /// Publishes the editor's unpublished keystrokes through `edit`. Typing only marks the draft,
+    /// so a keystroke never serializes the whole document.
+    var commitEdits: (@MainActor () -> Void)?
     init(_ text: String) { self.text = text }
+    func markEdited() { hasLocalChanges = true }
     func edit(_ value: String) {
         guard text != value else { return }
         hasLocalChanges = true
@@ -96,6 +100,9 @@ final class NotesStorage {
     private var drafts: [UUID: NotesDraft] = [:]
     var saved: [UUID: String] = [:]
     private(set) var pending: [UUID: String] = [:]
+    /// Drafts with keystrokes their editor has not yet published. Every reader of the latest
+    /// notes commits them first, so they count as pending.
+    private var uncommitted = Set<UUID>()
     private var revisions: [UUID: UInt64] = [:]
     private var readRequests: [UUID: UUID] = [:]
     private var deletions = Set<UUID>()
@@ -119,6 +126,7 @@ final class NotesStorage {
         return draft
     }
     func applyingDraft(to meeting: Meeting) -> Meeting {
+        commitEdits(meeting.id)
         guard let draft = drafts[meeting.id], draft.hasLocalChanges else { return meeting }
         var value = meeting
         value.notes = draft.text
@@ -150,6 +158,7 @@ final class NotesStorage {
     func load(_ id: UUID, fallback: String) async throws -> String {
         let request = UUID()
         readRequests[id] = request
+        commitEdits(id)
         if pending[id] != nil { try await flush(id) }
         let revision = revision(id)
         let value = try await worker.read(id) ?? fallback
@@ -163,6 +172,23 @@ final class NotesStorage {
     func schedule(_ id: UUID, text: String) {
         guard !isDeleting(id) else { return }
         pending[id] = text
+        startSave(id)
+    }
+    /// Records an unpublished edit; the delayed save asks the editor for its Markdown once.
+    func scheduleEdited(_ id: UUID) {
+        guard !isDeleting(id), let draft = drafts[id] else { return }
+        draft.markEdited()
+        uncommitted.insert(id)
+        startSave(id)
+    }
+    /// Meetings whose latest notes are not yet on disk, including unpublished keystrokes.
+    var unsavedIDs: Set<UUID> { uncommitted.union(pending.keys) }
+    func hasUnsavedEdits(_ id: UUID) -> Bool { pending[id] != nil || uncommitted.contains(id) }
+    func commitEdits(_ id: UUID) {
+        guard uncommitted.remove(id) != nil else { return }
+        drafts[id]?.commitEdits?()
+    }
+    private func startSave(_ id: UUID) {
         revisions[id, default: 0] &+= 1
         tasks.removeValue(forKey: id)?.cancel()
         tasks[id] = Task { [weak self] in
@@ -175,6 +201,7 @@ final class NotesStorage {
         }
     }
     func flush(_ id: UUID) async throws {
+        commitEdits(id)
         tasks.removeValue(forKey: id)?.cancel()
         while let value = pending[id] {
             tasks.removeValue(forKey: id)?.cancel()
@@ -199,6 +226,7 @@ final class NotesStorage {
         }
     }
     func flushAll() async throws {
+        for id in uncommitted { commitEdits(id) }
         while let id = pending.keys.first { try await flush(id) }
     }
     func write(_ id: UUID, text: String) async throws {
@@ -211,6 +239,7 @@ final class NotesStorage {
         try await worker.export(meeting, to: destination)
     }
     func discard(_ id: UUID) async throws {
+        commitEdits(id)
         stopWatching(id)
         tasks.removeValue(forKey: id)?.cancel()
         if let write = writes[id] { try await write.value }
@@ -254,6 +283,7 @@ final class NotesStorage {
     func reloadExternal(_ id: UUID) async throws -> String? {
         let request = UUID()
         readRequests[id] = request
+        commitEdits(id)
         if pending[id] != nil {
             try await flush(id)
             return nil
@@ -274,6 +304,10 @@ extension MeetingStore {
         else { return }
         notesStorage.draft(id, fallback: meetings[index].notes).edit(text)
         notesStorage.schedule(id, text: text)
+    }
+    func notesEdited(id: UUID) {
+        guard libraryWritable, !notesStorage.isDeleting(id), meetings.contains(where: { $0.id == id }) else { return }
+        notesStorage.scheduleEdited(id)
     }
     @discardableResult func flushNotes() async -> Bool {
         guard libraryWritable else { return true }

@@ -119,7 +119,7 @@ Request order: send the LLM request on Enter, with the query, up to about 300 Pe
 
 - The hybrid's debt (unvalidated fusion weights, reliance on FTS5 internals, duplicated term storage, identifier forms) ended with its removal.
 - **Prewarm loads the model during recordings**, as typing already did. Memory during recording is unmeasured.
-- **The header still shows "Searching…" after a preparation failure** (pre-existing).
+- **The header still shows "Searching…" after a preparation failure** (pre-existing). **Resolved.** See [2026-12-07-tech-debt-fixes](2026-12-07-tech-debt-fixes.md).
 
 ## Notes
 
