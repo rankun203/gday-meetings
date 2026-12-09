@@ -4,7 +4,7 @@ Usage: uv run --no-project --with httpx python experiments/agent-search/judge.py
 AGENT_EVAL_DIR and AGENT_EVAL_QUERIES select another evaluation, as for score.py. For queries with a
 labelled `latest` state, the judge also checks the latest state and the stated dates. For queries with
 reference `items`, it reports item recall: the share of current items the answer states, and answers
-that state a superseded item as current. Graded query files also get a table per effort `tier`.
+that state a superseded item as current. A table per effort `tier` follows.
 `--judge codex:<model>` runs the judge through the Codex CLI (`codex exec`) instead of the API; its
 spend is reported as $0 because it is billed to the Codex plan. Otherwise reads OPENAI_API_KEY from the
 environment. A run dir holds one folder per model with one JSON file
@@ -28,7 +28,7 @@ import httpx
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from score import EVAL, PRICES, QUERIES, candidates, folder_name, gold_sets  # noqa: E402
+from score import EVAL, PRICES, candidates, folder_name, gold_sets, load_queries, point_folders  # noqa: E402
 
 # The judge sees only what the agent saw under each cited label, so "supported" means the
 # answer is faithful to its citations, independent of whether the search found the best meeting.
@@ -66,18 +66,6 @@ def words(text):
 
 # Bump when the judge prompt or input changes; cached verdicts from another version are redone.
 JUDGE_VERSION = 8
-
-
-def point_folders(point, passages):
-    """Meeting folder names of a point: its `meeting` in older records, else its cited passages' paths."""
-    if point.get("meeting"):
-        return [name] if (name := folder_name(point["meeting"])) else []
-    names = []
-    for label in point.get("cite", []):
-        name = folder_name((passages.get(label) or {}).get("path"))
-        if name and name not in names:
-            names.append(name)
-    return names
 
 
 def reference_items(query):
@@ -168,12 +156,10 @@ def main():
     parser.add_argument("runs", nargs="+")
     parser.add_argument("--judge", default="gpt-6-sol")
     args = parser.parse_args()
-    queries = {q["id"]: q for q in json.loads(QUERIES.read_text())["queries"]}
+    queries = load_queries()
     for query in queries.values():
-        # Graded queries keep relevance in `grades`; the report reads `gold` and `also`.
-        if "grades" in query:
-            gold, relevant = gold_sets(query)
-            query["gold"], query["also"] = gold, relevant
+        # Relevance lives in `grades`; the report reads `gold` and `also`.
+        query["gold"], query["also"] = gold_sets(query)
     meetings = json.loads((EVAL / "meetings.json").read_text())
     folders = {m["folder"]: key for key, m in meetings.items()}
     client = None if args.judge.startswith("codex:") else httpx.Client(

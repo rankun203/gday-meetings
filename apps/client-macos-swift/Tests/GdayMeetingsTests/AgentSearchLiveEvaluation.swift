@@ -3,8 +3,8 @@ import Testing
 
 @testable import GdayMeetings
 
-/// Live evaluation of the agent core against an OpenAI-compatible model, on the synthetic
-/// library from experiments/agent-search. Runs only when AGENT_EVAL_CONFIG names a config
+/// Live evaluation of the agent core against an OpenAI-compatible model, on a copy of a real
+/// library searched with the app's Quick Search. Runs only when AGENT_EVAL_CONFIG names a config
 /// file and OPENAI_API_KEY is set; otherwise it returns immediately.
 /// See experiments/agent-search/README.md.
 struct AgentSearchLiveEvaluation {
@@ -37,10 +37,6 @@ struct AgentSearchLiveEvaluation {
         var validateFinish: Bool?
         /// "smart" runs the app's Smart Search task (items and a cited answer); otherwise candidates only.
         var task: String?
-        let embeddingCache: String
-        /// "openai" (default): OpenAI embeddings fused with BM25, for the synthetic library.
-        /// "quick": the app's Quick Search provider over the library's own index and local model.
-        var backend: String?
         /// Quick Search model, such as "granite-97m"; the default model when absent.
         var quickModel: String?
         /// The Quick Search index folder; the library's standard index folder when absent.
@@ -73,10 +69,7 @@ struct AgentSearchLiveEvaluation {
         let root = URL(fileURLWithPath: config.library)
         _ = try AgentGuides.ensure(directory: root)
         let library = AgentLibrary(root: root)
-        let index: any AgentSearchBackend =
-            config.backend == "quick"
-            ? try await Self.quickSearch(config, root: root, library: library)
-            : try await EvalSearchIndex(library: library, key: key, cache: URL(fileURLWithPath: config.embeddingCache))
+        let index = try await Self.quickSearch(config, root: root, library: library)
         let queries = querySet.queries.filter { config.only?.contains($0.id) ?? true }
         // Folder IDs are long; a mistyped one is reported so the model can correct it.
         let validateFolders: @Sendable (AgentJSON) throws -> Void = { arguments in
@@ -276,7 +269,7 @@ extension AgentSearchLiveEvaluation {
     }
 }
 
-/// Records each turn for the raw transcript under tmp/.
+/// Records each turn for the raw transcript in the run record.
 final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
     let base: any AgentModelClient
     private let lock = NSLock()
@@ -368,195 +361,6 @@ final class EvalRecordingModel: AgentModelClient, @unchecked Sendable {
                 },
                 "replies": replies,
             ]
-        }
-    }
-}
-
-/// A stand-in for Quick Search: OpenAI embeddings (256 dimensions) fused with BM25 by
-/// reciprocal rank, over 3-row transcript windows plus summaries and notes. The app's
-/// search fuses its local embeddings with BM25 the same way.
-actor EvalSearchIndex: AgentSearchBackend {
-    struct Passage {
-        let meetingID: UUID
-        let folder: String
-        let title: String
-        let createdAt: Date
-        let tagIDs: Set<UUID>
-        let file: String
-        let start: Double?
-        let end: Double?
-        let text: String
-        let tokens: [String: Int]
-        var vector: [Float] = []
-    }
-    private var passages: [Passage] = []
-    private var documentFrequency: [String: Int] = [:]
-    private var averageLength = 1.0
-    private let key: String
-    private let cache: URL
-    private var vectors: [String: [Float]] = [:]
-
-    init(library: AgentLibrary, key: String, cache: URL) async throws {
-        self.key = key
-        self.cache = cache
-        if let data = try? Data(contentsOf: cache),
-            let stored = try? JSONDecoder().decode([String: [Float]].self, from: data)
-        {
-            vectors = stored
-        }
-        try await build(library)
-    }
-
-    private func build(_ library: AgentLibrary) async throws {
-        let meetings = try library.children(try library.entry(AgentLibrary.meetingsFolder))
-        var people: [String: String] = [:]
-        for entry in try library.children(try library.entry(AgentLibrary.peopleFolder)) {
-            if let json = try library.text(entry).flatMap(AgentJSON.parse), let id = json["id"]?.stringValue {
-                people[id] = json["name"]?.stringValue
-            }
-        }
-        for meeting in meetings where meeting.isDirectory {
-            func json(_ name: String) -> AgentJSON? {
-                (try? library.entry(meeting.path + "/" + name)).flatMap { try? library.text($0) }.flatMap(
-                    AgentJSON.parse)
-            }
-            guard let metadata = json("metadata.json"), let id = metadata["id"]?.stringValue.flatMap(UUID.init) else {
-                continue
-            }
-            let title = metadata["title"]?.stringValue ?? ""
-            let created = Date(timeIntervalSinceReferenceDate: metadata["createdAt"]?.doubleValue ?? 0)
-            let tags = Set((metadata["tagIDs"]?.arrayValue ?? []).compactMap { $0.stringValue.flatMap(UUID.init) })
-            var speakers: [String: String] = [:]
-            for speaker in json("content.json")?["speakers"]?.arrayValue ?? [] {
-                if let sid = speaker["id"]?.stringValue {
-                    speakers[sid] =
-                        speaker["personID"]?.stringValue.flatMap { people[$0] } ?? speaker["label"]?.stringValue
-                }
-            }
-            func add(_ file: String, _ start: Double?, _ end: Double?, _ text: String) {
-                passages.append(
-                    Passage(
-                        meetingID: id, folder: meeting.path, title: title, createdAt: created, tagIDs: tags, file: file,
-                        start: start, end: end, text: text, tokens: Self.tokens(title + " " + text)))
-            }
-            let rows =
-                ((try? library.entry(meeting.path + "/transcript.jsonl")).flatMap { try? library.text($0) } ?? "")
-                .split(separator: "\n").compactMap { AgentTranscriptReader.row($0, number: 0) }
-            var index = 0
-            while index < rows.count {
-                let window = rows[index..<min(index + 3, rows.count)]
-                let text = window.map { (($0.speakerID.flatMap { speakers[$0] }) ?? $0.speaker) + ": " + $0.text }
-                    .joined(separator: " ")
-                add("transcript.jsonl", window.first?.start, window.last?.end, text)
-                index += 2
-            }
-            for file in ["summary.md", "notes.md"] {
-                if let text = (try? library.entry(meeting.path + "/" + file)).flatMap({ try? library.text($0) }) {
-                    add(file, nil, nil, text)
-                }
-            }
-        }
-        for passage in passages { for token in passage.tokens.keys { documentFrequency[token, default: 0] += 1 } }
-        averageLength =
-            Double(passages.reduce(0) { $0 + $1.tokens.values.reduce(0, +) }) / Double(max(1, passages.count))
-        let texts = passages.map { $0.title + " — " + $0.text }
-        try await embed(texts.filter { vectors[$0] == nil })
-        for index in passages.indices { passages[index].vector = vectors[texts[index]] ?? [] }
-        try save()
-    }
-
-    private func save() throws {
-        try JSONEncoder().encode(vectors).write(to: cache)
-    }
-
-    private func embed(_ texts: [String]) async throws {
-        for start in stride(from: 0, to: texts.count, by: 128) {
-            let batch = Array(texts[start..<min(start + 128, texts.count)])
-            var request = URLRequest(url: URL(string: "https://api.openai.com/v1/embeddings")!)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-            request.httpBody = try JSONSerialization.data(withJSONObject: [
-                "model": "text-embedding-3-small", "input": batch, "dimensions": 256,
-            ])
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let items = object["data"] as? [[String: Any]]
-            else { throw AgentToolError("Embedding request failed.") }
-            for item in items {
-                guard let index = item["index"] as? Int, let vector = item["embedding"] as? [Double] else { continue }
-                vectors[batch[index]] = vector.map(Float.init)
-            }
-        }
-    }
-
-    static func tokens(_ text: String) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        var word = ""
-        var previousCJK: Character?
-        func flush() {
-            if word.count > 1 || word.first?.isNumber == true { counts[word, default: 0] += 1 }
-            word = ""
-        }
-        for character in text.lowercased() {
-            if character.unicodeScalars.first.map({ (0x4E00...0x9FFF).contains($0.value) }) == true {
-                flush()
-                counts[String(character), default: 0] += 1
-                if let previous = previousCJK { counts[String(previous) + String(character), default: 0] += 1 }
-                previousCJK = character
-            }
-            else if character.isLetter || character.isNumber || character == "-" {
-                previousCJK = nil
-                word.append(character)
-            }
-            else {
-                previousCJK = nil
-                flush()
-            }
-        }
-        flush()
-        return counts
-    }
-
-    func search(_ query: String, limit: Int, filters: AgentSearchFilters) async throws -> [AgentSearchPassage] {
-        if vectors[query] == nil {
-            try await embed([query])
-            try? save()
-        }
-        let queryVector = vectors[query] ?? []
-        let queryTokens = Self.tokens(query)
-        let total = Double(passages.count)
-        var dense: [(Int, Float)] = []
-        var lexical: [(Int, Double)] = []
-        for (index, passage) in passages.enumerated() {
-            if !filters.meetings.isEmpty, !filters.meetings.contains(passage.meetingID) { continue }
-            if !filters.excludingTags.isDisjoint(with: passage.tagIDs) { continue }
-            if let after = filters.after, passage.createdAt < after { continue }
-            if let before = filters.before, passage.createdAt >= before { continue }
-            dense.append((index, zip(queryVector, passage.vector).reduce(0) { $0 + $1.0 * $1.1 }))
-            let length = Double(passage.tokens.values.reduce(0, +))
-            var score = 0.0
-            for (token, _) in queryTokens {
-                guard let frequency = passage.tokens[token].map(Double.init) else { continue }
-                let df = Double(documentFrequency[token] ?? 0)
-                let idf = log(1 + (total - df + 0.5) / (df + 0.5))
-                score += idf * frequency * 2.2 / (frequency + 1.2 * (0.25 + 0.75 * length / averageLength))
-            }
-            if score > 0 { lexical.append((index, score)) }
-        }
-        var fused: [Int: Double] = [:]
-        for (rank, item) in dense.sorted(by: { $0.1 > $1.1 }).prefix(200).enumerated() {
-            fused[item.0, default: 0] += 1 / (60 + Double(rank + 1))
-        }
-        for (rank, item) in lexical.sorted(by: { $0.1 > $1.1 }).prefix(200).enumerated() {
-            fused[item.0, default: 0] += 1 / (60 + Double(rank + 1))
-        }
-        return fused.sorted { $0.value > $1.value }.prefix(limit).map { index, score in
-            let passage = passages[index]
-            return AgentSearchPassage(
-                meetingID: passage.meetingID, title: passage.title, path: passage.folder + "/" + passage.file,
-                start: passage.start, end: passage.end, score: score, text: passage.text, createdAt: passage.createdAt)
         }
     }
 }

@@ -7,7 +7,7 @@ scope: experiment
 
 # Agent search evaluation
 
-Live evaluation of the Swift agent core (`apps/client-macos-swift/Sources/GdayMeetings/Agent/`) on search tasks. Smart Search is evaluated on one dataset: the private dataset described below, built from a copy of a real library and kept on this Mac only. See [RESULTS.md](RESULTS.md) for findings.
+Live evaluation of the Swift agent core (`apps/client-macos-swift/Sources/GdayMeetings/Agent/`) on search tasks. Smart Search is evaluated on one dataset: the private dataset described below, built from a copy of a real library and kept on this Mac only. `run.sh`, `score.py` and `judge.py` require it and stop with a message when it's missing. See [RESULTS.md](RESULTS.md) for findings.
 
 ## Files
 
@@ -16,9 +16,8 @@ Live evaluation of the Swift agent core (`apps/client-macos-swift/Sources/GdayMe
 | `private/` | The Smart Search dataset and its library snapshot. Ignored by Git; see [Private Smart Search dataset](#private-smart-search-dataset). |
 | `instructions/*.md` | Search task instructions, one file per iteration. The app's Smart Search prompt is the file named in `SmartSearchTask.swift`; a unit test keeps them equal. |
 | `run.sh` | Writes a config and runs the opt-in Swift harness `Tests/GdayMeetingsTests/AgentSearchLiveEvaluation.swift`. |
-| `score.py` | Retrieval: recall@k, MRR, nDCG@5, coverage, precision, no-answer accuracy, turns, calls, tokens, latency and cost per model, with breakdowns by tier, provenance, category and language. `--spend` totals all runs. |
+| `score.py` | Retrieval: recall@k, result MRR, answer MRR, nDCG@5, coverage, precision, no-answer accuracy, turns, calls, tokens, latency and cost per model, with breakdowns by tier, provenance, category and language. `--spend` totals all runs. |
 | `judge.py` | Answer quality for Smart Search runs: a judge model rates each point against the passages it cites, checks the lead, the labelled facts, the reference items and the latest state, counts findings in the passages shown to it that the answer leaves out, and reports answer length. Verdicts are cached beside each record, per judge model. |
-| `generate_library.py`, `queries.json` | Retired for Smart Search. The synthetic library (62 invented meetings) and its 51 queries, kept for the history in RESULTS.md. `run.sh` and `score.py` use them only when `private/` has no dataset. |
 
 ## Private Smart Search dataset
 
@@ -79,17 +78,17 @@ The snapshot can be re-cloned from the live library. Labels describe the snapsho
 
 ## Testing a feature with the private dataset
 
-Requires an OpenAI API key as `OPENAI_API_KEY` in `apps/client-macos-swift/.env` (ignored by Git) for the agent runs. With `private/queries.json` present, `run.sh`, `score.py` and `judge.py` use the dataset without any environment variables.
+Requires the private dataset and an OpenAI API key as `OPENAI_API_KEY` in `apps/client-macos-swift/.env` (ignored by Git) for the agent runs. `run.sh`, `score.py` and `judge.py` use the dataset without any environment variables.
 
 **Quick check during development.** Runs the 10 smoke queries with the app's current instructions and code:
 
 ```sh
-experiments/agent-search/run.sh smoke app '[{"name":"gpt-6-luna","api":"responses","reasoningEffort":"low"}]' '["smoke"]' '{"task":"smart","backend":"quick","timeZone":"Australia/Perth"}'
+experiments/agent-search/run.sh smoke app '[{"name":"gpt-6-luna","api":"responses","reasoningEffort":"low"}]' '["smoke"]' '{"task":"smart","timeZone":"Australia/Perth"}'
 ```
 
 **Opting a change in.** An instruction change is a new file under `instructions/`, passed instead of `app`. A code change in the agent or the Smart Search task is picked up by the build that `run.sh` starts; pass `app` to use the app's instructions. Model, API and reasoning go in the models list; ablations go in the overrides (table below). Select queries with the fourth argument: `null` for all, `'["tier:3"]'` for a tier, `'["tier:2","tier:3"]'` for several, or IDs such as `'["e04","h043"]'`. Give each run a new variant name; output goes to `private/runs/<variant>/<model>/`.
 
-**Cost and time.** gpt-6-luna at low effort costs about $0.015 per query (synthesis searches cost more than lookups) and runs 6 queries at a time. The 10 smoke queries cost about $0.15 and take about 2.5 minutes after the build; the whole set costs about $2.50 and takes about 20 minutes. Judging through Codex uses the plan instead of the API; through the API it costs about $0.01 per answer.
+**Cost and time.** gpt-6-luna at low effort costs about $0.015 per query (synthesis searches cost more than lookups) and runs 6 queries at a time. The 10 smoke queries cost about $0.15 and take about 2.5 minutes after the build; the whole set costs about $2.50 and takes about 20 minutes. At medium or high effort gpt-6-luna costs about $0.015–0.017 per query, and gpt-6-sol at low effort about $0.29, so a gpt-6-sol run of the smoke queries costs about $3. Judging through Codex uses the plan instead of the API; through the API it costs about $0.01 per answer.
 
 **Score and judge.**
 
@@ -98,7 +97,7 @@ uv run --no-project python experiments/agent-search/score.py experiments/agent-s
 uv run --no-project --with httpx python experiments/agent-search/judge.py experiments/agent-search/private/runs/<variant> --judge codex:gpt-6.2-sol
 ```
 
-`score.py` reports retrieval against the grades, per tier and provenance. `judge.py` reports support, facts covered, item recall (the share of current reference items an answer states; an answerable query without an answer counts as 0), answers that state a superseded item as current, the latest state and dates, and a table per tier.
+`score.py` reports retrieval against the grades, per tier and provenance, including answer MRR: how early the answer's points cite a gold meeting. `judge.py` reports support, facts covered, item recall (the share of current reference items an answer states; an answerable query without an answer counts as 0), answers that state a superseded item as current, the latest state and dates, and a table per tier.
 
 **Compare with the baseline.** Run the baseline (`app` with the current models list) and the change on the same queries in the same session, ideally twice each: a single run varies by about 0.07 MRR. Pass both run folders to `score.py`, and judge both with the same judge model. Treat differences smaller than the run-to-run variation as no change.
 
@@ -106,22 +105,13 @@ uv run --no-project --with httpx python experiments/agent-search/judge.py experi
 
 ## Run options
 
-The script loads the API key into the test process environment only. The examples below use the retired synthetic library: they apply when `private/` has no dataset, or with `AGENT_EVAL_DIR=tmp/agent-core/eval`.
+The script loads the API key into the test process environment only. Pass `{"task":"smart"}` in the overrides to run the app's Smart Search task with answers, as above; otherwise the agent returns candidates only. To judge through the API instead of the Codex CLI, leave out `--judge codex:<model>`; the judge then reads `OPENAI_API_KEY` from the environment:
 
 ```sh
-uv run --no-project python experiments/agent-search/generate_library.py
-experiments/agent-search/run.sh v1 experiments/agent-search/instructions/v1.md '[{"name":"gpt-6-luna"}]'
-uv run --no-project python experiments/agent-search/score.py tmp/agent-core/eval/runs/v1
+(set -a; source apps/client-macos-swift/.env; set +a; uv run --no-project --with 'httpx[socks]' python experiments/agent-search/judge.py experiments/agent-search/private/runs/<variant>)
 ```
 
-To evaluate the app's Smart Search task with answers, pass `{"task":"smart"}` as the overrides, then judge the run. The judge reads `OPENAI_API_KEY` from the environment:
-
-```sh
-experiments/agent-search/run.sh v5 experiments/agent-search/instructions/v5-answer.md '[{"name":"gpt-6-luna","reasoningEffort":"none"}]' null '{"task":"smart"}'
-(set -a; source apps/client-macos-swift/.env; set +a; uv run --no-project --with 'httpx[socks]' python experiments/agent-search/judge.py tmp/agent-core/eval/runs/v5)
-```
-
-To judge through the Codex CLI instead of the API, pass `--judge codex:<model>`, such as `--judge codex:gpt-5.6-sol`. Each verdict runs in a fresh read-only, ephemeral `codex exec` session; no API key is needed, and spend shows as $0 because the Codex plan bills it.
+With `--judge codex:<model>`, such as `--judge codex:gpt-6.2-sol`, each verdict runs in a fresh read-only, ephemeral `codex exec` session; no API key is needed, and spend shows as $0 because the Codex plan bills it.
 
 Each model entry selects its API and reasoning: `"api"` is `automatic` (the app's behavior: the Responses API, falling back to Chat Completions when the endpoint lacks it), `responses` or `chatCompletions`; `"reasoningEffort"` applies to the Responses API only, because Chat Completions needs reasoning off for tools on gpt-6. Pass `app` instead of an instructions file to run the app's own Smart Search instructions. Records include `firstResultSeconds` (the first kept passage in Smart Search runs, which stage passages; else the first search with passages), `firstSearchSeconds`, `firstGlanceSeconds` and `firstAnswerTextSeconds`, the kept passages, and `contexts`: each request's reported tokens and its bytes by part. `score.py` prints latency (mean, median and p90), limit endings by limit, and request size per turn.
 
@@ -129,7 +119,7 @@ Overrides for other libraries and ablations:
 
 | Key | Values |
 | --- | --- |
-| `backend` | `openai` (default): OpenAI embeddings fused with BM25, for the retired synthetic library. `quick`: the app's Quick Search provider over the library's own index and installed local model, with batched multi-query search, as Smart Search uses it. `quickModel` and `indexDirectory` override the model and index folder. |
+| `quickModel`, `indexDirectory` | Search always uses the app's Quick Search provider over the library's own index and installed local model, with batched multi-query search, as Smart Search uses it. These override the model and the index folder. |
 | `timeContext` | `full` (default): the current-time line with weekday and time zone, and relative phrases on dates. `absolute`: "Today is YYYY-MM-DD." and plain dates. `none`: no current-time line and plain dates. |
 | `timeZone` | A time zone identifier. Otherwise the offset in the query file's `today` (such as `2026-12-06T22:00:00+08:00`), otherwise this Mac's. |
 | `firstWeekday` | First day of the week for relative phrases: `1` (Sunday) to `7`. Otherwise this Mac's setting. |
@@ -137,11 +127,11 @@ Overrides for other libraries and ablations:
 The clock comes from the query file's `today` (a date or an ISO 8601 date-time), never the system clock, so runs are reproducible.
 
 ```sh
-experiments/agent-search/run.sh smoke app '[{"name":"gpt-6-luna","api":"responses","reasoningEffort":"low"},{"name":"gpt-6-luna","api":"chatCompletions"}]' '["v1"]' '{"task":"smart"}'
+experiments/agent-search/run.sh smoke app '[{"name":"gpt-6-luna","api":"responses","reasoningEffort":"low"},{"name":"gpt-6-luna","api":"chatCompletions"}]' '["smoke"]' '{"task":"smart"}'
 ```
 
-Optional arguments: a JSON list of query IDs or selectors to run a sample, and JSON overrides such as `{"maxTurns":4,"maxOutputTokens":800}`. The harness writes one JSON file per query and model, including a raw transcript, under `<evaluation folder>/runs/<variant>/<model>/`. AGENTS.md comes from the app's own generator, and the harness creates it in the synthetic library. Embeddings for the `openai` backend are cached in `<evaluation folder>/embeddings.json`.
+Optional arguments: a JSON list of query IDs or selectors to run a sample, and JSON overrides such as `{"maxTurns":4,"maxOutputTokens":800}`. The harness writes one JSON file per query and model, including a raw transcript, under `<evaluation folder>/runs/<variant>/<model>/`. AGENTS.md comes from the app's own generator; the harness creates it in the library when it's missing.
 
 ### Other evaluation folders
 
-`AGENT_EVAL_DIR` selects another evaluation folder for `run.sh`, `score.py` and `judge.py`, and `AGENT_EVAL_QUERIES` another query file. The library defaults to `$AGENT_EVAL_DIR/library`; `AGENT_EVAL_LIBRARY` points `run.sh` at another folder. The folder needs `meetings.json`, which maps each meeting path (`meetings/<folder>`) to its folder name, title and date. `--spend` also adds the folder's `ledger.jsonl`. The `openai` backend embeds every passage with OpenAI embeddings, so use `quick` for a real library copy.
+`AGENT_EVAL_DIR` selects another evaluation folder for `run.sh`, `score.py` and `judge.py`, and `AGENT_EVAL_QUERIES` another query file. The library defaults to `$AGENT_EVAL_DIR/library`; `AGENT_EVAL_LIBRARY` points `run.sh` at another folder. The folder needs `meetings.json`, which maps each meeting path (`meetings/<folder>`) to its folder name, title and date. `--spend` also adds the folder's `ledger.jsonl`. The library needs its own Quick Search index and local model.

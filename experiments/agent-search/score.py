@@ -4,8 +4,9 @@ Usage: uv run --no-project python experiments/agent-search/score.py <run-dir> [<
 A run dir holds one folder per model with one JSON file per query (written by the Swift harness).
 `--spend` prints the total cost of every run under the evaluation folder's runs/.
 
-Default evaluation: the private Smart Search dataset in experiments/agent-search/private when it
-exists, else the retired synthetic library. AGENT_EVAL_DIR and AGENT_EVAL_QUERIES select another one. Queries with `grades` ({meeting folder: 1-3}) are scored with graded relevance.
+Evaluation: the private Smart Search dataset in experiments/agent-search/private; AGENT_EVAL_DIR and
+AGENT_EVAL_QUERIES select another one. Queries are scored with graded relevance (`grades`: {meeting
+folder: 0-3}).
 """
 
 import json
@@ -17,15 +18,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-# The private Smart Search dataset is the default when present (it is git-ignored, so a fresh
-# checkout falls back to the retired synthetic library).
-PRIVATE = HERE / "private"
-_default_eval = PRIVATE if (PRIVATE / "queries.json").exists() else ROOT / "tmp/agent-core/eval"
-EVAL = Path(os.environ.get("AGENT_EVAL_DIR", _default_eval))
-QUERIES = Path(os.environ.get("AGENT_EVAL_QUERIES",
-                              EVAL / "queries.json" if (EVAL / "queries.json").exists() else HERE / "queries.json"))
+# The private dataset is git-ignored, so a fresh checkout has none; load_queries says how to get one.
+EVAL = Path(os.environ.get("AGENT_EVAL_DIR", HERE / "private"))
+QUERIES = Path(os.environ.get("AGENT_EVAL_QUERIES", EVAL / "queries.json"))
 LIMIT_FALLBACK = os.environ.get("AGENT_EVAL_LIMIT_FALLBACK") == "1"
 
 # USD per 1M tokens: input, cached input, output. Standard tier, from
@@ -46,6 +42,29 @@ def folder_name(text):
     text = str(text or "")
     match = MEETING_PATH.search(text) or FOLDER.search(text)
     return match.group(1 if match.re is MEETING_PATH else 0) if match else None
+
+
+def point_folders(point, passages):
+    """Meeting folder names of an answer point: its `meeting` in older records, else its cited passages' paths."""
+    if point.get("meeting"):
+        return [name] if (name := folder_name(point["meeting"])) else []
+    names = []
+    for label in point.get("cite", []):
+        name = folder_name((passages.get(label) or {}).get("path"))
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def answer_rank(record, folders, gold):
+    """1-based position of the first answer point that cites a gold meeting; None when no point does."""
+    result = record.get("result") or {}
+    answer = (result.get("answer") if isinstance(result, dict) else None) or {}
+    passages = record.get("passages") or {}
+    for number, point in enumerate(answer.get("points") or [], 1):
+        if {folders.get(name) for name in point_folders(point, passages)} & set(gold):
+            return number
+    return None
 
 
 def cost(record):
@@ -76,37 +95,16 @@ def candidates(record, folders):
     return found
 
 
+def load_queries():
+    """Queries by ID; exits with a clear message when the private dataset is missing."""
+    if not QUERIES.exists() or not (EVAL / "meetings.json").exists():
+        sys.exit(f"No evaluation dataset: expected {QUERIES} and {EVAL / 'meetings.json'}. "
+                 "Build or restore the private dataset; see experiments/agent-search/README.md.")
+    return {q["id"]: q for q in json.loads(QUERIES.read_text())["queries"]}
+
+
 def score(run_dir):
-    queries = {q["id"]: q for q in json.loads(QUERIES.read_text())["queries"]}
-    if any("grades" in q for q in queries.values()):
-        return score_graded(run_dir, queries)
-    folders = {m["folder"]: key for key, m in json.loads((EVAL / "meetings.json").read_text()).items()}
-    rows = {}
-    for model_dir in sorted(p for p in Path(run_dir).iterdir() if p.is_dir()):
-        # `<id>.judge.json` files hold judge.py verdicts, not run records.
-        records = [json.loads(p.read_text()) for p in sorted(model_dir.glob("*.json"))
-                   if not p.name.endswith(".judge.json")]
-        per = []
-        for record in records:
-            query = queries[record["id"]]
-            gold, also = query["gold"], set(query.get("also", []))
-            found = candidates(record, folders)
-            entry = {"id": record["id"], "category": query["category"], "cost": cost(record),
-                     "turns": record["turns"], "calls": record["toolCalls"], "input": record["inputTokens"],
-                     "output": record["outputTokens"], "seconds": record["seconds"], "ending": record["ending"],
-                     "found": found, "gold": gold}
-            if gold:
-                ranks = [found.index(g) + 1 for g in gold if g in found]
-                for k in (1, 3, 5):
-                    entry[f"r@{k}"] = sum(1 for g in gold if g in found[:k]) / len(gold)
-                entry["mrr"] = 1 / min(ranks) if ranks else 0.0
-            else:
-                entry["empty"] = 1.0 if not found else 0.0
-            if found:
-                entry["precision"] = sum(1 for f in found if f in gold or f in also) / len(found)
-            per.append(entry)
-        rows[model_dir.name] = per
-    return rows
+    return score_graded(run_dir, load_queries())
 
 
 def gold_sets(query):
@@ -145,6 +143,9 @@ def score_graded(run_dir, queries):
                     # Capped recall: a query with 6 gold meetings can still reach 1.0 at k = 3.
                     entry[f"r@{k}"] = sum(1 for g in gold if g in found[:k]) / min(k, len(gold))
                 entry["mrr"] = 1 / min(ranks) if ranks else 0.0
+                # Answer MRR: the same gold, ranked by answer points instead of result items.
+                rank = answer_rank(record, folders, gold)
+                entry["answerMRR"] = 1 / rank if rank else 0.0
                 entry["coverage"] = sum(1 for m in relevant if m in found) / len(relevant)
                 # Grade 1 (same topic, doesn't help) earns no gain.
                 gain = lambda g: 2 ** g - 1 if g >= 2 else 0  # noqa: E731
@@ -166,15 +167,16 @@ def score_graded(run_dir, queries):
 
 
 def graded_table(rows):
-    lines = ["| Model | Queries | R@1 | R@3 | R@5 | MRR | nDCG@5 | Coverage | Precision | Unjudged | No-answer empty | Limit endings | Turns | Calls | Input tok | Output tok | First result (median s) | First glance (median s) | Seconds (median) | Cost/query | Cost total |",
-             "| --- |" + " --- |" * 20]
+    lines = ["| Model | Queries | R@1 | R@3 | R@5 | MRR | Answer MRR | nDCG@5 | Coverage | Precision | Unjudged | No-answer empty | Limit endings | Turns | Calls | Input tok | Output tok | First result (median s) | First glance (median s) | Seconds (median) | Cost/query | Cost total |",
+             "| --- |" + " --- |" * 21]
     for model, per in rows.items():
         answered = [e for e in per if e["gold"]]
         firsts = [e["first"] for e in per if e.get("first") is not None]
         glances = [e["glance"] for e in per if e.get("glance") is not None]
-        lines.append("| {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {} | {:.2f} | {} | {:.1f} | {:.1f} | {:,.0f} | {:,.0f} | {} | {} | {:.1f} | ${:.4f} | ${:.3f} |".format(
+        lines.append("| {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {} | {:.2f} | {} | {:.1f} | {:.1f} | {:,.0f} | {:,.0f} | {} | {} | {:.1f} | ${:.4f} | ${:.3f} |".format(
             model, len(per), mean(e["r@1"] for e in answered), mean(e["r@3"] for e in answered),
-            mean(e["r@5"] for e in answered), mean(e["mrr"] for e in answered), mean(e["ndcg@5"] for e in answered),
+            mean(e["r@5"] for e in answered), mean(e["mrr"] for e in answered),
+            mean(e["answerMRR"] for e in answered), mean(e["ndcg@5"] for e in answered),
             mean(e["coverage"] for e in answered), mean(e["precision"] for e in per if "precision" in e),
             sum(e["unjudged"] for e in per), mean(e["empty"] for e in per if "empty" in e),
             sum(1 for e in per if str(e["ending"]).startswith("limit")), mean(e["turns"] for e in per), mean(e["calls"] for e in per), mean(e["input"] for e in per),
@@ -261,34 +263,6 @@ def mean(values):
     return statistics.mean(values) if values else float("nan")
 
 
-def table(rows):
-    lines = ["| Model | Queries | R@1 | R@3 | R@5 | MRR | Precision | No-answer empty | Turns | Calls | Input tok | Output tok | Seconds (median) | Cost/query | Cost total |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
-    for model, per in rows.items():
-        answered = [e for e in per if e["gold"]]
-        lines.append("| {} | {} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.1f} | {:.1f} | {:,.0f} | {:,.0f} | {:.1f} | ${:.4f} | ${:.3f} |".format(
-            model, len(per), mean(e["r@1"] for e in answered), mean(e["r@3"] for e in answered),
-            mean(e["r@5"] for e in answered), mean(e["mrr"] for e in answered),
-            mean(e["precision"] for e in per if "precision" in e), mean(e["empty"] for e in per if "empty" in e),
-            mean(e["turns"] for e in per), mean(e["calls"] for e in per), mean(e["input"] for e in per),
-            mean(e["output"] for e in per), statistics.median(e["seconds"] for e in per) if per else 0,
-            mean(e["cost"] for e in per), sum(e["cost"] for e in per)))
-    return "\n".join(lines)
-
-
-def categories(rows):
-    names = sorted({e["category"] for per in rows.values() for e in per})
-    lines = ["| Model | " + " | ".join(names) + " |", "| --- |" + " --- |" * len(names)]
-    for model, per in rows.items():
-        cells = []
-        for name in names:
-            group = [e for e in per if e["category"] == name]
-            metric = mean(e.get("mrr", e.get("empty", 0)) for e in group)
-            cells.append(f"{metric:.2f}")
-        lines.append(f"| {model} | " + " | ".join(cells) + " |")
-    return "\n".join(lines)
-
-
 def misses(rows):
     out = []
     for model, per in rows.items():
@@ -321,10 +295,7 @@ if __name__ == "__main__":
         sys.exit()
     for run in sys.argv[1:]:
         rows = score(run)
-        if any("ndcg@5" in e for per in rows.values() for e in per):
-            print(f"## {Path(run).name}\n\n{graded_table(rows)}\n\n{latency_table(rows)}\n\n{context_table(rows)}\n\n"
-                  f"{breakdown(rows, 'tier')}\n\n{breakdown(rows, 'source')}\n\n{breakdown(rows, 'category')}\n\n"
-                  f"{breakdown(rows, 'lang')}\n\n{breakdown(rows, 'time')}\n\nMisses:\n{misses(rows)}\n")
-            continue
-        print(f"## {Path(run).name}\n\n{table(rows)}\n\nMRR (or empty rate for no-answer) by category:\n\n{categories(rows)}\n\nMisses:\n{misses(rows)}\n")
+        print(f"## {Path(run).name}\n\n{graded_table(rows)}\n\n{latency_table(rows)}\n\n{context_table(rows)}\n\n"
+              f"{breakdown(rows, 'tier')}\n\n{breakdown(rows, 'source')}\n\n{breakdown(rows, 'category')}\n\n"
+              f"{breakdown(rows, 'lang')}\n\n{breakdown(rows, 'time')}\n\nMisses:\n{misses(rows)}\n")
     print(f"Total chat spend so far: ${spend():.3f}")
