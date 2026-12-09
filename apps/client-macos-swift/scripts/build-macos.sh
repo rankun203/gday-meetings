@@ -38,6 +38,7 @@ fi
 /usr/bin/ditto "$client_dir/ThirdParty/search-licenses" "$app_path/Contents/Resources/ThirdPartyLicenses/Search"
 /usr/bin/plutil -lint "$app_path/Contents/Info.plist"
 source "$(dirname "${BASH_SOURCE[0]}")/codesign-identity.sh"
-/usr/bin/codesign --force --sign "$(gday_codesign_identity)" "$app_path"
+identity=$(gday_codesign_identity)
+/usr/bin/codesign --force --sign "$identity" "$app_path"
 /usr/bin/codesign --verify --strict "$app_path"
 printf 'Built %s\n' "$app_path"

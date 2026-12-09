@@ -13,6 +13,7 @@ preview_revision="${GDAY_BUILD_REVISION:-$(git -C "$client_dir" rev-parse --shor
 /usr/libexec/PlistBuddy -c "Add :GdayPreviewRevision string $preview_revision" "$preview_app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :GdayPreviewBuiltAt string $(date -u '+%Y-%m-%d %H:%M UTC')" "$preview_app/Contents/Info.plist"
 source "$(dirname "${BASH_SOURCE[0]}")/codesign-identity.sh"
-/usr/bin/codesign --force --sign "$(gday_codesign_identity)" "$preview_app"
+identity=$(gday_codesign_identity)
+/usr/bin/codesign --force --sign "$identity" "$preview_app"
 /usr/bin/codesign --verify --strict "$preview_app"
 printf 'UI preview ready: %s\n' "$preview_app"
