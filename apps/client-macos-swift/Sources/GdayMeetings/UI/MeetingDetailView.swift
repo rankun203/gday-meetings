@@ -396,6 +396,39 @@ extension EnvironmentValues {
     }
 }
 
+/// A scroll view that follows `meetingContentHidden` after SwiftUI finishes its update.
+/// Hiding a view that holds first responder makes AppKit search the key view loop,
+/// which asks the hosting view for focus candidates. Inside `updateNSView` that query
+/// re-enters the view graph; on macOS 27 the graph reports a cycle and never returns.
+@MainActor class MeetingContentScrollView: NSScrollView {
+    private var requestedHidden: Bool?
+    /// Runs before the view hides, outside the SwiftUI update.
+    var willConceal: (() -> Void)?
+
+    /// Applies the latest request on the next main-queue turn, so a quick
+    /// hide-then-show leaves the view shown.
+    func requestHidden(_ hidden: Bool) {
+        let pending = requestedHidden != nil
+        requestedHidden = hidden
+        guard !pending else { return }
+        DispatchQueue.main.async { [weak self] in self?.applyRequestedHidden() }
+    }
+
+    /// A dismantled view keeps no pending request, in case AppKit still holds it.
+    func cancelRequestedHidden() {
+        requestedHidden = nil
+        willConceal = nil
+    }
+
+    private func applyRequestedHidden() {
+        guard let hidden = requestedHidden else { return }
+        requestedHidden = nil
+        guard isHidden != hidden else { return }
+        if hidden { willConceal?() }
+        isHidden = hidden
+    }
+}
+
 private func formatTime(_ seconds: Double) -> String {
     let value = seconds.isFinite ? max(0, Int(min(seconds, Double(Int.max / 2)))) : 0
     return String(format: "%d:%02d", value / 60, value % 60)

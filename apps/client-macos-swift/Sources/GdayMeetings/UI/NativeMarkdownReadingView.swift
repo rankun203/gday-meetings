@@ -12,8 +12,8 @@ struct NativeMarkdownReadingView: NSViewRepresentable {
     var changed: ((String) -> Void)?
     var play: (TimeInterval) -> Void
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+    func makeNSView(context: Context) -> MeetingContentScrollView {
+        let scroll = MeetingContentScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         let text = MarkdownReadingTextView(usingTextLayoutManager: true)
@@ -33,11 +33,13 @@ struct NativeMarkdownReadingView: NSViewRepresentable {
         updateNSView(scroll, context: context)
         return scroll
     }
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    static func dismantleNSView(_ scroll: MeetingContentScrollView, coordinator: Coordinator) {
+        scroll.cancelRequestedHidden()
+    }
+    func updateNSView(_ scroll: MeetingContentScrollView, context: Context) {
         guard let text = scroll.documentView as? MarkdownReadingTextView else { return }
         // A hidden view leaves the key view loop and gives up first responder.
-        let hidden = context.environment.meetingContentHidden
-        if scroll.isHidden != hidden { scroll.isHidden = hidden }
+        scroll.requestHidden(context.environment.meetingContentHidden)
         text.configuration = self
         text.requestRender(
             markdown,
@@ -178,7 +180,13 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
             let prefixLength = renderedBlocks.prefix(document.reusedPrefix).reduce(0) { $0 + $1.text.length }
             let suffixLength = renderedBlocks.suffix(document.reusedSuffix).reduce(0) { $0 + $1.text.length }
             replaced = NSRange(location: prefixLength, length: storage.length - prefixLength - suffixLength)
-            for block in document.blocks[document.reusedPrefix..<(document.blocks.count - document.reusedSuffix)] {
+            let inserted = document.blocks[document.reusedPrefix..<(document.blocks.count - document.reusedSuffix)]
+            let width = tableWidth
+            for block in inserted {
+                // Fit new tables before TextKit first lays them out.
+                if let width, let container = textContainer {
+                    _ = block.table?.fit(width, linePadding: container.lineFragmentPadding)
+                }
                 replacement.append(block.text)
             }
         }
@@ -205,6 +213,36 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
         if let scroll, let position { scroll.contentView.scroll(to: position) }
         needsDisplay = true
         loadThumbnails()
+    }
+
+    /// The width tables span: the text container minus its line padding.
+    private var tableWidth: CGFloat? {
+        guard let container = textContainer, container.size.width > 0 else { return nil }
+        return container.size.width - container.lineFragmentPadding * 2
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitTables()
+    }
+
+    /// Refits shown tables after a width change. Height-only changes, such as
+    /// TextKit growing the view during layout, find every table already fitted.
+    private func fitTables() {
+        guard blocksDescribeStorage, let width = tableWidth, let storage = textStorage else { return }
+        var offset = 0
+        var edited = false
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        for block in renderedBlocks {
+            if let table = block.table, table.fit(width, linePadding: padding) {
+                if !edited { storage.beginEditing() }
+                edited = true
+                storage.edited(
+                    .editedAttributes, range: NSRange(location: offset, length: block.text.length), changeInLength: 0)
+            }
+            offset += block.text.length
+        }
+        if edited { storage.endEditing() }
     }
 
     /// Task, code, and inline-code ranges from the rendered blocks, without scanning storage.
@@ -772,7 +810,8 @@ final class MarkdownReadingTextView: NSTextView, NSTextViewDelegate {
 
 /// Rendered text for one Markdown block, with the regions the view needs,
 /// relative to the block start. Immutable once built, so it can move between
-/// the render task and the main actor and be reused by later renders.
+/// the render task and the main actor and be reused by later renders. Table
+/// column widths are the exception: the view sets them on the main actor.
 struct MarkdownRenderedBlock: @unchecked Sendable {
     struct Key: Equatable {
         var source: String
@@ -788,6 +827,7 @@ struct MarkdownRenderedBlock: @unchecked Sendable {
     let code: (range: NSRange, body: String)?
     let inlineCode: [NSRange]
     let images: [MarkdownPendingImage]
+    var table: MarkdownTableLayout?
     /// False when an image fell back to its text; later renders check the file again.
     var reusable = true
 }
@@ -1251,11 +1291,15 @@ enum MarkdownReadingRenderer {
         case .table(let rows, let alignments):
             let result = NSMutableAttributedString()
             var copyCells: [MarkdownCopyBlock.Cell] = []
+            var columns = Array(repeating: [NSTextTableBlock](), count: alignments.count)
+            var natural: [[CGFloat]] = []
+            var minimum = Array(repeating: CGFloat(0), count: alignments.count)
             let table = NSTextTable()
             table.numberOfColumns = alignments.count
             table.collapsesBorders = true
             table.layoutAlgorithm = .fixedLayoutAlgorithm
             for (rowIndex, row) in rows.enumerated() {
+                natural.append([])
                 for (column, cell) in row.enumerated() {
                     let block = NSTextTableBlock(
                         table: table, startingRow: rowIndex, rowSpan: 1,
@@ -1263,15 +1307,17 @@ enum MarkdownReadingRenderer {
                     block.setWidth(6, type: .absoluteValueType, for: .padding)
                     block.setWidth(0.5, type: .absoluteValueType, for: .border)
                     block.setBorderColor(.separatorColor)
+                    // Equal columns until a reading view fits them to its width.
                     block.setValue(100 / CGFloat(max(1, alignments.count)), type: .percentageValueType, for: .width)
+                    columns[column].append(block)
                     if rowIndex == 0 { block.backgroundColor = .quaternaryLabelColor }
                     let style = NSMutableParagraphStyle()
                     style.textBlocks = [block]
                     style.lineHeightMultiple = 1.35
                     style.alignment =
                         alignments[column] == .trailing ? .right : (alignments[column] == .center ? .center : .left)
-                    let cellText = inline(
-                        cell, font: rowIndex == 0 ? .boldSystemFont(ofSize: 14) : bodyFont, fonts: fonts)
+                    let cellFont = rowIndex == 0 ? NSFont.boldSystemFont(ofSize: 14) : bodyFont
+                    let cellText = inline(cell, font: cellFont, fonts: fonts)
                     let context =
                         cellText.length > 0
                         ? cellText.attribute(.markdownInlineCopy, at: 0, effectiveRange: nil)
@@ -1281,6 +1327,9 @@ enum MarkdownReadingRenderer {
                             range: NSRange(location: result.length, length: cellText.length),
                             row: rowIndex, column: column,
                             context: context ?? MarkdownInlineCopyContext(source: cell)))
+                    let measured = MarkdownTableLayout.measure(cellText, source: cell, font: cellFont)
+                    natural[rowIndex].append(measured.natural)
+                    minimum[column] = max(minimum[column], measured.minimum)
                     cellText.append(NSAttributedString(string: "\n"))
                     cellText.addAttribute(
                         .paragraphStyle, value: style, range: NSRange(location: 0, length: cellText.length))
@@ -1290,7 +1339,9 @@ enum MarkdownReadingRenderer {
             result.addAttribute(
                 .markdownCopyBlock, value: MarkdownCopyBlock(source: blockSource, kind: .table, cells: copyCells),
                 range: NSRange(location: 0, length: result.length))
-            return finished(key: key, text: result, pendingImages: [])
+            var rendered = finished(key: key, text: result, pendingImages: [])
+            rendered.table = MarkdownTableLayout(columns: columns, natural: natural, minimum: minimum)
+            return rendered
         case .image(let reference):
             copyKind = .atomic
             if let attachment = image(reference, directory: options.directory, loading: images, pending: &pendingImages)

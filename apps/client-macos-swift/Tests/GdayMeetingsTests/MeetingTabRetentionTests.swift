@@ -54,6 +54,8 @@ import Testing
         #expect(try await settle { (Self.views(TranscriptNativeTable.self, in: root()).first?.numberOfRows ?? 0) > 0 })
         let table = try #require(Self.views(TranscriptNativeTable.self, in: root()).first)
         window.makeFirstResponder(table)
+        // Hiding a view that holds first responder once hung SwiftUI on macOS 27.
+        try #require(window.firstResponder === table)
 
         try select(.summary)
         #expect(try await settle { readingViews(meeting.summary).contains { !$0.isHiddenOrHasHiddenAncestor } })

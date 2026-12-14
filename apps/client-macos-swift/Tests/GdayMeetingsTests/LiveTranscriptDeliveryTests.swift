@@ -93,8 +93,11 @@ struct LiveTranscriptDeliveryTests {
         let queue = LiveAudioQueue()
         let receiver = GapReceiver()
         let reporter = LiveTranscriptGapReporter { await receiver.receive($0) }
+        // SpeechAnalyzer offers Int16; on macOS 27 AnalyzerInput traps on Float32 buffers.
+        let analyzerFormat = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true))
         let input = AppleLiveAudioInput(
-            queue: queue, format: format, boundary: 0, source: frames == 512 ? .system : .microphone,
+            queue: queue, format: analyzerFormat, boundary: 0, source: frames == 512 ? .system : .microphone,
             reporter: reporter, failure: { _ in })
         let count = Int(1.5 * 48000 / Double(frames))
         for index in 0..<count { queue.append(buffer, start: Double(index * Int(frames)) / 48000) }

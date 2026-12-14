@@ -149,9 +149,10 @@ struct NativeTranscriptView: NSViewRepresentable {
     var speakerPicker: (TranscriptSpeakerPickerContext, UUID, @escaping () -> Void) -> AnyView
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
-    func makeNSView(context: Context) -> NSScrollView {
+    func makeNSView(context: Context) -> TranscriptNativeScrollView {
         let scroll = TranscriptNativeScrollView()
         scroll.viewportChanged = { [weak coordinator = context.coordinator] in coordinator?.widthChanged() }
+        scroll.willConceal = { [weak coordinator = context.coordinator] in coordinator?.conceal() }
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -191,16 +192,13 @@ struct NativeTranscriptView: NSViewRepresentable {
         scroll.documentView = table
         return scroll
     }
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+    func updateNSView(_ scroll: TranscriptNativeScrollView, context: Context) {
         // Hiding commits an open edit and closes the speaker picker, as removal did.
-        let hidden = context.environment.meetingContentHidden
-        if scroll.isHidden != hidden {
-            if hidden { context.coordinator.conceal() }
-            scroll.isHidden = hidden
-        }
+        scroll.requestHidden(context.environment.meetingContentHidden)
         context.coordinator.update(self)
     }
-    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+    static func dismantleNSView(_ scroll: TranscriptNativeScrollView, coordinator: Coordinator) {
+        scroll.cancelRequestedHidden()
         coordinator.tearDown()
     }
 
@@ -1095,7 +1093,10 @@ struct NativeTranscriptView: NSViewRepresentable {
                 }
                 return
             }
-            guard parent.editable, row.canAssignPerson, let speakerID = row.speakerID else { return }
+            // A queued activation can arrive after the tab was hidden.
+            guard parent.editable, row.canAssignPerson, let speakerID = row.speakerID,
+                !cell.isHiddenOrHasHiddenAncestor
+            else { return }
             pauseLiveFollow()
             finishEdit()
             cancelFollow()
@@ -1141,6 +1142,8 @@ struct NativeTranscriptView: NSViewRepresentable {
             beginEdit(cell, value: value)
         }
         func beginEdit(_ cell: TranscriptNativeCell, value: TranscriptDisplayRow) {
+            // A queued activation can arrive after the tab was hidden.
+            guard !cell.isHiddenOrHasHiddenAncestor else { return }
             navigationAnchorID = nil
             pauseLiveFollow()
             cancelFollow()
@@ -1212,7 +1215,7 @@ struct NativeTranscriptView: NSViewRepresentable {
     }
 }
 
-@MainActor final class TranscriptNativeScrollView: NSScrollView {
+@MainActor final class TranscriptNativeScrollView: MeetingContentScrollView {
     var willScroll: (() -> Void)?
     var trackingChanged: ((Bool) -> Void)?
     var viewportChanged: (() -> Void)?
