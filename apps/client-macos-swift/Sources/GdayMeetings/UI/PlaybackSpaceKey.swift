@@ -12,20 +12,39 @@ extension FocusedValues {
     }
 }
 
+// The native detail column has its own SwiftUI focus scope. Report its controls
+// without making a focus change rebuild the window toolbar.
+@MainActor final class PlaybackControlFocus {
+    var active = false
+}
+
+struct PlaybackFocusReporter: ViewModifier {
+    let focus: PlaybackControlFocus
+    @FocusedValue(\.directoryControlFocus) private var controlFocus
+
+    func body(content: Content) -> some View {
+        content.onChange(of: controlFocus, initial: true) { _, value in focus.active = value == true }
+            .onDisappear { focus.active = false }
+    }
+}
+
 /// Window-local transport shortcut. Editable controls must retain ordinary spaces.
 struct PlaybackSpaceKey: NSViewRepresentable {
     let playback: MeetingPlayback
+    let detailFocus: PlaybackControlFocus
     @FocusedValue(\.directoryControlFocus) private var directoryControlFocus
 
     func makeNSView(context: Context) -> KeyView { KeyView() }
     func updateNSView(_ view: KeyView, context: Context) {
         view.playback = playback
+        view.detailFocus = detailFocus
         view.controlHasFocus = directoryControlFocus == true
     }
     static func dismantleNSView(_ view: KeyView, coordinator: ()) { view.stopMonitoring() }
 
     final class KeyView: NSView {
         weak var playback: MeetingPlayback?
+        weak var detailFocus: PlaybackControlFocus?
         var controlHasFocus = false
         private var monitor: Any?
 
@@ -37,7 +56,7 @@ struct PlaybackSpaceKey: NSViewRepresentable {
                 guard let self, let window = self.window,
                     event.window === window, window.isKeyWindow,
                     window.attachedSheet == nil,
-                    !self.controlHasFocus,
+                    !self.controlHasFocus, self.detailFocus?.active != true,
                     event.charactersIgnoringModifiers == " ",
                     event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
                     !Self.preservesFocusedSpace(

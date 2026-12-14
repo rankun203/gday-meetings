@@ -1,7 +1,7 @@
 ---
 title: Shared UI theme and component practices
 date: 2026-10-03
-updated: 2026-10-05
+updated: 2026-12-14
 status: active
 scope: all-swift-app-ui
 ---
@@ -38,7 +38,8 @@ Apply styles at the narrowest useful container. A global borderless button style
 ## Visual language
 
 - Use native Liquid Glass for navigation and persistent control surfaces on supported systems. Keep transcripts, lists, Markdown, and forms on quiet readable surfaces. No per-row glass or decorative blur behind text.
-- The library uses native split navigation, with the sidebar initially collapsed. Keep one outer sidebar and workspace split across all destinations. Meetings, People, and Tags divide the workspace into a resizable list and detail with `HSplitView`; changing destinations must preserve the sidebar table and its keyboard focus. Let the system render the sidebar and toolbar; do not wrap the sidebar in an additional floating glass card or force an opaque toolbar background. Scope list creation and selected-item actions to their columns. Keep Record immediately before the upper-right library search field. Playback keeps a readable waveform surface and a separate transport capsule.
+- Keep one native split controller across library destinations. Start with the sidebar collapsed. Meetings uses three columns in that split. As the sidebar moves, resize the meeting list continuously between its two saved widths. Keep the selected meeting and transcript mounted. People and Tags use an `HSplitView` inside the workspace. Preserve the sidebar table and its keyboard focus across destinations.
+- The window owns the library toolbar and the dock below the split. Let the native sidebar extend behind the window controls. Keep rows below the toolbar using the column’s safe area. Keep the sidebar toggle and Add Meeting available at minimum width. Place Record immediately before the upper-right search field. Playback keeps a readable waveform surface and a separate transport capsule.
 - Use semantic system colors. Accent expresses selection/action; recording uses its established red signal; warning/error/success include a symbol and text. Speaker colors identify people, not playback state.
 - Use system text roles: title for the screen or meeting, headline for sections, body for content/control labels, callout/caption for secondary metadata. Keep timestamps monospaced-digit. Never shrink an actionable warning into faint caption text.
 - Use a small shared spacing scale (4, 8, 12, 16, 24 points as starting conventions), then respect native control metrics. Do not force all controls into one height. Native compact form controls remain compact; frequent transport targets remain at least 44 by 44 points.

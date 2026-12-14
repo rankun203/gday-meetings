@@ -14,16 +14,15 @@ struct PeopleView: View {
         get { session.showExcluded }
         nonmutating set { session.showExcluded = newValue }
     }
-    @Binding var reviewingVoices: Bool
-    private struct MergeRequest: Identifiable {
+    struct MergeRequest: Identifiable {
         let id = UUID()
         let personIDs: Set<UUID>
     }
-    @ViewState private var mergeRequest: MergeRequest?
+    @Binding private var mergeRequest: MergeRequest?
 
-    init(selection: Binding<Set<UUID>>, session: DirectorySession, reviewingVoices: Binding<Bool>) {
+    init(selection: Binding<Set<UUID>>, session: DirectorySession, mergeRequest: Binding<MergeRequest?>) {
         _selection = selection
-        _reviewingVoices = reviewingVoices
+        _mergeRequest = mergeRequest
         _session = ObservedObject(wrappedValue: session)
         _page = ObservedObject(wrappedValue: session.page)
     }
@@ -68,12 +67,7 @@ struct PeopleView: View {
                 if page.loading && !page.entries.isEmpty { ProgressView().controlSize(.small) }
             }.padding(12)
         }
-        .background(AppTheme.readingBackground, ignoresSafeAreaEdges: []).navigationTitle("People")
-        .toolbar {
-
-            ToolbarItem { peopleActions }
-
-        }
+        .background(AppTheme.readingBackground, ignoresSafeAreaEdges: [])
         .task(id: "\(name)|\(showExcluded)|\(store.directoryRevision)") { refresh() }
         .sheet(item: $mergeRequest) { request in
             PersonMergeView(selectedIDs: request.personIDs) { keptID in
@@ -105,15 +99,6 @@ struct PeopleView: View {
         } message: {
             Text("The person will be removed from your directory and meeting assignments.")
         }
-    }
-    private var peopleActions: some View {
-        Menu {
-            Button("Review Library") { reviewingVoices = true }
-            Button("Merge Selected People…") { mergeRequest = MergeRequest(personIDs: selection) }
-                .disabled(selection.count < 2)
-        } label: {
-            Label("People Actions", systemImage: "ellipsis.circle")
-        }.labelStyle(.iconOnly).help("People Actions")
     }
     private func refresh() {
         session.refresh(index: store.directoryIndex, kind: .people, revision: store.directoryRevision)
@@ -200,7 +185,7 @@ struct TagsView: View {
             }
             if page.loading && !page.entries.isEmpty { ProgressView().controlSize(.small).padding(12) }
 
-        }.background(AppTheme.readingBackground, ignoresSafeAreaEdges: []).navigationTitle("Tags")
+        }.background(AppTheme.readingBackground, ignoresSafeAreaEdges: [])
             .task(id: "\(name)|\(store.directoryRevision)") { refresh() }
             .confirmationDialog(
                 "Delete \(deleting?.name ?? "tag")?",

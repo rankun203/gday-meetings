@@ -73,6 +73,10 @@ struct LibrarySidebarTests {
                         }
                         if let detail = split.arrangedSubviews.last {
                             for view in descendants(in: detail) where !view.isHiddenOrHasHiddenAncestor {
+                                // Focus guides can extend beyond their column without drawing.
+                                guard view is NSControl || view is NSScrollView || view.layer?.contents != nil else {
+                                    continue
+                                }
                                 let rect = view.convert(view.bounds, to: host)
                                 overflow = max(overflow, rect.maxX - host.bounds.width)
                                 if let layer = view.layer?.presentation(), let root = host.layer?.presentation() {
@@ -91,29 +95,24 @@ struct LibrarySidebarTests {
                 )
                 #expect(samples > 1)
                 #expect(overflow <= 1, "Workspace overflow at width \(width): \(overflow) points")
-                let workspaceSplit = try #require(splits(in: host).first { $0 !== split })
-                let directoryPane = try #require(workspaceSplit.arrangedSubviews.first)
-                let detailPane = try #require(workspaceSplit.arrangedSubviews.last)
-                // The native host extends beneath the floating sidebar. Measure
-                // visible content, while the divider uses the full host width.
-                func contentWidth(_ view: NSView) -> CGFloat {
-                    view.bounds.width - view.safeAreaInsets.left - view.safeAreaInsets.right
-                }
-                let originalHostWidth = directoryPane.frame.width
-                let originalDirectoryWidth = contentWidth(directoryPane)
+                // One controller owns sidebar, list and detail. Divider positions
+                // are relative to the split, including the revealed sidebar.
+                try #require(split.arrangedSubviews.count == 3)
+                let directoryPane = split.arrangedSubviews[1]
+                let detailPane = split.arrangedSubviews[2]
+                let originalDirectoryWidth = directoryPane.frame.width
                 let targetWidth: CGFloat = originalDirectoryWidth > 270 ? 250 : 300
-                let horizontalInset = directoryPane.safeAreaInsets.left + directoryPane.safeAreaInsets.right
-                workspaceSplit.setPosition(targetWidth + horizontalInset, ofDividerAt: 0)
+                split.setPosition(directoryPane.frame.minX + targetWidth, ofDividerAt: 1)
                 _ = await SidebarPerformanceTests.run(seconds: 0.2, rate: 0, window: window) { _ in }
                 if width == 1200 {
-                    #expect(abs(contentWidth(directoryPane) - originalDirectoryWidth) > 1)
+                    #expect(abs(directoryPane.frame.width - originalDirectoryWidth) > 1)
                 }
-                #expect(contentWidth(directoryPane) >= 249 && contentWidth(directoryPane) <= 361)
-                #expect(contentWidth(detailPane) >= AppTheme.minimumDetailWidth - 1)
+                #expect(directoryPane.frame.width >= 249 && directoryPane.frame.width <= 361)
+                #expect(detailPane.frame.width >= AppTheme.minimumDetailWidth - 1)
                 #expect(abs(window.frame.width - originalWindowWidth) <= 1)
-                let workspaceBounds = workspaceSplit.convert(workspaceSplit.bounds, to: host)
+                let workspaceBounds = split.convert(split.bounds, to: host)
                 #expect(workspaceBounds.minX >= -1 && workspaceBounds.maxX <= host.bounds.width + 1)
-                workspaceSplit.setPosition(originalHostWidth, ofDividerAt: 0)
+                split.setPosition(directoryPane.frame.minX + originalDirectoryWidth, ofDividerAt: 1)
             }
         }
     }

@@ -1,6 +1,7 @@
 ---
 title: macOS library layout technical debt
 date: 2026-10-19
+updated: 2026-12-14
 status: active
 scope: macos-library-layout-sdk-migration
 baseline: c516d7e
@@ -23,7 +24,11 @@ The two hierarchy/lifecycle bridges total **170 lines**. Of these, **103 lines w
 
 Source directory: [`apps/client-macos-swift/Sources/GdayMeetings/UI`](../apps/client-macos-swift/Sources/GdayMeetings/UI).
 
-# Open debt
+# Current status
+
+The [December sidebar change](worklogs/2026-12-14-sidebar-motion.md) removes controller discovery (LAYOUT-01). Meetings now owns both dividers in one native split. The marker and nested split risks (LAYOUT-02 and LAYOUT-03) still apply to other destinations. At each SDK upgrade, check the hosted columns, toolbar, focus, drag notifications, and transitions with distinct saved widths. The counts and descriptions below refer to the audit baseline.
+
+# Audit findings
 
 ## LAYOUT-01 — Discovering SwiftUI's sidebar controller
 
@@ -73,4 +78,4 @@ The search field owns its `NSSearchField` and loading layer. The sidebar owns it
 
 For each new SDK, compile with the supported deployment target and review deprecations. Ask the user to check sidebar reveal/hide, rapid reversal, resizing during motion, transport visible/hidden, page changes, and relaunch. Set distinct widths for Meetings, People, Tags, and Tasks in both sidebar states; also check resizing the review dialog’s sample-list divider during the current session (that divider does not persist across launches). Use synthetic data for fixtures and preserve the active production session.
 
-At the audit baseline, the local release build and five persistence tests passed. The user previously validated the candidate layout; visual validation of the added persistence remains pending. Automated forced-layout sampling provides limited evidence about perceived transition smoothness. Treat LAYOUT-01 through LAYOUT-03 as open until their stated closure criteria are met.
+At the audit baseline, the local release build and five persistence tests passed. The user previously validated the candidate layout; visual validation of the added persistence remains pending. Automated forced-layout sampling provides limited evidence about perceived transition smoothness. See the current status above for subsequent changes.

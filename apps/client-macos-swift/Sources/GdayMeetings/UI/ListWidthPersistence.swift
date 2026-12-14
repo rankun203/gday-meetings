@@ -27,21 +27,22 @@ struct ListWidthPreferences {
     var defaults: UserDefaults = .standard
 
     func preferredWidth(for key: ListWidthPreferenceKey) -> CGFloat {
-        guard let number = defaults.object(forKey: key.defaultsKey) as? NSNumber else { return key.page.defaultWidth }
+        let fallback: CGFloat = key.page == .meetings && key.sidebarExpanded == true ? 250 : key.page.defaultWidth
+        guard let number = defaults.object(forKey: key.defaultsKey) as? NSNumber else { return fallback }
         let width = CGFloat(number.doubleValue)
-        return width.isFinite && width > 0 ? width : key.page.defaultWidth
+        return width.isFinite && width > 0 ? width : fallback
     }
 
-    func record(width: CGFloat, for key: ListWidthPreferenceKey, userInfo: [AnyHashable: Any]?) {
-        guard Self.isUserDividerResize(userInfo), width.isFinite, width > 0 else { return }
+    func record(width: CGFloat, for key: ListWidthPreferenceKey, userInfo: [AnyHashable: Any]?, divider: Int = 0) {
+        guard Self.isUserDividerResize(userInfo, divider: divider), width.isFinite, width > 0 else { return }
         defaults.set(Double(width), forKey: key.defaultsKey)
     }
 
     // These keys are documented by AppKit for didResizeSubviewsNotification.
     // A divider index alone also appears during ordinary layout on macOS 12+.
-    static func isUserDividerResize(_ userInfo: [AnyHashable: Any]?) -> Bool {
+    static func isUserDividerResize(_ userInfo: [AnyHashable: Any]?, divider: Int = 0) -> Bool {
         (userInfo?["NSSplitViewUserResizeKey"] as? NSNumber)?.boolValue == true
-            && (userInfo?["NSSplitViewDividerIndex"] as? NSNumber)?.intValue == 0
+            && (userInfo?["NSSplitViewDividerIndex"] as? NSNumber)?.intValue == divider
     }
 
     static func visibleWidth(hostWidth: CGFloat, leftInset: CGFloat, rightInset: CGFloat) -> CGFloat {

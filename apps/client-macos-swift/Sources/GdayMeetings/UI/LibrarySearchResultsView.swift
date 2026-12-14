@@ -64,29 +64,9 @@ struct LibrarySearchResultsView: View {
                 answerPresented.wrappedValue = fitsAnswer && !SearchProviderSwitch.shared.answerHidden
             }
             .onChange(of: isSmart) { _, smart in if !smart { answerPresented.wrappedValue = false } }
-            .toolbar {
-                if isSmart {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(action: toggleAnswer) {
-                            Label(
-                                answerPresented.wrappedValue ? "Hide Answer" : "Show Answer",
-                                systemImage: "sidebar.trailing")
-                        }
-                        .help(answerPresented.wrappedValue ? "Hide Answer" : "Show Answer")
-                    }
-                }
-            }
-            .focusedSceneValue(
-                \.answerInspector,
-                isSmart ? AnswerInspectorCommand(isPresented: answerPresented.wrappedValue, toggle: toggleAnswer) : nil)
     }
 
     static let answerMinimumWidth: CGFloat = 760
-
-    private func toggleAnswer() {
-        answerPresented.wrappedValue.toggle()
-        SearchProviderSwitch.shared.answerHidden = !answerPresented.wrappedValue
-    }
 
     private var results: some View {
         VStack(alignment: .leading, spacing: 0) {

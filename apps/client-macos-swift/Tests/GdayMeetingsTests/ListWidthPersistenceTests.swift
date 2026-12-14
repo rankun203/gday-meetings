@@ -46,6 +46,28 @@ struct ListWidthPersistenceTests {
         }
     }
 
+    @Test func meetingListStartsNarrowerWhenOpenUntilTheUserChoosesWidths() throws {
+        try withPreferences { preferences in
+            let open = ListWidthPreferenceKey(page: .meetings, sidebarExpanded: true)
+            let closed = ListWidthPreferenceKey(page: .meetings, sidebarExpanded: false)
+            #expect(preferences.preferredWidth(for: open) < preferences.preferredWidth(for: closed))
+            for key in [open, closed] { preferences.record(width: 310, for: key, userInfo: userDrag) }
+            #expect(preferences.preferredWidth(for: open) == preferences.preferredWidth(for: closed))
+        }
+    }
+
+    @Test func onlyDraggingTheSecondDividerSavesTheMeetingListWidth() throws {
+        try withPreferences { preferences in
+            let key = ListWidthPreferenceKey(page: .meetings, sidebarExpanded: true)
+            let listDrag = [
+                "NSSplitViewUserResizeKey": NSNumber(value: true), "NSSplitViewDividerIndex": NSNumber(value: 1),
+            ]
+            preferences.record(width: 290, for: key, userInfo: listDrag, divider: 1)
+            preferences.record(width: 270, for: key, userInfo: userDrag, divider: 1)
+            #expect(preferences.preferredWidth(for: key) == 290)
+        }
+    }
+
     @Test func ordinaryLayoutAndOtherDividersDoNotSaveWidths() throws {
         try withPreferences { preferences in
             let key = ListWidthPreferenceKey(page: .meetings, sidebarExpanded: false)

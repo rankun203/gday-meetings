@@ -83,11 +83,17 @@ struct LibraryView: View {
     @ViewState private var promptedSearchModels: Set<String> = []
     @ViewState private var deleting: Meeting?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ViewState private var detailFocus = PlaybackControlFocus()
     @StateObject private var sidebarNavigation = LibrarySidebarNavigation()
-    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    private let listPreferences: ListWidthPreferences
+    @ViewState private var mergeRequest: PeopleView.MergeRequest?
     private let sidebarControl: LibrarySidebarControl?
 
-    init(sidebar: LibrarySidebarControl? = nil, selectedMeetingID: UUID? = nil) {
+    init(
+        sidebar: LibrarySidebarControl? = nil, selectedMeetingID: UUID? = nil,
+        listPreferences: ListWidthPreferences = ListWidthPreferences()
+    ) {
+        self.listPreferences = listPreferences
         sidebarControl = sidebar
         _selectedMeeting = ViewState(initialValue: selectedMeetingID)
     }
@@ -139,93 +145,100 @@ struct LibraryView: View {
     private var meetingList: some View {
         LibraryMeetingListColumn(
             selection: $selectedMeeting, deleting: $deleting, countResult: $meetingCountResult,
-            viewport: workspace.meetingViewport, addMenu: addMeetingMenu)
+            viewport: workspace.meetingViewport)
     }
 
     private var navigationWorkspace: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            librarySidebar
-        } detail: {
-            Group {
-                if destination == .search && searchSession.query.isEmpty {
-                    searchLanding.navigationTitle("Search")
-                }
-                else if destination == .search {
-                    LibrarySearchResultsView(
-                        session: searchSession,
-                        open: openSearchResult, retry: retrySearch,
-                        openPerson: { id in
-                            workspace.people.query = ""
-                            workspace.people.viewport.reset()
-                            let person = store.people.first { $0.id == id }
-                            if let person, !store.excludedTagIDs.isDisjoint(with: person.tagIDs) {
-                                workspace.people.showExcluded = true
-                            }
-                            workspace.people.refresh(
-                                index: store.directoryIndex, kind: .people, revision: store.directoryRevision)
-                            workspace.people.page.reveal(id, query: "", expectedName: person?.name)
-                            destination = .people
-                            selectedPeople = [id]
-                        },
-                        play: openSearchResult, navigate: navigateToSearchResult, selectMatch: playSearchResult,
-                        canPlay: !recordingActive, index: store.libraryIndex, answerPresented: $answerPresented,
-                        searchWithQuickSearch: { submitSearch(searchSession.query, provider: .quick) },
-                        openSmartSearchSettings: { openProviderSettings(.smart) },
-                        downloadQuickSearchModel: { openProviderSettings(.quick) },
-                        libraryRevision: store.meetingIndexRevision
-                    )
-                    .navigationTitle("Search Results")
-                    .onExitCommand {
-                        // Escape stops a running Smart Search; otherwise it clears the search, like the field.
-                        if searchSession.isSmartSearchRunning {
-                            searchSession.stopSmart()
-                            return
+        LibrarySplitView(
+            navigation: sidebarNavigation, preferences: listPreferences,
+            showsMeetings: destination == .meetings, sidebar: librarySidebar,
+            list: Group { if destination == .meetings { meetingList } },
+            detail: workspaceContent.modifier(PlaybackFocusReporter(focus: detailFocus))
+        )
+        .sheet(isPresented: $reviewingVoices) { PeopleMatchReviewLauncher(library: store.voiceLibrary) }
+    }
+
+    private var workspaceContent: some View {
+        Group {
+            if destination == .meetings {
+                selectedDetail
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(AppTheme.readingBackground, ignoresSafeAreaEdges: [])
+            }
+            else if destination == .search && searchSession.query.isEmpty {
+                searchLanding
+            }
+            else if destination == .search {
+                LibrarySearchResultsView(
+                    session: searchSession,
+                    open: openSearchResult, retry: retrySearch,
+                    openPerson: { id in
+                        workspace.people.query = ""
+                        workspace.people.viewport.reset()
+                        let person = store.people.first { $0.id == id }
+                        if let person, !store.excludedTagIDs.isDisjoint(with: person.tagIDs) {
+                            workspace.people.showExcluded = true
                         }
-                        endSearch()
+                        workspace.people.refresh(
+                            index: store.directoryIndex, kind: .people, revision: store.directoryRevision)
+                        workspace.people.page.reveal(id, query: "", expectedName: person?.name)
+                        destination = .people
+                        selectedPeople = [id]
+                    },
+                    play: openSearchResult, navigate: navigateToSearchResult, selectMatch: playSearchResult,
+                    canPlay: !recordingActive, index: store.libraryIndex, answerPresented: $answerPresented,
+                    searchWithQuickSearch: { submitSearch(searchSession.query, provider: .quick) },
+                    openSmartSearchSettings: { openProviderSettings(.smart) },
+                    downloadQuickSearchModel: { openProviderSettings(.quick) },
+                    libraryRevision: store.meetingIndexRevision
+                )
+                .onExitCommand {
+                    // Escape stops a running Smart Search; otherwise it clears the search, like the field.
+                    if searchSession.isSmartSearchRunning {
+                        searchSession.stopSmart()
+                        return
                     }
-                }
-                else if destination == .tasks {
-                    TaskQueueView(
-                        voiceLibrary: store.voiceLibrary, showMeeting: showMeeting, focusedTaskID: focusedTaskID,
-                        focusedTaskRequest: focusedTaskRequest,
-                        sidebarExpanded: sidebarExpanded,
-                        session: workspace.tasks
-                    )
-                    .navigationTitle("Tasks")
-                }
-                else if destination == .agents {
-                    AgentsView().navigationTitle("Agents")
-                }
-                else {
-                    // Resolve the navigation pane's safe area once before the
-                    // native split measures its list and detail hosting views.
-                    VStack(spacing: 0) {
-                        if destination == .people {
-                            PeopleVoiceReviewBar(library: store.voiceLibrary, reviewingVoices: $reviewingVoices)
-                        }
-                        GeometryReader { geometry in
-                            HSplitView {
-                                directoryColumn
-                                    .frame(minWidth: 250, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
-                                    .background(ListWidthPersistence(key: directoryWidthKey))
-                                // Keep the native split item stable when the selected detail
-                                // resets its person-, tag-, or meeting-scoped state.
-                                VStack(spacing: 0) { selectedDetail }
-                                    .frame(
-                                        minWidth: AppTheme.minimumDetailWidth, maxWidth: .infinity, maxHeight: .infinity
-                                    )
-                                    .background(AppTheme.readingBackground, ignoresSafeAreaEdges: [])
-                            }
-                            .frame(width: geometry.size.width, height: geometry.size.height)
-                        }
-                        .frame(minWidth: 250 + 1 + AppTheme.minimumDetailWidth)
-                    }
+                    endSearch()
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(LibrarySidebarActionTarget(navigation: sidebarNavigation))
-            .sheet(isPresented: $reviewingVoices) { PeopleMatchReviewLauncher(library: store.voiceLibrary) }
+            else if destination == .tasks {
+                TaskQueueView(
+                    voiceLibrary: store.voiceLibrary, showMeeting: showMeeting, focusedTaskID: focusedTaskID,
+                    focusedTaskRequest: focusedTaskRequest,
+                    sidebarExpanded: sidebarExpanded,
+                    session: workspace.tasks
+                )
+            }
+            else if destination == .agents {
+                AgentsView()
+            }
+            else {
+                // Resolve the navigation pane's safe area once before the
+                // native split measures its list and detail hosting views.
+                VStack(spacing: 0) {
+                    if destination == .people {
+                        PeopleVoiceReviewBar(library: store.voiceLibrary, reviewingVoices: $reviewingVoices)
+                    }
+                    GeometryReader { geometry in
+                        HSplitView {
+                            directoryColumn
+                                .frame(minWidth: 250, idealWidth: 300, maxWidth: 360, maxHeight: .infinity)
+                                .background(ListWidthPersistence(key: directoryWidthKey))
+                            // Keep the native split item stable when the selected detail
+                            // resets its person- or tag-scoped state.
+                            VStack(spacing: 0) { selectedDetail }
+                                .frame(
+                                    minWidth: AppTheme.minimumDetailWidth, maxWidth: .infinity, maxHeight: .infinity
+                                )
+                                .background(AppTheme.readingBackground, ignoresSafeAreaEdges: [])
+                        }
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                    }
+                    .frame(minWidth: 250 + 1 + AppTheme.minimumDetailWidth)
+                }
+            }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var librarySidebar: some View {
@@ -245,26 +258,18 @@ struct LibraryView: View {
                     }
                 })
         )
-        .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
     }
 
     private var directoryWidthKey: ListWidthPreferenceKey {
-        let page: ListWidthPage
-        switch destination {
-        case .people: page = .people
-        case .tags: page = .tags
-        default: page = .meetings
-        }
-        return ListWidthPreferenceKey(page: page, sidebarExpanded: sidebarExpanded)
+        ListWidthPreferenceKey(page: destination == .tags ? .tags : .people, sidebarExpanded: sidebarExpanded)
     }
 
     @ViewBuilder private var directoryColumn: some View {
         switch destination {
         case .people:
-            PeopleView(selection: $selectedPeople, session: workspace.people, reviewingVoices: $reviewingVoices)
+            PeopleView(selection: $selectedPeople, session: workspace.people, mergeRequest: $mergeRequest)
         case .tags: TagsView(selection: $selectedTag, session: workspace.tags)
-        default:
-            meetingList
+        default: EmptyView()
         }
     }
 
@@ -427,22 +432,44 @@ struct LibraryView: View {
     }
 
     var body: some View {
-        // HIG: a sidebar expresses the hierarchy; an intermediate list selects content.
-        // Keep that hierarchy inside one persistent sidebar and workspace split.
-        // https://developer.apple.com/design/human-interface-guidelines/sidebars
         VStack(spacing: 0) {
-            // Size navigation within the space above the persistent transport,
-            // letting the native columns share the available workspace width.
-            GeometryReader { geometry in
-                navigationWorkspace
-                    .navigationSplitViewStyle(.balanced)
-                    .scrollEdgeEffectStyle(.soft, for: .top)
-                    .toolbar {
-                        meetingToolbar
-                        recordingToolbar
+            // Extend the native sidebar material behind the window controls.
+            // Each hosted column gets its own unobscured area from AppKit.
+            navigationWorkspace
+                .ignoresSafeArea(.container, edges: .top)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(showsSearchResults ? "Search Results" : (destination ?? .meetings).title)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        Button(sidebarCommand.title, systemImage: "sidebar.left", action: sidebarCommand.toggle)
+                            .help(sidebarCommand.title)
                     }
-                    .frame(width: geometry.size.width, height: geometry.size.height)
-            }
+                    if destination == .meetings {
+                        ToolbarItem(placement: .navigation) { addMeetingMenu }
+                    }
+                    else if destination == .people {
+                        ToolbarItem {
+                            Menu {
+                                Button("Review Library") { reviewingVoices = true }
+                                Button("Merge Selected People…") { mergeRequest = .init(personIDs: selectedPeople) }
+                                    .disabled(selectedPeople.count < 2)
+                            } label: {
+                                Label("People Actions", systemImage: "ellipsis.circle")
+                            }.labelStyle(.iconOnly).help("People Actions")
+                        }
+                    }
+                    if let command = answerCommand {
+                        ToolbarItem(placement: .primaryAction) {
+                            Button(
+                                command.isPresented ? "Hide Answer" : "Show Answer", systemImage: "sidebar.trailing",
+                                action: command.toggle
+                            )
+                            .help(command.isPresented ? "Hide Answer" : "Show Answer")
+                        }
+                    }
+                    meetingToolbar
+                    recordingToolbar
+                }
             // HIG Feedback: keep the activity visible while people browse other content.
             // A single persistent transport replaces scattered status and action rows.
             // https://developer.apple.com/design/human-interface-guidelines/feedback
@@ -478,7 +505,9 @@ struct LibraryView: View {
                 initialContentTab: searchContentTab(for: result)
             ) { presentedSearchResult = nil }
         }
-        .background(PlaybackSpaceKey(playback: playback))
+        .background(PlaybackSpaceKey(playback: playback, detailFocus: detailFocus))
+        .focusedSceneValue(\.librarySidebarCommand, sidebarCommand)
+        .focusedSceneValue(\.answerInspector, answerCommand)
         .focusedSceneValue(\.librarySearchAction, focusLibrarySearch)
         .focusedSceneValue(\.newMeetingNotesAction, createMeetingNotes)
         .environment(\.showTag, showTag)
@@ -514,9 +543,10 @@ struct LibraryView: View {
             if openedSearchResult?.meetingID != id { openedSearchResult = nil }
         }
         .onChange(of: destination) { previous, selection in
-            sidebarNavigation.cancelReveal()
+            // Recording can navigate away while the People sheet is presented.
+            if selection != .people { mergeRequest = nil }
             if previous == .meetings && selection != .meetings && !sidebarExpanded {
-                sidebarNavigation.reveal()
+                toggleSidebar(reduceMotion: reduceMotion)
             }
         }
         .onDisappear {
@@ -844,9 +874,19 @@ struct LibraryView: View {
         }
     }
 
-    private var sidebarExpanded: Bool { columnVisibility == .all }
-    private var sidebarExpandedBinding: Binding<Bool> {
-        Binding(get: { sidebarExpanded }, set: { columnVisibility = $0 ? .all : .detailOnly })
+    private var sidebarExpanded: Bool { sidebarNavigation.expanded }
+    private var sidebarExpandedBinding: Binding<Bool> { $sidebarNavigation.expanded }
+    private var sidebarCommand: SidebarCommand {
+        SidebarCommand(title: sidebarExpanded ? "Hide Sidebar" : "Show Sidebar") {
+            toggleSidebar(reduceMotion: reduceMotion)
+        }
+    }
+    private var answerCommand: AnswerInspectorCommand? {
+        guard showsSearchResults, searchSession.provider == .smart else { return nil }
+        return AnswerInspectorCommand(isPresented: answerPresented) {
+            answerPresented.toggle()
+            SearchProviderSwitch.shared.answerHidden = !answerPresented
+        }
     }
     private func toggleSidebar(reduceMotion: Bool) {
         sidebarNavigation.toggle(reduceMotion: reduceMotion)
@@ -1063,7 +1103,7 @@ struct MeetingCountResult {
 
 /// The meetings column reads the list window itself, so page fetches and saved-entry
 /// refreshes re-evaluate this column instead of the window root.
-private struct LibraryMeetingListColumn<AddMenu: View>: View {
+private struct LibraryMeetingListColumn: View {
     @EnvironmentObject private var store: MeetingStore
     @EnvironmentObject private var playback: MeetingPlayback
     @AppStorage("displaySummaryTitleOnMeetings") private var displaySummaryTitleOnMeetings = true
@@ -1071,7 +1111,6 @@ private struct LibraryMeetingListColumn<AddMenu: View>: View {
     @Binding var deleting: Meeting?
     @Binding var countResult: MeetingCountResult?
     let viewport: NativeListViewport
-    let addMenu: AddMenu
 
     private var recordingActive: Bool {
         store.recordingID != nil || store.isStartingRecording || store.isFinalizingRecording
@@ -1142,10 +1181,6 @@ private struct LibraryMeetingListColumn<AddMenu: View>: View {
             }.value
             guard !Task.isCancelled, request == countRequest, let count else { return }
             countResult = .init(request: request, count: count)
-        }
-        .navigationTitle("Meetings")
-        .toolbar {
-            ToolbarItem(placement: .navigation) { addMenu }
         }
         .overlay {
             if store.isSearchingMeetings || (entries.isEmpty && store.isLoadingMeetingPage) {
