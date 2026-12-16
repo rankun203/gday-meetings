@@ -2,18 +2,39 @@ import CoreServices
 import Darwin
 import Foundation
 
+/// Check identity as well as time and size. Atomic saves can preserve both.
+struct LibraryFileStamp: Equatable {
+    let size: UInt64
+    let modified: Date?
+    let created: Date?
+    let inode: UInt64?
+
+    init?(_ url: URL) throws {
+        let values = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard values[.type] as? FileAttributeType == .typeRegular,
+            let size = values[.size] as? NSNumber
+        else { return nil }
+        self.size = size.uint64Value
+        modified = values[.modificationDate] as? Date
+        created = values[.creationDate] as? Date
+        inode = (values[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+}
+
 /// One recursive stream for the library. The cursor is acknowledged only after reconciliation succeeds.
 final class LibraryFileMonitor: @unchecked Sendable {
     struct Batch: Sendable {
         var paths: [URL]
         var requiresScan: Bool
         var eventID: UInt64
+        var clonesOnly = false
     }
     private let root: URL
     private let queue = DispatchQueue(label: "com.gdaymeetings.library-events", qos: .utility)
     private let receive: @Sendable (Batch) -> Void
     private var stream: FSEventStreamRef?
     private var pending = Set<String>()
+    private var clonesOnly = true
     private var scan = false
     private var latest: UInt64 = 0
     private var delivery: DispatchWorkItem?
@@ -90,6 +111,10 @@ final class LibraryFileMonitor: @unchecked Sendable {
         return true
     }
 
+    static func isFileCloneOnly(_ flags: FSEventStreamEventFlags) -> Bool {
+        flags == UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemCloned)
+    }
+
     private func accept(path: String, flags: FSEventStreamEventFlags, id: UInt64) {
         latest = max(latest, id)
         let failureFlags =
@@ -98,11 +123,15 @@ final class LibraryFileMonitor: @unchecked Sendable {
             | kFSEventStreamEventFlagEventIdsWrapped
         if flags & UInt32(failureFlags) != 0 { scan = true }
         if path == root.path {
+            clonesOnly = false
             pending.insert(path)
         }
         else if path.hasPrefix(root.path + "/") {
             let relative = String(path.dropFirst(root.path.count + 1))
-            if Self.isRelevant(relativePath: relative) { pending.insert(path) }
+            if Self.isRelevant(relativePath: relative) {
+                clonesOnly = clonesOnly && Self.isFileCloneOnly(flags)
+                pending.insert(path)
+            }
         }
         if pending.count > 4096 {
             pending.removeAll()
@@ -121,8 +150,10 @@ final class LibraryFileMonitor: @unchecked Sendable {
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let batch = Batch(
-                paths: self.pending.map { URL(fileURLWithPath: $0) }, requiresScan: self.scan, eventID: self.latest)
+                paths: self.pending.map { URL(fileURLWithPath: $0) }, requiresScan: self.scan, eventID: self.latest,
+                clonesOnly: self.clonesOnly && !self.scan)
             self.pending.removeAll()
+            self.clonesOnly = true
             self.scan = false
             self.delivery = nil
             self.receive(batch)

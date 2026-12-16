@@ -1,10 +1,70 @@
 import AVFoundation
+import CoreServices
 import Foundation
 import Testing
 
 @testable import GdayMeetings
 
 @Suite struct LibraryFileMonitorTests {
+    @Test func cloneFlagDoesNotMaskCoalescedChanges() {
+        let clone = UInt32(kFSEventStreamEventFlagItemIsFile | kFSEventStreamEventFlagItemCloned)
+        #expect(LibraryFileMonitor.isFileCloneOnly(clone))
+        for change in [
+            kFSEventStreamEventFlagItemCreated, kFSEventStreamEventFlagItemRemoved,
+            kFSEventStreamEventFlagItemRenamed, kFSEventStreamEventFlagItemModified,
+            kFSEventStreamEventFlagMustScanSubDirs,
+        ] {
+            #expect(!LibraryFileMonitor.isFileCloneOnly(clone | UInt32(change)))
+        }
+    }
+
+    @Test func repeatedClonesSkipUnchangedDocumentsAndAcknowledgeTheCursor() async throws {
+        let library = try RecordingSelfIndexTests.makeLibrary()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let callbacks = RecordingSelfIndexTests.Callbacks()
+        let coordinator = RecordingSelfIndexTests.coordinator(library, callbacks: callbacks)
+        let file = MeetingPaths(library.otherFolder).metadata
+        func send(_ id: UInt64, clone: Bool = true, rebuild: Bool = false) async {
+            coordinator.process(.init(paths: [file], requiresScan: rebuild, eventID: id, clonesOnly: clone))
+            await coordinator.waitUntilIdle()
+        }
+        await send(1)
+        await send(2)
+        #expect(callbacks.count("documents") == 1)
+        #expect(try RecordingSelfIndexTests.cursor(library) == 2)
+        let modified = try #require(file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        try Data(contentsOf: file).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        await send(3)
+        #expect(callbacks.count("documents") == 2)
+        await send(4, clone: false)
+        #expect(callbacks.count("documents") == 3)
+        await send(5, rebuild: true)
+        #expect(callbacks.count("documents") == 4)
+        await coordinator.stop()
+    }
+
+    @Test func unchangedCloneRetriesAFailedFolderImport() async throws {
+        let library = try RecordingSelfIndexTests.makeLibrary()
+        defer { try? FileManager.default.removeItem(at: library.root) }
+        let incoming = LibraryPaths(library.root).meetings.appendingPathComponent("Incoming")
+        try FileManager.default.createDirectory(at: incoming, withIntermediateDirectories: true)
+        let files = MeetingPaths(incoming)
+        try Data("Notes".utf8).write(to: files.notes)
+        try Data("{".utf8).write(to: files.metadata)
+        let coordinator = RecordingSelfIndexTests.coordinator(library, callbacks: .init())
+        let batch = LibraryFileMonitor.Batch(paths: [files.notes], requiresScan: false, eventID: 0, clonesOnly: true)
+        coordinator.process(batch)
+        await coordinator.waitUntilIdle()
+        #expect(FileManager.default.fileExists(atPath: incoming.path))
+        let meeting = Meeting(title: "Synthetic import")
+        try JSONEncoder().encode(MeetingListEntry(meeting)).write(to: files.metadata)
+        coordinator.process(batch)
+        await coordinator.waitUntilIdle()
+        await coordinator.stop()
+        #expect(try LibraryIndex(directory: library.root).entry(id: meeting.id) != nil)
+    }
+
     @Test func excludesIndexButIncludesAllAuthoritativeKinds() {
         for path in [
             "meetings/example/providers/speaker-diarization/voice-analysis/result.json",

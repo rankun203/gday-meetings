@@ -26,6 +26,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
     private var pendingImports = Set<URL>()
     private var importSamples: [URL: [LibraryFolderImport.AudioFingerprint]] = [:]
     private var needsRecoveryScan = false
+    private var clonedFiles: [URL: LibraryFileStamp] = [:]
     private var unsettledOverflow = false
     private var importRetryScheduled = false
     private let report: @Sendable (Int?, Int64?, Bool, Int, String?) -> Void
@@ -250,6 +251,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
         if var waiting = queued {
             waiting.eventID = max(waiting.eventID, batch.eventID)
             waiting.requiresScan = waiting.requiresScan || batch.requiresScan
+            waiting.clonesOnly = waiting.clonesOnly && batch.clonesOnly
             let paths = Set(waiting.paths + batch.paths)
             waiting.requiresScan = waiting.requiresScan || paths.count > 4096
             waiting.paths = waiting.requiresScan ? [] : Array(paths)
@@ -277,6 +279,25 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
         }
     }
 
+    /// APFS reports the source of a clone too. Forward the first occurrence and
+    /// every replacement. A mixed event or failed reconciliation invalidates reuse.
+    private func filterRepeatedClones(_ batch: inout LibraryFileMonitor.Batch) {
+        guard batch.clonesOnly, !batch.requiresScan else {
+            clonedFiles.removeAll()
+            return
+        }
+        batch.paths.removeAll { url in
+            guard let stamp = try? LibraryFileStamp(url), stamp.modified != nil, stamp.inode != nil else {
+                clonedFiles.removeValue(forKey: url)
+                return false
+            }
+            if clonedFiles[url] == stamp { return true }
+            if clonedFiles.count >= 4096 { clonedFiles.removeAll() }
+            clonedFiles[url] = stamp
+            return false
+        }
+    }
+
     private func reconcile(_ incoming: LibraryFileMonitor.Batch) {
         var batch = incoming
         let meetingsRoot = LibraryPaths(root).meetings.standardized.path
@@ -296,6 +317,7 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
         do {
             let index = try openIndex()
             batch.requiresScan = batch.requiresScan || index.requiresRebuild
+            filterRepeatedClones(&batch)
             filesChanged(batch.paths, batch.requiresScan)
             notifiedFiles = true
             let existingCount = try index.count()
@@ -424,11 +446,13 @@ final class LibraryMonitorCoordinator: @unchecked Sendable {
             let importError =
                 importErrorCount > 0
                 ? "\(importErrorCount) folders need attention. " + importErrors.joined(separator: " ") : nil
+            if importErrorCount > 0 || !pendingImports.isEmpty || unsettledOverflow { clonedFiles.removeAll() }
             self.refreshCounts(error: importError)
             if indexChanged { self.changed(batch.requiresScan) }
             if !documentChanges.isEmpty { self.documentsChanged(paths, batch.requiresScan) }
         }
         catch {
+            clonedFiles.removeAll()
             openedIndex = nil
             needsRecoveryScan = true
             self.report(nil, nil, false, 0, error.localizedDescription)

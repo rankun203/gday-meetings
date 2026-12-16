@@ -47,18 +47,72 @@ struct SemanticFingerprintCacheTests {
         #expect(await cache.canonicalReads == 2)
     }
 
-    @Test func boundedCacheEvictsLeastRecentlyUsedProjection() async throws {
+    @Test func orderedScansKeepTheWorkingSetAndRereadOnlyAnEditedTranscript() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = try LibraryIndex(directory: root)
+        for i in 0..<513 {
+            var meeting = Meeting(title: "Synthetic meeting \(i)")
+            meeting.transcript = [.init(start: 0, end: 1, text: "Initial text")]
+            _ = try MeetingFolderLocation.newFolder(id: meeting.id, date: meeting.createdAt, directory: root)
+            try MeetingFolderStorage.write(meeting, directory: root)
+        }
+        try index.rebuild()
+        let cache = SemanticFingerprintCache()
+        func scan() async throws -> [String] {
+            try await cache.prepareForScan(in: index)
+            var result: [String] = []
+            var cursor: MeetingListEntry?
+            while true {
+                let page = try index.page(after: cursor, limit: 20)
+                guard let last = page.last else { break }
+                for entry in page {
+                    let folder = try MeetingFolderLocation.resolve(id: entry.id, directory: root)
+                    result.append(try await cache.fingerprint(folder: folder))
+                }
+                cursor = last
+            }
+            return result
+        }
+        let first = try await scan()
+        #expect(first.count == 513)
+        #expect(try await scan() == first)
+        #expect(await cache.canonicalReads == 513)
+        let entry = try #require(index.page(limit: 1).first)
+        let folder = try MeetingFolderLocation.resolve(id: entry.id, directory: root)
+        try TranscriptStorage.write([.init(start: 0, end: 1, text: "Edited text")], at: folder)
+        let edited = try await scan()
+        #expect(edited.first != first.first)
+        #expect(edited.dropFirst() == first.dropFirst())
+        #expect(await cache.canonicalReads == 514)
+    }
+
+    @Test func interruptedPassRetainsActiveMeetingsAndPrunesCatalogRemovals() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let first = Meeting(title: "First synthetic meeting")
         let second = Meeting(title: "Second synthetic meeting")
         try MeetingFolderStorage.write(first, directory: root)
         try MeetingFolderStorage.write(second, directory: root)
-        let cache = SemanticFingerprintCache(capacity: 1)
+        let index = try LibraryIndex(directory: root)
+        try index.rebuild()
+        let cache = SemanticFingerprintCache()
         let firstFolder = MeetingFolderStorage.folder(id: first.id, directory: root)
+        let secondFolder = MeetingFolderStorage.folder(id: second.id, directory: root)
         _ = try await cache.fingerprint(folder: firstFolder)
-        _ = try await cache.fingerprint(folder: MeetingFolderStorage.folder(id: second.id, directory: root))
+        _ = try await cache.fingerprint(folder: secondFolder)
+        try await cache.prepareForScan(in: index)
+        _ = try await cache.fingerprint(folder: secondFolder)
+        // The pass stopped before visiting the first folder. Only the second
+        // meeting has since left the catalog, even though both files remain.
+        try index.remove(id: second.id)
+        try await cache.prepareForScan(in: index)
         _ = try await cache.fingerprint(folder: firstFolder)
+        #expect(await cache.canonicalReads == 2)
+        _ = try await cache.fingerprint(folder: secondFolder)
         #expect(await cache.canonicalReads == 3)
+        await cache.removeAll()
+        _ = try await cache.fingerprint(folder: firstFolder)
+        #expect(await cache.canonicalReads == 4)
     }
 }

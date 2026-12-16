@@ -395,6 +395,7 @@ final class QuickSearchController: ObservableObject {
         _ = try? await pending?.value
         _ = try? await pendingIndex?.value
         await oldScan?.value
+        await fingerprintCache.removeAll()
         for retirement in retiring { await retirement.value }
         await indexHeld?.unload()
         await held?.unload()
@@ -516,6 +517,7 @@ extension MeetingStore {
                         unscheduledTasks = false
                         await self.startManagedTasks()
                     }
+                    try await controller.fingerprintCache.prepareForScan(in: libraryIndex)
                     scan: while !Task.isCancelled {
                         let after = cursor
                         let entries = try await Task.detached(priority: .utility) {
